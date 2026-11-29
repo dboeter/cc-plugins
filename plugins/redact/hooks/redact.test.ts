@@ -43,6 +43,19 @@ test('what the examples could misread is left alone', () => {
   ]) expect(m1(s)).toBe(s)
 })
 
+test("the README's partial-masking rules keep an address's domain and a key's prefix readable", () => {
+  // the README's rules file, as it shows it
+  const { rules } = JSON.parse(String.raw`{
+  "rules": [
+    { "name": "Email, domain kept", "pattern": "(?<v>[\\w.%+-]+)@[\\w-]+(?:\\.[\\w-]+)*\\.[A-Za-z]{2,}", "replacement": "EMAIL" },
+    { "name": "Keys, prefix kept", "pattern": "(?<pre>\\bsk_(?:test|live)_)(?<v>[A-Za-z0-9]{16,})", "replacement": "API_KEY" }
+  ]
+}`)
+  const rs = rules.map((r: any) => pat(r.pattern, r.replacement))
+  expect(m1(`mail ${MAIL}.`, rs)).toBe(`mail ${ph('EMAIL')}@example.com.`)
+  expect(m1('key ' + 'sk_' + 'test_' + 'a1B2'.repeat(6) + ' ok', rs)).toBe('key ' + 'sk_' + 'test_' + ph('API_KEY') + ' ok')
+})
+
 test('distinct values get distinct numbers, and a value keeps its placeholder', () => {
   const h = fresh()
   const other = 'bob' + '@example.com'
