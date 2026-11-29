@@ -124,22 +124,34 @@ const fromDraft = (d: Draft): Rule => {
 
 // A session's vault: the next number per label and each placeholder's value, as the store keeps
 // it, and which rule or pattern masked each (`by`, absent from a vault saved before it was
-// kept); `at` is when it last changed, for pruning. Held adds the reverse index and the
-// known-values pattern, both rebuilt from `ph`, and whether it changed since it was saved.
-// `known` is undefined until knownOf builds it, null when the vault is empty.
-type Vault = { at: number; n: Record<string, number>; ph: Record<string, string>; by?: Record<string, string> }
-type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: RegExp | null; dirty: boolean }
+// kept); `ci` marks the placeholders an ignoreCase rule masked, which match in any case (absent
+// from a vault saved before it was kept); `at` is when it last changed, for pruning. Held adds
+// the reverse index and the known-values pattern, both rebuilt from `ph`, and whether it changed
+// since it was saved. `known` is undefined until knownOf builds it, null when the vault is empty.
+type Vault = { at: number; n: Record<string, number>; ph: Record<string, string>; by?: Record<string, string>; ci?: Record<string, true> }
+type Known = { re: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string }[] }
+type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: Known | null; dirty: boolean }
 export const fresh = (id = ''): Held => ({ id, v: { at: 0, n: {}, ph: {} }, byValue: new Map(), dirty: false })
 
-// The placeholder of a value: the one it has, or the next number under its label.
-const mint = (h: Held, value: string, label: string, by: string) => {
+// An email address matches in any case, as a value an ignoreCase rule masked does: both come back
+// cased differently (a header, a login form) and are one value.
+const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$/
+const caseless = (h: Held, value: string, p: string) => !!h.v.ci?.[p] || (value.includes('@') && EMAIL_SHAPE.test(value))
+// The placeholder of a value: the one it has (in any case, where both match in any case), or the
+// next number under its label. `ci`: an ignoreCase rule masked it.
+const mint = (h: Held, value: string, label: string, by: string, ci = false) => {
   let p = h.byValue.get(value)
   if (p) return p
+  if (ci || (value.includes('@') && EMAIL_SHAPE.test(value))) {
+    const lower = value.toLowerCase()
+    for (const [v, q] of h.byValue) if (v.toLowerCase() === lower && caseless(h, v, q)) return q
+  }
   const n = (h.v.n[label] ?? 0) + 1
   h.v.n[label] = n
   p = `${OPEN}${label}_${n}⟧`
   h.v.ph[p] = value
   ;(h.v.by ??= {})[p] = by
+  if (ci) (h.v.ci ??= {})[p] = true
   h.byValue.set(value, p)
   h.known = undefined
   h.dirty = true
@@ -167,7 +179,7 @@ const swap = (part: string, h: Held, x: Pattern) => {
     if (!value || value.includes(OPEN) || !ALNUM.test(value) || (x.strong && !strong(value)) || value.length < (x.min ?? 0)) continue
     if (x.min && WORD.test(value)) continue
     if (x.prose && /:[ \t]*$/.test(part.slice(r.index, from)) && PROSE.test(part.slice(r.index + r[0].length))) continue
-    out += part.slice(at, from) + mint(h, value, x.label, x.by ?? 'a pattern')
+    out += part.slice(at, from) + mint(h, value, x.label, x.by ?? 'a pattern', x.re.flags.includes('i'))
     at = to
   }
   return at ? out + part.slice(at) : part
@@ -183,12 +195,38 @@ const strong = (s: string) => s.length >= 8 && [/[A-Za-z]/, /[0-9]/, /[^A-Za-z0-
 // model writes for a subagent, after restore). The price: a word or number a rule misread stays
 // masked, as a whole word, for the whole session. The lookarounds stand once, around the whole
 // alternation: around each value, the cost grew with the vault on every row (seconds at thousands).
+// A value also matches in the shapes it comes back in: in any case where `caseless`; URL-encoded
+// (an address's `@` as `%40`); and, spanning lines, with its lines apart by `\r?\n` and a prefix
+// (Read's line number, grep -n's `path:12:` or `12-`, an indent). The prefix is at most 80
+// characters and ends on a non-word one, so a line run into a word is not the value's line.
+// Base64 and a `_` beside the value are not matched (ROADMAP). `alt` and `multi` map a match
+// back to its placeholder.
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')
+const anyCase = (src: string) => src.replace(/[A-Za-z]/g, c => `[${c.toLowerCase()}${c.toUpperCase()}]`)
+const LINE_GAP = '\\r?\\n(?:[^\\n]{0,79}?[^\\w\\n])?'
+const encoded = (v: string) => { try { return encodeURIComponent(v) } catch { return v } } // a lone surrogate throws
 const knownOf = (h: Held) => {
   if (h.known !== undefined) return h.known
-  const values = [...h.byValue.keys()].sort((a, b) => b.length - a.length)
-  return h.known = values.length ? new RegExp('(?<!\\w)(?:' + values.map(escape).join('|') + ')(?!\\w)', 'g') : null
+  if (!h.byValue.size) return h.known = null
+  const forms: { text: string; src: string }[] = [], alt = new Map<string, string>(), multi: Known['multi'] = []
+  for (const [v, p] of h.byValue) {
+    const ci = caseless(h, v, p)
+    const src = (t: string) => ci ? anyCase(escape(t)) : escape(t)
+    if (v.includes('\n')) {
+      const s = v.split(/\r?\n/).map(src).join(LINE_GAP)
+      forms.push({ text: v, src: s })
+      multi.push({ re: new RegExp(`^${s}$`), p })
+    } else forms.push({ text: v, src: src(v) })
+    if (ci) alt.set(v.toLowerCase(), p)
+    const e = encoded(v)
+    if (e !== v) { forms.push({ text: e, src: src(e) }); alt.set(ci ? e.toLowerCase() : e, p) }
+  }
+  forms.sort((a, b) => b.text.length - a.text.length)
+  return h.known = { re: new RegExp('(?<!\\w)(?:' + forms.map(f => f.src).join('|') + ')(?!\\w)', 'g'), alt, multi }
 }
+// the placeholder a known-values match stands for
+const knownPh = (h: Held, k: Known, m: string) =>
+  h.byValue.get(m) ?? k.alt.get(m) ?? k.alt.get(m.toLowerCase()) ?? k.multi.find(x => x.re.test(m))?.p
 
 // `f` over the text between placeholders, the placeholders left as they are
 const between = (s: string, f: (part: string) => string) => s.split(PH_SPLIT).map((part, i) => i % 2 ? part : f(part)).join('')
@@ -204,7 +242,7 @@ export const mask = (s: string, h: Held, patterns: readonly Pattern[]) => {
   if (!ruled.includes(OPEN) && !h.byValue.size) return ruled
   const known = h.byValue.size ? knownOf(h) : null
   const placeholder = (p: string) => p.startsWith(ESC) || p in h.v.ph ? p : ESC + p.slice(OPEN.length)
-  const text = (t: string) => known ? t.replace(known, m => h.byValue.get(m) ?? m) : t
+  const text = (t: string) => known ? t.replace(known.re, m => knownPh(h, known, m) ?? m) : t
   return ruled.split(PH_SPLIT).map((part, i) => i % 2 ? placeholder(part) : text(part)).join('')
 }
 
@@ -504,6 +542,7 @@ const drop = (h: Held, p: string) => {
   if (value === undefined) return false
   delete h.v.ph[p]
   delete h.v.by?.[p]
+  delete h.v.ci?.[p]
   h.byValue.delete(value)
   h.known = undefined
   h.dirty = true

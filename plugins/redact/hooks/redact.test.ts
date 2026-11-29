@@ -71,6 +71,61 @@ test('a value once matched is masked wherever it comes back, as a whole word, wi
   expect(mask('hunter2isgoods and xhunter2isgood', h, [])).toBe('hunter2isgoods and xhunter2isgood')
 })
 
+test('a held value comes back in another case: an ignoreCase rule\'s value or an email address keeps its number; others stay case-sensitive', () => {
+  const h = fresh()
+  const ci = { re: new RegExp('acme_[a-z0-9]{8}', 'gdi'), label: 'SECRET' }
+  expect(mask(`id ${ACME}`, h, [ci])).toBe(`id ${ph('SECRET')}`)
+  // the rule still on: a case variant reuses the placeholder
+  expect(mask(`id ${ACME.toUpperCase()}`, h, [ci])).toBe(`id ${ph('SECRET')}`)
+  // the rule off: the known pass matches it in any case
+  expect(mask(`a ${ACME.toUpperCase()} b ${'Acme' + '_K3Y9x2q7'}`, h, [])).toBe(`a ${ph('SECRET')} b ${ph('SECRET')}`)
+  expect(Object.keys(h.v.ph)).toEqual([ph('SECRET')])
+  // an email address, from a rule without ignoreCase
+  const e = fresh()
+  expect(mask(`to ${MAIL}`, e, EX)).toBe(`to ${ph('EMAIL')}`)
+  expect(mask(`to ${MAIL.toUpperCase()}`, e, EX)).toBe(`to ${ph('EMAIL')}`)
+  expect(mask(`to ${MAIL.toUpperCase()} and ${'Ann' + '@Example.com'}`, e, [])).toBe(`to ${ph('EMAIL')} and ${ph('EMAIL')}`)
+  expect(Object.keys(e.v.ph)).toEqual([ph('EMAIL')])
+  // a value of a case-sensitive rule stays case-sensitive
+  const s = fresh()
+  mask('PASS=hunter2isgood', s, [pat('(?<=PASS=)\\S+')])
+  expect(mask('HUNTER2ISGOOD Hunter2isgood', s, [])).toBe('HUNTER2ISGOOD Hunter2isgood')
+})
+
+test('a held value comes back URL-encoded and masks under its own placeholder; slashes, quotes and mailto: still mask', () => {
+  const h = fresh()
+  mask(MAIL, h, EX)
+  expect(mask(`?to=${MAIL.replace('@', '%40')}&x=1`, h, [])).toBe(`?to=${ph('EMAIL')}&x=1`)
+  expect(mask(`?to=${MAIL.replace('@', '%40').toUpperCase()}`, h, [])).toBe(`?to=${ph('EMAIL')}`)
+  expect(mask(`mailto:${MAIL} "${MAIL}" /${MAIL}/ '${MAIL}'`, h, [])).toBe(`mailto:${ph('EMAIL')} "${ph('EMAIL')}" /${ph('EMAIL')}/ '${ph('EMAIL')}'`)
+})
+
+test('a held value spanning lines masks as Read, grep -n or an indent shows it, and with CRLF', () => {
+  const lines = ['-----BEGIN ' + 'PRIV' + 'ATE KEY-----', 'MIIEv' + 'QIBADANBgkqhkiG9w0BAQEFAASCBKcw', 'ggSjAgEAAoIBAQ' + 'C7abcDEF123ghiJKL', '-----END ' + 'PRIV' + 'ATE KEY-----']
+  const key = lines.join('\n')
+  const block = pat('-----BEGIN [\\s\\S]*?-----END [A-Z ]+-----')
+  const h = fresh()
+  mask(`cat:\n${key}\n`, h, [block])
+  expect(Object.values(h.v.ph)).toEqual([key])
+  const shown = (f: (l: string, i: number) => string) => lines.map(f).join('\n')
+  // Read: a padded line number and a tab, or an arrow
+  expect(mask(shown((l, i) => `${String(i + 1).padStart(6)}\t${l}`), h, [])).toBe(`     1\t${ph('SECRET')}`)
+  expect(mask(shown((l, i) => `${i + 1}→${l}`), h, [])).toBe(`1→${ph('SECRET')}`)
+  // grep -n, and its context lines
+  expect(mask(shown((l, i) => `certs/k1:${i + 12}:${l}`), h, [])).toBe(`certs/k1:12:${ph('SECRET')}`)
+  expect(mask(shown((l, i) => `${i + 12}-${l}`), h, [])).toBe(`12-${ph('SECRET')}`)
+  // indented
+  expect(mask(shown(l => `    ${l}`), h, [])).toBe(`    ${ph('SECRET')}`)
+  // CRLF in the text, or in the value
+  expect(mask(key.replace(/\n/g, '\r\n'), h, [])).toBe(ph('SECRET'))
+  const crlf = fresh()
+  mask(key.replace(/\n/g, '\r\n'), crlf, [block])
+  expect(mask(shown((l, i) => `${i + 1}\t${l}`), crlf, [])).toBe(`1\t${ph('SECRET')}`)
+  // a line run into a word is not the value's line
+  const glued = shown((l, i) => i === 2 ? `x${l}` : l)
+  expect(mask(glued, h, [])).toBe(glued)
+})
+
 test("a rule's options: strong, min and prose", () => {
   // strong: 8 or more characters of two kinds out of letters, digits and symbols
   const strong = [pat('(?<pre>bearer )(?<v>\\S+)', 'TOKEN', { strong: true })]
