@@ -1240,3 +1240,44 @@ test('env seeding leaves benign URLs, addresses, paths and timezones readable in
     [ph('DATABASE_URL')]: 'postgres://user:s3cr3t@localhost:5432/mydb',
   })
 })
+
+// A literal value kept in the rules file: a customer name, split so no rule of the live plugin reads it
+const CUST = 'Jane' + ' Q Customer'
+test('values in the rules file seed every session, env files off too, under their label; an invalid entry is skipped', async ($, on) => {
+  const values = [{ text: CUST, label: 'CUSTOMER', ignoreCase: true }, { text: 'ab', label: 'X' }, { text: 'Some' + ' Name', label: 'bad label' }, 'nope']
+  const { store, entered } = world(on, {}, { [RULES]: JSON.stringify({ envFiles: false, values, rules: ON }) })
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
+  const vault = store.get('vault:s1') as any
+  expect(vault.ph).toEqual({ [ph('CUSTOMER')]: CUST })
+  expect(vault.by[ph('CUSTOMER')]).toBe('value: CUSTOMER')
+  expect(vault.ci[ph('CUSTOMER')]).toBe(true)
+  expect(await entered($, `call ${CUST.toLowerCase()} today`)).toBe(`call ${ph('CUSTOMER')} today`)
+})
+
+test('a value forgotten in the pane is not seeded again until the rules file changes', async ($, on) => {
+  const { store, files, entered } = world(on, {}, { [RULES]: JSON.stringify({ envFiles: false, values: [{ text: CUST, label: 'CUSTOMER' }], rules: ON }) })
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
+  const m = await mount($)
+  await m.press({ key: `forget-${ph('CUSTOMER')}` })
+  expect(await entered($, `hi ${CUST}`)).toBe(`hi ${CUST}`)
+  files.set(RULES, JSON.stringify({ envFiles: false, values: [{ text: CUST, label: 'CUSTOMER' }], rules: [] }))
+  expect(await entered($, `hi ${CUST}`)).toBe(`hi ${ph('CUSTOMER', 2)}`)
+  expect(Object.keys((store.get('vault:s1') as any).ph)).toEqual([ph('CUSTOMER', 2)])
+})
+
+test('/redact mask LABEL: text keeps a value in the rules file and masks it at once; its reply names no value', async ($, on) => {
+  const kept = { text: 'x', label: 'bad label' }
+  const { files, entered } = world(on, {}, { [RULES]: JSON.stringify({ values: [kept], rules: ON }) })
+  const toasts = toasted(on)
+  const run = runner($, toasts)
+  const bob = 'Bob' + ' Example'
+  expect(await run(`mask NAME: ${bob}`)).toBe('masked as NAME from now on, kept as value 2')
+  expect(JSON.parse(files.get(RULES)!).values).toEqual([kept, { text: bob, label: 'NAME' }])
+  expect(toasts.join('\n')).not.toContain(bob)
+  expect(await run(`mask NAME: ${bob}`)).toBe('already there, as value 2')
+  expect(await run('mask NAME: ab')).toBe('not added: a value needs 4 to 16384 characters with a letter or digit')
+  expect(await run(`mask bad: ${bob}`)).toBe('not added: give LABEL: text, the label in capitals, digits and _')
+  expect(await entered($, `from ${bob}.`)).toBe(`from ${ph('NAME')}.`)
+})

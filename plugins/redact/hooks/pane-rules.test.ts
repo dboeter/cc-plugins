@@ -308,3 +308,20 @@ test('a name with no letter to start a label masks as SECRET; cancel closes the 
   await m.press({ key: 'new-rule' })
   expect((await m.find({ key: 'add' }))?.props.value ?? '').toBe('')
 })
+
+// a kept value: on the terminal its text shows, as a rule's does; elsewhere its label and length only
+const CUST = 'Jane' + ' Q Customer'
+test('a value in the rules file has a row with its label, its text on the terminal only, and a ✗ that drops it', async ($, on) => {
+  const { files } = world(on, {}, { [RULES]: file([], { values: [{ text: 'ab', label: 'X' }, { text: CUST, label: 'CUSTOMER' }] }) })
+  const m = await rulesTab($)
+  expect(await m.find({ text: /^Values$/ })).toBeDefined()
+  expect(await m.find({ text: `  CUSTOMER  ${CUST}` })).toBeDefined()
+  await m.unmount()
+  const d = await mount($, { surface: 'desktop' } as any)
+  await d.press({ key: 'tab-rules' })
+  expect(JSON.stringify(await d.findAll({}))).not.toContain(CUST)
+  expect(await d.find({ text: `CUSTOMER  ${CUST.length} chars` })).toBeDefined()
+  await d.press({ key: 'value-x-1' })
+  expect(JSON.parse(files.get(RULES)!).values).toEqual([{ text: 'ab', label: 'X' }])
+  expect(await d.find({ text: /removed value 2/ })).toBeDefined()
+})

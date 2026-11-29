@@ -356,8 +356,10 @@ export const migrate = (t: string) => {
 type Tab = 'session' | 'rules'
 // help and guide open Session with its help shown: the Help tab became a toggle on each tab
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
+// A value from the rules file's `values`: its text, label, ignoreCase, and its index in the raw list
+type Val = { text: string; label: string; ci: boolean; at: number }
 type Kept = { rules: unknown[]; compiled: Pattern[]; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envOn?: boolean; envSkip: string[]; saving: Promise<unknown>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -400,6 +402,14 @@ const take = (k: Kept, t: string) => {
   // the env keys never seeded; anything but a list of strings skips none
   const skip = JSON.parse(t).envSkip
   k.envSkip = Array.isArray(skip) && skip.every(x => typeof x === 'string') ? skip : []
+  // literal values, each kept only as a picked value would be (pickable) under a label; the raw
+  // list is what a save writes back, so an entry skipped here is never lost
+  const vals = JSON.parse(t).values
+  k.rawValues = Array.isArray(vals) ? vals : []
+  k.values = k.rawValues.flatMap((x: any, at) => {
+    const text = typeof x?.text === 'string' ? pickable(x.text) : undefined
+    return text === x?.text && typeof x?.label === 'string' && LABEL.test(x.label) ? [{ text, label: x.label, ci: x.ignoreCase === true, at }] : []
+  })
   k.compiled = compile(rules, YOURS)
 }
 // Every masked event comes through here (a row, an attachment, a tool's description), so the file is read only when its
@@ -460,6 +470,28 @@ const envTurn = async ($: EngineInterface, k: Kept, on: boolean) => {
   return await save($, k, rules => rules, { envFiles: on })
     ?? (on ? 'env files on, from the next prompt' : 'env files off. Values already masked stay masked')
 }
+// /redact mask LABEL: text, a literal value kept in the rules file's `values` and put in the
+// session's vault at once. No reply names the value: a reply to a typed command can reach the model.
+const maskValue = async ($: EngineInterface, k: Kept, typed: string) => {
+  const [, label = '', rest = ''] = /^([^:\s]*)\s*:\s*([\s\S]*)$/.exec(typed) ?? []
+  if (!LABEL.test(label)) return 'not added: give LABEL: text, the label in capitals, digits and _'
+  const text = pickable(rest)
+  if (!text) return 'not added: a value needs 4 to 16384 characters with a letter or digit'
+  await sync($, k)
+  const had = k.values.find(v => v.text === text)
+  if (had) return `already there, as value ${had.at + 1}`
+  const not = await save($, k, rules => rules, { values: [...k.rawValues, { text, label }] })
+  if (not) return not
+  await seedValues($, k)
+  return `masked as ${label} from now on, kept as value ${k.rawValues.length}`
+}
+// drops the rules file's value at raw index `at`; what the vault holds stays masked this session
+const removeValue = async ($: EngineInterface, k: Kept, at: number) => {
+  await sync($, k)
+  if (k.rawValues[at] === undefined) return 'no such value'
+  return await save($, k, rules => rules, { values: k.rawValues.filter((_, j) => j !== at) })
+    ?? `removed value ${at + 1}. Already masked, it stays masked this session`
+}
 const remove = async ($: EngineInterface, k: Kept, ref: string) => {
   await sync($, k)
   const i = pick(k, ref)
@@ -472,7 +504,7 @@ const REFUSED = /^(not added|not saved|nothing added|already|no such|env files a
 // /redact's reply to its arguments, undefined for the pane. It answers in a toast, never as text:
 // a command's output row is one the model reads, and none of /redact is its business
 // (prompt.submit drops the line itself).
-const USAGE = 'show | rules | help | test [text] | add <rule> | remove <n|name> | on <n|name> | off <n|name> | env on|off'
+const USAGE = 'show | rules | help | test [text] | add <rule> | remove <n|name> | on <n|name> | off <n|name> | env on|off | mask <LABEL: text>'
 // A reply is its text, raw; `/redact test` adds the vault to hide it with (its trial, which holds
 // the session's and what the sample matched). The caller composes the whole toast line and hides
 // it once: no prefix or cleanup step comes after the hiding.
@@ -480,6 +512,7 @@ type Reply = string | { text: string; vault: Held }
 const answer = async ($: EngineInterface, k: Kept, fromSettings: Pattern[], args: string): Promise<Reply | undefined> => {
   const [, verb = '', rest = ''] = /^\s*(\S*)\s*([\s\S]*?)\s*$/.exec(args) ?? []
   if (verb === 'add') return add($, k, rest)
+  if (verb === 'mask') return maskValue($, k, rest)
   if (verb === 'off' || verb === 'on') return turn($, k, rest, verb === 'on')
   if (verb === 'remove') return remove($, k, rest)
   if (verb === 'env' && (rest === 'on' || rest === 'off')) return envTurn($, k, rest === 'on')
@@ -873,10 +906,23 @@ const seed = async ($: EngineInterface, h: Held, dir: string, seen: Seen, skip: 
   }
   return h.byValue.size - before
 }
+// Puts the rules file's values in this session's vault, as `value: LABEL`; again only when the
+// session id or the rules file's text changed, so a value forgotten in the pane stays out until then.
+const seedValues = async ($: EngineInterface, k: Kept) => {
+  const h = await hold($, k)
+  const at = `${h.id}\n${k.last}`
+  if (k.valuesAt === at) return
+  for (const v of k.values) mint(h, v.text, v.label, `value: ${v.label}`, v.ci)
+  await keep($, k, h)
+  k.valuesAt = at
+  badge($, k, h)
+}
 // Seeds this session's vault from the env files at `dir`, the session's folder when absent; a new
 // session id (a /clear) reads every file again. A failure is logged, never thrown: the prompt it
 // runs before still goes.
 const seedHere = async ($: EngineInterface, k: Kept, dir?: string) => {
+  try { await sync($, k); await seedValues($, k) }
+  catch (err) { $.ui.log(`redact: values not seeded: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
   try {
     await sync($, k)
     if (k.envOn === false) return
@@ -952,7 +998,7 @@ export const register: Register = (on, options) => {
   const fromSettings = compile(settings.flatMap(line => lineFault(line) ? [] : [read(line)]), 'pattern from settings')
   const skipped = settings.flatMap((src, i) => lineFault(src) ? [`#${i + 1}`] : [])
   // note: the pane's answer to its last add, remove or forget
-  const kept: Kept = { rules: [], compiled: [], note: '', extra: fromSettings.length, envSkip: [], saving: Promise.resolve(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
+  const kept: Kept = { rules: [], compiled: [], note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
   // The tamper guard is off while redact is being developed (it refuses the work on its own
   // files); the tests turn it on with this undeclared option. Default it back to on before release.
   const guarded = options.guard === true
@@ -1632,6 +1678,20 @@ export const register: Register = (on, options) => {
             })}
             {addForm()}
           </Box>
+          {/* only when the file lists one: a value's text on the terminal, as a rule's regex shows
+              there; elsewhere its label and length, never the text, which the vault may not hold */}
+          {kept.values.length > 0 && <Box flexDirection="column">
+            {section('sec-values', 'Values', count(kept.values.length, 'value'))}
+            {tip(`Each exact text masks as its label in every session. Saved in ${tilde(file)}; add one with /redact mask LABEL: text.`)}
+            {kept.values.map(v => (
+              <Box key={`value-${v.at}`} justifyContent="space-between" columnGap={1}>
+                <Box flexShrink={1}><Text wrap="truncate-middle">{e.surface === 'terminal' ? clean(lf(`${desk ? '' : '  '}${v.label}  ${v.text}`)).replace(/\n/g, '⏎') : `${desk ? '' : '  '}${v.label}  ${v.text.length} chars`}</Text></Box>
+                <Box flexShrink={0}>
+                  <Button key={`value-x-${v.at}`} label="remove value" plain onPress={async () => redraw(await removeValue($, kept, v.at))}><Text dimColor>✗</Text></Button>
+                </Box>
+              </Box>
+            ))}
+          </Box>}
           <Box flexDirection="column">
             <Box gap={1}>
               <Box flexShrink={1} flexGrow={desk ? 1 : undefined}>{section('sec-test', 'Test', sample ? `${hits.length} matched` : undefined)}</Box>
