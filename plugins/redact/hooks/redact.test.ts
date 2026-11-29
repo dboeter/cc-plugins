@@ -986,6 +986,17 @@ test('envSkip in the rules file keeps its keys out of seeding; the pane\'s ✗ o
   expect((store.get('vault:s1') as any).ph).toEqual({})
 })
 
+test('a key removed from envSkip is seeded at the next prompt, its env file untouched', async ($, on) => {
+  const { files, entered } = world(on, {}, { [RULES]: JSON.stringify({ envSkip: ['A_KEY'], rules: ON }), '/p/.env': `A_KEY=${ACME}` })
+  listed(on, files)
+  on('session.cwd', () => ({ value: '/p' }))
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
+  expect(await entered($, `id ${ACME}`)).toBe(`id ${ACME}`)
+  files.set(RULES, JSON.stringify({ envSkip: [], rules: ON }))
+  expect(await entered($, `id ${ACME}`)).toBe(`id ${ph('A_KEY')}`)
+})
+
 test('an envSkip that is no list of strings skips nothing', async ($, on) => {
   const { store, files } = world(on, {}, { [RULES]: JSON.stringify({ envSkip: 'A_KEY', rules: ON }), '/p/.env': `A_KEY=${ACME}` })
   listed(on, files)

@@ -408,7 +408,10 @@ const take = (k: Kept, t: string) => {
   k.envOn = JSON.parse(t).envFiles !== false
   // the env keys never seeded; anything but a list of strings skips none
   const skip = JSON.parse(t).envSkip
+  const was = k.envSkip
   k.envSkip = Array.isArray(skip) && skip.every(x => typeof x === 'string') ? skip : []
+  // seeding reads only changed files, so a key taken off the list is seeded only once all are read again
+  if (JSON.stringify(was) !== JSON.stringify(k.envSkip)) k.env = undefined
   // literal values, each kept only as a picked value would be (pickable) under a label; the raw
   // list is what a save writes back, so an entry skipped here is never lost
   const vals = JSON.parse(t).values
