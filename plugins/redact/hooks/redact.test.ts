@@ -43,6 +43,20 @@ test('what the examples could misread is left alone', () => {
   ]) expect(m1(s)).toBe(s)
 })
 
+test('the email example leaves systemd units, a code call and the password and host of a URL alone', () => {
+  for (const s of [
+    'systemctl restart getty' + '@tty1.service', 'user' + '@1000.service', 'sshd' + '@0.socket', 'x' + '@ab.cd.target',
+    'run-u' + '@home.mount', 'backup' + '@daily.timer', 'user' + '@1000.slice', 'systemd-fsck' + '@dev-sda1.device',
+    'session' + '@c1.scope', 'a' + '@b.path', 'dev-sda2' + '@x.swap', 'proc-sys' + '@fs.automount',
+    'call obj' + '@foo.bar()', 'self.items' + '@api.client.fetch(x)',
+    'https://user:hunter2' + '@db.example.com/x', 'redis://default:pw.x' + '@cache.example.org:6379',
+  ]) expect(m1(s)).toBe(s)
+  // an address beside them still masks
+  expect(m1(`unit getty${'@'}tty1.service, mail ${MAIL}.`)).toBe(`unit getty${'@'}tty1.service, mail ${ph('EMAIL')}.`)
+  expect(m1(`(${MAIL})`)).toBe(`(${ph('EMAIL')})`)
+  expect(m1(`https://example.com/?to=${MAIL}`)).toBe(`https://example.com/?to=${ph('EMAIL')}`)
+})
+
 test("the README's partial-masking rules keep an address's domain and a key's prefix readable", () => {
   // the README's rules file, as it shows it
   const { rules } = JSON.parse(String.raw`{
@@ -937,6 +951,30 @@ test('the equivalents seed too: .envrc, .dev.vars, *.env, a compose file\'s env_
   expect(vault.by[ph('F_KEY')]).toBe('config/web.env: F_KEY')
 })
 
+test('envSkip in the rules file keeps its keys out of seeding; the pane\'s ✗ on a seeded row adds its key, so it stays out when the file changes', async ($, on) => {
+  const other = 'zeta' + '_q8w7e6r5'
+  const { store, files, entered } = world(on, {}, { [RULES]: JSON.stringify({ envSkip: ['B_KEY'], rules: ON }), '/p/.env': `A_KEY=${ACME}\nB_KEY=${other}` })
+  listed(on, files)
+  on('session.cwd', () => ({ value: '/p' }))
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
+  expect((store.get('vault:s1') as any).ph).toEqual({ [ph('A_KEY')]: ACME })
+  const m = await mount($)
+  await m.press({ key: `forget-${ph('A_KEY')}` })
+  expect(JSON.parse(files.get(RULES)!)).toEqual({ envSkip: ['B_KEY', 'A_KEY'], rules: ON })
+  files.set('/p/.env', `A_KEY=${ACME}\nB_KEY=${other}\nC=1`)
+  expect(await entered($, `id ${ACME} ${other}`)).toBe(`id ${ACME} ${other}`)
+  expect((store.get('vault:s1') as any).ph).toEqual({})
+})
+
+test('an envSkip that is no list of strings skips nothing', async ($, on) => {
+  const { store, files } = world(on, {}, { [RULES]: JSON.stringify({ envSkip: 'A_KEY', rules: ON }), '/p/.env': `A_KEY=${ACME}` })
+  listed(on, files)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
+  expect((store.get('vault:s1') as any).ph).toEqual({ [ph('A_KEY')]: ACME })
+})
+
 test('envFiles: false in the rules file turns env seeding off; /redact env on turns it back on, the rules kept', async ($, on) => {
   const { store, files, entered } = world(on, {}, { [RULES]: JSON.stringify({ envFiles: false, rules: ON }), '/p/.env': `A_KEY=${ACME}` })
   listed(on, files)
@@ -1123,6 +1161,15 @@ test('isEnvSecret leaves benign config values readable while still masking secre
     ['AWS_REGION', 'us-east-1'],
     ['GCP_REGION', 'europe-west1'],
     ['NODE_VERSION', 'v18.17.0'],
+    ['IMAGE', 'node:20-alpine'],
+    ['BASE_IMAGE', 'ghcr.io/org/img:v1.2'],
+    ['APP_IMAGE', 'ghcr.io/org/app' + '@sha256:' + 'ab12'.repeat(16)],
+    ['CORS_ORIGINS', 'http://localhost:3000,http://localhost:5173'],
+    ['ALLOWED_ORIGINS', 'https://app.example.com, https://api.example.com/v1'],
+    ['GIT_SHA', '3f2a9c1'],
+    ['COMMIT', '3f2a9c1e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a39'],
+    ['AWS_PROFILE', 'dev-admin2'],
+    ['BUCKET', 'my-bucket-2024'],
   ] as const) {
     expect([k, v, isEnvSecret(k, v)]).toEqual([k, v, false])
   }
@@ -1162,6 +1209,14 @@ test('isEnvSecret leaves benign config values readable while still masking secre
     ['SHORT_BLOB', '/aB3dE6gH9jK2mN5/qR8sT1uV4wX7yZ0'],
     ['MIXED_BLOB', '/abcDEFghiJKL/mnoPQRstuVWX'],
     ['FAKE_TZ', 'Europe/aB3dE6gH9jK2mN5pQ8rS'],
+    ['LOGIN', 'admin:hunter22'],
+    ['IMAGE_TOKEN', 'node:20-alpine'],
+    ['BUILD_ID', '0123456789abcdef0123456789abcdef'],
+    ['GIT_TOKEN', '3f2a9c1e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a39'],
+    ['CORS_ORIGINS', 'http://localhost:3000,postgres://user:s3cr3t' + '@localhost:5432/mydb'],
+    ['AWS_PROFILE', 'aB3dE6gH9jK2mN5pQ8rS'],
+    ['BUCKET_KEY', 'my-bucket-2024'],
+    ['BASE_IMAGE', 'ghcr.io/org/img:aB3dE6gH9jK2mN5pQ8rS'],
   ] as const) {
     expect([k, v, isEnvSecret(k, v)]).toEqual([k, v, true])
   }

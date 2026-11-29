@@ -50,9 +50,12 @@ export const EXAMPLES: Rule[] = [
     replacement: 'API_KEY', enabled: false },
   // Starts where a run of address characters does, so a local part past 64 is left whole rather
   // than cut. Not `git@`, a git host's ssh user; a TLD of letters leaves `react@18.2.0` alone,
-  // `(?![1-9]x\.)` an image's `@2x.png`.
+  // `(?![1-9]x\.)` an image's `@2x.png`. Not the `pass@host` of `scheme://user:pass@host`, nor a
+  // systemd unit (`getty@tty1.service`) or a call (`obj@foo.bar()`): the TLD is no unit suffix and
+  // no `(` follows it. The domain ends where no `.label` follows, so a rejected TLD is not
+  // traded for a shorter domain.
   { name: 'Example: email addresses',
-    pattern: /(?<![\w.+-])(?!git@)[\w.+-]{1,64}@(?![1-9]x\.)(?:[\w-]{1,63}\.){1,8}[A-Za-z]{2,24}(?![\w-])/.source,
+    pattern: /(?<![\w.+-])(?!git@)[\w.+-]{1,64}(?<!:\/\/[^\s\/@:]{1,64}:[^\s\/@]{0,128})@(?![1-9]x\.)(?:[\w-]{1,63}\.){1,8}(?!(?:service|socket|target|mount|timer|slice|path|device|scope|swap|automount)(?![\w-]))[A-Za-z]{2,24}(?![\w-]|\.[\w-]|\()/.source,
     replacement: 'EMAIL', enabled: false },
 ]
 
@@ -125,10 +128,11 @@ const fromDraft = (d: Draft): Rule => {
 // A session's vault: the next number per label and each placeholder's value, as the store keeps
 // it, and which rule or pattern masked each (`by`, absent from a vault saved before it was
 // kept); `ci` marks the placeholders an ignoreCase rule masked, which match in any case (absent
-// from a vault saved before it was kept); `at` is when it last changed, for pruning. Held adds
+// from a vault saved before it was kept); `env` the env key a seeded one came from, for the
+// pane's forget to skip; `at` is when it last changed, for pruning. Held adds
 // the reverse index and the known-values pattern, both rebuilt from `ph`, and whether it changed
 // since it was saved. `known` is undefined until knownOf builds it, null when the vault is empty.
-type Vault = { at: number; n: Record<string, number>; ph: Record<string, string>; by?: Record<string, string>; ci?: Record<string, true> }
+type Vault = { at: number; n: Record<string, number>; ph: Record<string, string>; by?: Record<string, string>; ci?: Record<string, true>; env?: Record<string, string> }
 type Known = { re: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string }[] }
 type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: Known | null; dirty: boolean }
 export const fresh = (id = ''): Held => ({ id, v: { at: 0, n: {}, ph: {} }, byValue: new Map(), dirty: false })
@@ -353,7 +357,7 @@ type Tab = 'session' | 'rules'
 // help and guide open Session with its help shown: the Help tab became a toggle on each tab
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
 type Kept = { rules: unknown[]; compiled: Pattern[]; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envOn?: boolean; saving: Promise<unknown>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envOn?: boolean; envSkip: string[]; saving: Promise<unknown>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -393,6 +397,9 @@ const take = (k: Kept, t: string) => {
   k.broken = undefined
   k.rules = rules
   k.envOn = JSON.parse(t).envFiles !== false
+  // the env keys never seeded; anything but a list of strings skips none
+  const skip = JSON.parse(t).envSkip
+  k.envSkip = Array.isArray(skip) && skip.every(x => typeof x === 'string') ? skip : []
   k.compiled = compile(rules, YOURS)
 }
 // Every masked event comes through here (a row, an attachment, a tool's description), so the file is read only when its
@@ -543,17 +550,26 @@ const drop = (h: Held, p: string) => {
   delete h.v.ph[p]
   delete h.v.by?.[p]
   delete h.v.ci?.[p]
+  delete h.v.env?.[p]
   h.byValue.delete(value)
   h.known = undefined
   h.dirty = true
   return true
 }
+// A seeded value's key goes in `envSkip`, so the value stays out when its file changes; a
+// value seeded before the vault kept its key is only forgotten.
 const forget = async ($: EngineInterface, k: Kept, p: string) => {
   const h = await hold($, k)
+  const key = h.v.env?.[p]
   if (!drop(h, p)) return 'already forgotten'
   await keep($, k, h)
   badge($, k, h)
-  return `forgot ${p}. Claude can no longer use it`
+  const said = `forgot ${p}. Claude can no longer use it`
+  if (key === undefined) return said
+  await sync($, k)
+  if (k.envSkip.includes(key)) return said
+  const not = await save($, k, rules => rules, { envSkip: [...k.envSkip, key] })
+  return not ? `${said}; its key stays seeded, ${not}` : `${said}, and its env key is no longer seeded`
 }
 // every placeholder at once, in one save
 const forgetAll = async ($: EngineInterface, k: Kept) => {
@@ -784,12 +800,30 @@ const isBenignTz = (v: string) => PLAIN_TZ.test(v) && !v.split('/').some(tokenLi
 const PLAIN_LOCALE = /^[a-z]{2,3}(?:_[A-Z]{2})?\.(?:UTF-?8|ASCII|ISO-8859-\d+)$/i
 const PLAIN_REGION = /^(?:(?:us|eu|ap|ca|sa|me|af|il|cn|us-gov)-(?:north|south|east|west|central|northeast|northwest|southeast|southwest)-\d|(?:us|europe|asia|australia|northamerica|southamerica|me|africa)-(?:north|south|east|west|central|northeast|northwest|southeast|southwest)\d)$/
 const PLAIN_SEMVER = /^v?\d+\.\d+\.\d+(?:-[a-z0-9.]{1,12})?$/
+// A container image: `name:tag` alone reads like `user:pass`, so under an IMAGE key only, or with a
+// registry or path (`ghcr.io/org/img:tag`) or a digest (`img@sha256:…`); a token-like tag is no tag.
+const IMAGE_REF = /^(?:[a-z0-9]+(?:[._-][a-z0-9]+)*(?::\d{1,5})?\/)*[a-z0-9]+(?:[._-][a-z0-9]+)*(?::([\w][\w.-]{0,127}))?(?:@sha256:[0-9a-f]{64})?$/
+const IMAGE_KEY = /(?:^|[_.-])(?:IMAGE|IMG)(?:$|[_.-])/i
+const isBenignImage = (key: string, v: string) => {
+  const m = IMAGE_REF.exec(v)
+  return !!m && (IMAGE_KEY.test(key) || v.includes('/') || v.includes('@')) && !(m[1] && tokenLikeSegment(m[1]))
+}
+// a comma list of benign URLs (CORS_ORIGINS=http://localhost:3000,http://localhost:5173)
+const isBenignUrlList = (v: string) => v.includes(',') && v.split(',').every(x => isBenignUrl(x.trim()))
+// a commit's hex SHA under a key that names one
+const SHA_KEY = /(?:^|[_.-])(?:SHA|COMMIT|REV|REVISION)(?:$|[_.-])/i
+// a profile or bucket name: lowercase words and digits (AWS_PROFILE=dev-admin2, BUCKET=my-bucket-2024)
+const NAME_KEY = /(?:^|[_.-])(?:PROFILE|BUCKET)(?:$|[_.-])/i
+const PLAIN_NAME = /^[a-z0-9]+(?:[._-][a-z0-9]+){0,7}$/
 export const isEnvSecret = (key: string, value: string) => {
   if (value.includes(OPEN) || REF.test(value) || !strong(value)) return false
   const secretKey = SECRET_KEY.test(key)
   if (isBenignPath(value) && (!secretKey || (PATH_KEY.test(key) && !HOOK_KEY.test(key)))) return false
   if (secretKey) return true
   if (isBenignUrl(value) || isBenignAddr(value) || PLAIN_DATE.test(value) || isBenignTz(value) || PLAIN_LOCALE.test(value) || PLAIN_REGION.test(value) || PLAIN_SEMVER.test(value)) return false
+  if (isBenignImage(key, value) || isBenignUrlList(value)) return false
+  if (SHA_KEY.test(key) && /^[0-9a-f]{7,40}$/i.test(value)) return false
+  if (NAME_KEY.test(key) && PLAIN_NAME.test(value)) return false
   return true
 }
 export const envValues = (text: string) => text.split(/\r?\n/).flatMap(l => {
@@ -802,8 +836,8 @@ export const envValues = (text: string) => text.split(/\r?\n/).flatMap(l => {
 // with no rule on. Only a `strong` value: `PORT=3000` or `DEBUG=true`, vaulted, would mask
 // every 3000 and true all session. A value the vault holds keeps its placeholder. The number added.
 // Run again before every prompt with the session's `seen`: a file is read only when its time or
-// size changed since, and only then are its values put in, so a value forgotten in the pane stays
-// out until its file changes.
+// size changed since, and only then are its values put in. A key in `skip` (envSkip) is never put
+// in; the pane's forget adds a seeded value's key there, so it stays out when its file changes.
 type Seen = Map<string, { sig: string; got: any }>
 const reread = async <T,>($: EngineInterface, seen: Seen, path: string, parse: (t: string) => T) => {
   const st = await $.fs.stat(path).catch(() => undefined)
@@ -814,7 +848,7 @@ const reread = async <T,>($: EngineInterface, seen: Seen, path: string, parse: (
   seen.set(path, { sig, got })
   return { got, changed: true }
 }
-const seed = async ($: EngineInterface, h: Held, dir: string, seen: Seen) => {
+const seed = async ($: EngineInterface, h: Held, dir: string, seen: Seen, skip: readonly string[] = []) => {
   const before = h.byValue.size
   const base = dir.replace(/[\\/]+$/, '')
   const entries = (await $.fs.list(dir)).filter(f => f.kind !== 'dir').map(f => f.name).sort()
@@ -831,9 +865,10 @@ const seed = async ($: EngineInterface, h: Held, dir: string, seen: Seen) => {
     const { got, changed } = await reread($, seen, path, envValues)
     if (!changed) continue
     for (const { key, value } of got) {
-      if (!isEnvSecret(key, value)) continue
+      if (skip.includes(key) || !isEnvSecret(key, value)) continue
       const label = key.toUpperCase().replace(/[.-]/g, '_')
-      mint(h, value, LABEL.test(label) ? label : 'ENV', `${name}: ${key}`)
+      const p = mint(h, value, LABEL.test(label) ? label : 'ENV', `${name}: ${key}`)
+      if (h.v.by?.[p] === `${name}: ${key}`) (h.v.env ??= {})[p] = key
     }
   }
   return h.byValue.size - before
@@ -847,7 +882,7 @@ const seedHere = async ($: EngineInterface, k: Kept, dir?: string) => {
     if (k.envOn === false) return
     const h = await hold($, k)
     if (k.env?.id !== h.id) k.env = { id: h.id, seen: new Map() }
-    const n = await seed($, h, dir ?? await $.session.cwd(), k.env.seen)
+    const n = await seed($, h, dir ?? await $.session.cwd(), k.env.seen, k.envSkip)
     await keep($, k, h)
     badge($, k, h)
     if (n) told($, `redact: masked ${n} value${n > 1 ? 's' : ''} from .env files (/redact)`)
@@ -917,7 +952,7 @@ export const register: Register = (on, options) => {
   const fromSettings = compile(settings.flatMap(line => lineFault(line) ? [] : [read(line)]), 'pattern from settings')
   const skipped = settings.flatMap((src, i) => lineFault(src) ? [`#${i + 1}`] : [])
   // note: the pane's answer to its last add, remove or forget
-  const kept: Kept = { rules: [], compiled: [], note: '', extra: fromSettings.length, saving: Promise.resolve(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
+  const kept: Kept = { rules: [], compiled: [], note: '', extra: fromSettings.length, envSkip: [], saving: Promise.resolve(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
   // The tamper guard is off while redact is being developed (it refuses the work on its own
   // files); the tests turn it on with this undeclared option. Default it back to on before release.
   const guarded = options.guard === true
