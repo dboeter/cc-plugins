@@ -485,10 +485,13 @@ const maskValue = async ($: EngineInterface, k: Kept, typed: string) => {
   await seedValues($, k)
   return `masked as ${label} from now on, kept as value ${k.rawValues.length}`
 }
-// drops the rules file's value at raw index `at`; what the vault holds stays masked this session
-const removeValue = async ($: EngineInterface, k: Kept, at: number) => {
+// drops the rules file's value the pane drew; what the vault holds stays masked this session. Found
+// by its text and label, not the drawn index: the file may have been edited since the pane drew.
+const removeValue = async ($: EngineInterface, k: Kept, drawn: { text: string; label: string; at: number }) => {
   await sync($, k)
-  if (k.rawValues[at] === undefined) return 'no such value'
+  const same = (x: any) => x?.text === drawn.text && x?.label === drawn.label
+  const at = same(k.rawValues[drawn.at]) ? drawn.at : k.rawValues.findIndex(same)
+  if (at < 0) return 'no such value'
   return await save($, k, rules => rules, { values: k.rawValues.filter((_, j) => j !== at) })
     ?? `removed value ${at + 1}. Already masked, it stays masked this session`
 }
@@ -1687,7 +1690,7 @@ export const register: Register = (on, options) => {
               <Box key={`value-${v.at}`} justifyContent="space-between" columnGap={1}>
                 <Box flexShrink={1}><Text wrap="truncate-middle">{e.surface === 'terminal' ? clean(lf(`${desk ? '' : '  '}${v.label}  ${v.text}`)).replace(/\n/g, '⏎') : `${desk ? '' : '  '}${v.label}  ${v.text.length} chars`}</Text></Box>
                 <Box flexShrink={0}>
-                  <Button key={`value-x-${v.at}`} label="remove value" plain onPress={async () => redraw(await removeValue($, kept, v.at))}><Text dimColor>✗</Text></Button>
+                  <Button key={`value-x-${v.at}`} label="remove value" plain onPress={async () => redraw(await removeValue($, kept, v))}><Text dimColor>✗</Text></Button>
                 </Box>
               </Box>
             ))}

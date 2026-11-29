@@ -325,3 +325,12 @@ test('a value in the rules file has a row with its label, its text on the termin
   expect(JSON.parse(files.get(RULES)!).values).toEqual([{ text: 'ab', label: 'X' }])
   expect(await d.find({ text: /removed value 2/ })).toBeDefined()
 })
+
+test('a value\'s ✗ drops the value it was drawn for, though the rules file was edited by hand since', async ($, on) => {
+  const { files } = world(on, {}, { [RULES]: file([], { values: [{ text: 'ab', label: 'X' }, { text: CUST, label: 'CUSTOMER' }] }) })
+  const m = await rulesTab($)
+  const other = { text: 'Other' + ' Person', label: 'NAME' }
+  files.set(RULES, file([], { values: [other, { text: 'ab', label: 'X' }, { text: CUST, label: 'CUSTOMER' }] }))
+  await m.press({ key: 'value-x-1' })
+  expect(JSON.parse(files.get(RULES)!).values).toEqual([other, { text: 'ab', label: 'X' }])
+})
