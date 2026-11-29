@@ -1031,10 +1031,14 @@ export const register: Register = (on, options) => {
   // ---- Restoring: the real values, where they run or are drawn on this machine.
 
   on('tool.call', async ($, e, next) => {
-    const h = await hold($, kept)
+    // No opening bracket, nothing to restore: the vault is not read, so a store that can't be read
+    // refuses only the calls that carry a placeholder. The guard below still runs.
+    let open = false
+    deep(e, s => { open ||= s.includes(OPEN); return s })
+    const h = open ? await hold($, kept) : undefined
     const missing = new Set<string>()
     const masked = MODEL_FIELDS[e.tool] ?? []
-    const input = Object.fromEntries(Object.entries(e).map(([k, x]) =>
+    const input = !h ? e : Object.fromEntries(Object.entries(e).map(([k, x]) =>
       [k, masked.includes(k) ? x : deep(x, s => restore(s, h, missing))])) as typeof e
     if (missing.size) {
       const names = [...missing].join(', ')

@@ -279,6 +279,19 @@ test("a vault that can't be read sends every judged call to the person, never to
   expect(asked).toBe(0)
 })
 
+test("a vault that can't be read refuses only a call that carries a placeholder", async ($, on) => {
+  on('session.id', () => ({ value: 's1' }))
+  on('store.get', () => { throw new Error('store down') })
+  const ran: any[] = []
+  on('tool.call', async (_$: any, e: any) => { ran.push(e); return { result: {} } as any })
+  const plain: any = await $.tool.call({ tool: 'Bash', command: 'ls' } as any)
+  expect(plain.deny).toBeUndefined()
+  expect(ran.map(e => e.command)).toEqual(['ls'])
+  const carried: any = await $.tool.call({ tool: 'Bash', command: `echo ${ph('API_KEY')}` } as any)
+  expect(carried.deny).toContain('did not run')
+  expect(ran.length).toBe(1)
+})
+
 test('a placeholder the vault does not hold refuses the call and tells the person; its escape writes the literal', async ($, on) => {
   world(on, HOLDS_GH)
   const toasts = toasted(on)
