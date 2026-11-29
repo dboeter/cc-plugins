@@ -613,6 +613,14 @@ const keep = ($: EngineInterface, k: Kept, h: Held) => {
     catch (err) { h.dirty = true; throw err }
   })
 }
+// Marks the session's vault as used now, so `prune` goes by last use: a session resumed for weeks
+// that masks nothing new keeps its vault. In the save queue, so it never lands over a newer copy.
+const touch = ($: EngineInterface, k: Kept) => k.saving = k.saving.catch(() => {}).then(async () => {
+  const h = await hold($, k)
+  if (!Object.keys(h.v.ph).length) return // an empty vault is not stored
+  h.v.at = await $.clock.now()
+  await $.store.set(VAULT + h.id, h.v)
+})
 const GUIDE_ID = 'redact:placeholders'
 export const PLACEHOLDER_GUIDE = [
   `Tokens shaped like ${OPEN}LABEL_n⟧ (such as ${OPEN}API_KEY_n⟧) are live value handles substituted automatically with their real values before any tool runs.`,
@@ -631,7 +639,7 @@ const masker = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[]) =>
   const patterns = [...k.compiled, ...fixed]
   return { h, m: (s: string) => mask(s, h, patterns), done: async () => { await keep($, k, h); badge($, k, h) } }
 }
-// drops the vaults of sessions untouched for KEEP_MS; a --resume of one finds its placeholders gone
+// drops the vaults of sessions not used for KEEP_MS (a session's start marks it used); a --resume of one finds its placeholders gone
 const prune = async ($: EngineInterface) => {
   const now = await $.clock.now()
   for (const key of await $.store.keys()) {
@@ -882,6 +890,7 @@ export const register: Register = (on, options) => {
     try { await prune($) } catch (err) { $.ui.log(`redact: old vaults not pruned: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
     try { await sync($, kept); badge($, kept, await hold($, kept)) } // a --resume starts with a vault
     catch (err) { $.ui.log(`redact: vault not loaded: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
+    try { await touch($, kept) } catch (err) { $.ui.log(`redact: vault time not refreshed: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
     // the project's env values, masked from the first request on
     await seedHere($, kept, e.cwd)
     return next(e)

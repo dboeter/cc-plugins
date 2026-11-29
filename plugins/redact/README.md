@@ -139,6 +139,6 @@ Permission rules and a managed-settings entry hold where the plugin's own guard 
 
 ## What it does on your machine
 
-- **Storage**: your rules in `~/.claude/redact-rules.json`; in the plugin's store, `~/.claude/plugins/store/redact_*.json`, a vault per session, holding that session's real values in plain text. A vault untouched for 30 days is dropped when a session starts; a `--resume` of that session then refuses its placeholders.
+- **Storage**: your rules in `~/.claude/redact-rules.json`; in the plugin's store, `~/.claude/plugins/store/redact_*.json`, a vault per session, holding that session's real values in plain text. A vault not used for 30 days (its session neither started nor masked a new value) is dropped when a session starts; a `--resume` of that session then refuses its placeholders.
 - **Files**: it reads a settings file that a Write or Edit is about to change, to compare its own entries before and after. It writes nothing but its store and your rules file, reads `~/.claude/redact-patterns.txt` once, to move an older version's patterns, and at each session start and before each prompt lists the folder it starts in, and reads its env files, its compose files and the env files those name when they changed. The transcript file keeps a tool's own record (what the terminal draws, a Read's file content say) as the tool made it; what the model is sent is masked.
 - **Network**: nothing.

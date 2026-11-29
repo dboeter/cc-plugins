@@ -126,7 +126,7 @@ const world = (on: any, entries: Record<string, unknown> = {}, given: Record<str
   const store = new Map(Object.entries(entries))
   const files = new Map(Object.entries(given))
   let last = ''
-  mock.clock(on, { now: 40 * DAY })
+  const clock = mock.clock(on, { now: 40 * DAY })
   on('session.id', () => ({ value: 's1' }))
   on('store.get', (_$: any, e: any) => ({ value: store.get(e.key) }))
   on('store.set', (_$: any, e: any) => { store.set(e.key, e.value); return { value: undefined } })
@@ -141,7 +141,7 @@ const world = (on: any, entries: Record<string, unknown> = {}, given: Record<str
   on('fs.stat', (_$: any, e: any) => ({ value: { kind: 'file', size: files.get(e.path)?.length ?? 0, mtimeMs: mtimes.get(e.path) ?? 0, isLink: e.path in links, realPath: links[e.path] ?? e.path } }))
   on('prompt.submit', (_$: any, e: any) => { last = e.text; return { text: e.text } })
   const entered = async ($: any, text: string) => { await $.prompt.submit({ text, origin: { kind: 'composer' } }); return last }
-  return { store, files, entered, mtimes, reads }
+  return { store, files, entered, mtimes, reads, clock }
 }
 const DAY = 24 * 3600 * 1000
 // the rules file, a rules file of these rules, and the rules a file holds
@@ -320,11 +320,31 @@ test('the terminal draws the real values; a remote surface keeps the placeholder
   expect(drawn).toEqual([`terminal: uses ${GH}`, `mobile: uses ${ph('API_KEY')}`])
 })
 
-test('a vault untouched for 30 days is dropped at the start of a session', async ($, on) => {
+test('a vault not used for 30 days is dropped at the start of a session', async ($, on) => {
   const { store } = world(on, { 'vault:old': { at: 1, n: {}, ph: {} }, 'vault:s1': { at: 39 * DAY, n: {}, ph: {} }, other: [] })
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   expect([...store.keys()]).toEqual(['vault:s1', 'other'])
+})
+
+test("a session's start refreshes its vault's time, so pruning goes by last use, not last change", async ($, on) => {
+  const { store, clock } = world(on, { 'vault:s1': { at: 15 * DAY, n: { API_KEY: 1 }, ph: { [ph('API_KEY')]: GH } } })
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect((store.get('vault:s1') as any).at).toBe(40 * DAY)
+  await clock.advance(20 * DAY)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(store.has('vault:s1')).toBe(true)
+})
+
+test("a session starts though its vault's time can't be refreshed", async ($, on) => {
+  on('session.id', () => ({ value: 's1' }))
+  on('store.get', () => ({ value: HOLDS_GH['vault:s1'] }))
+  on('store.set', () => { throw new Error('store down') })
+  let started = false
+  on('session.start', (_$: any, e: any) => { started = true; return { cwd: e.cwd } })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(started).toBe(true)
 })
 
 test('a pattern from the options is masked too', { options: { patterns: ['acme_[a-z0-9]{8}'] } }, async ($, on) => {
