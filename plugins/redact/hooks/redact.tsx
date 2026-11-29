@@ -408,7 +408,7 @@ const take = (k: Kept, t: string) => {
   k.rawValues = Array.isArray(vals) ? vals : []
   k.values = k.rawValues.flatMap((x: any, at) => {
     const text = typeof x?.text === 'string' ? pickable(x.text) : undefined
-    return text === x?.text && typeof x?.label === 'string' && LABEL.test(x.label) ? [{ text, label: x.label, ci: x.ignoreCase === true, at }] : []
+    return text !== undefined && text === x.text && typeof x?.label === 'string' && LABEL.test(x.label) ? [{ text, label: x.label, ci: x.ignoreCase === true, at }] : []
   })
   k.compiled = compile(rules, YOURS)
 }

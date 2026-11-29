@@ -1244,7 +1244,7 @@ test('env seeding leaves benign URLs, addresses, paths and timezones readable in
 // A literal value kept in the rules file: a customer name, split so no rule of the live plugin reads it
 const CUST = 'Jane' + ' Q Customer'
 test('values in the rules file seed every session, env files off too, under their label; an invalid entry is skipped', async ($, on) => {
-  const values = [{ text: CUST, label: 'CUSTOMER', ignoreCase: true }, { text: 'ab', label: 'X' }, { text: 'Some' + ' Name', label: 'bad label' }, 'nope']
+  const values = [{ label: 'NOTEXT' }, { text: CUST, label: 'CUSTOMER', ignoreCase: true }, { text: 'ab', label: 'X' }, { text: 'Some' + ' Name', label: 'bad label' }, 'nope']
   const { store, entered } = world(on, {}, { [RULES]: JSON.stringify({ envFiles: false, values, rules: ON }) })
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
