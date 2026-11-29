@@ -109,8 +109,16 @@ test('a held value comes back in another case: an ignoreCase rule\'s value or an
 test('a held value comes back URL-encoded and masks under its own placeholder; slashes, quotes and mailto: still mask', () => {
   const h = fresh()
   mask(MAIL, h, EX)
-  expect(mask(`?to=${MAIL.replace('@', '%40')}&x=1`, h, [])).toBe(`?to=${ph('EMAIL')}&x=1`)
-  expect(mask(`?to=${MAIL.replace('@', '%40').toUpperCase()}`, h, [])).toBe(`?to=${ph('EMAIL')}`)
+  // the encoded form gets a placeholder of its own, so restore gives back the encoded text
+  const enc = MAIL.replace('@', '%40')
+  expect(mask(`?to=${enc}&x=1`, h, [])).toBe(`?to=${ph('EMAIL', 2)}&x=1`)
+  expect(restore(`?to=${ph('EMAIL', 2)}&x=1`, h)).toBe(`?to=${enc}&x=1`)
+  expect(h.v.by?.[ph('EMAIL', 2)]).toBe(h.v.by?.[ph('EMAIL')])
+  expect(mask(`?to=${enc.toUpperCase()}`, h, [])).toBe(`?to=${ph('EMAIL', 2)}`)
+  const t = fresh()
+  mask('TOKEN=a&b9secret', t, [pat('(?<=TOKEN=)\\S+')])
+  expect(mask('?token=a%26b9secret&x=1', t, [])).toBe(`?token=${ph('SECRET', 2)}&x=1`)
+  expect(restore(`?token=${ph('SECRET', 2)}&x=1`, t)).toBe('?token=a%26b9secret&x=1')
   expect(mask(`mailto:${MAIL} "${MAIL}" /${MAIL}/ '${MAIL}'`, h, [])).toBe(`mailto:${ph('EMAIL')} "${ph('EMAIL')}" /${ph('EMAIL')}/ '${ph('EMAIL')}'`)
 })
 

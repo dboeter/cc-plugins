@@ -133,7 +133,7 @@ const fromDraft = (d: Draft): Rule => {
 // the reverse index and the known-values pattern, both rebuilt from `ph`, and whether it changed
 // since it was saved. `known` is undefined until knownOf builds it, null when the vault is empty.
 type Vault = { at: number; n: Record<string, number>; ph: Record<string, string>; by?: Record<string, string>; ci?: Record<string, true>; env?: Record<string, string> }
-type Known = { re: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string }[] }
+type Known = { re: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string }[]; enc: Map<string, { p: string; ci: boolean }> }
 type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: Known | null; dirty: boolean }
 export const fresh = (id = ''): Held => ({ id, v: { at: 0, n: {}, ph: {} }, byValue: new Map(), dirty: false })
 
@@ -204,7 +204,8 @@ const strong = (s: string) => s.length >= 8 && [/[A-Za-z]/, /[0-9]/, /[^A-Za-z0-
 // (Read's line number, grep -n's `path:12:` or `12-`, an indent). The prefix is at most 80
 // characters and ends on a non-word one, so a line run into a word is not the value's line.
 // Base64 and a `_` beside the value are not matched (ROADMAP). `alt` and `multi` map a match
-// back to its placeholder.
+// back to its placeholder; `enc` maps an encoded match to its value's placeholder, from which mask
+// mints the encoded text its own, so restore gives back the encoded text, not the raw value.
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')
 const anyCase = (src: string) => src.replace(/[A-Za-z]/g, c => `[${c.toLowerCase()}${c.toUpperCase()}]`)
 const LINE_GAP = '\\r?\\n(?:[^\\n]{0,79}?[^\\w\\n])?'
@@ -212,7 +213,7 @@ const encoded = (v: string) => { try { return encodeURIComponent(v) } catch { re
 const knownOf = (h: Held) => {
   if (h.known !== undefined) return h.known
   if (!h.byValue.size) return h.known = null
-  const forms: { text: string; src: string }[] = [], alt = new Map<string, string>(), multi: Known['multi'] = []
+  const forms: { text: string; src: string }[] = [], alt = new Map<string, string>(), multi: Known['multi'] = [], enc: Known['enc'] = new Map()
   for (const [v, p] of h.byValue) {
     const ci = caseless(h, v, p)
     const src = (t: string) => ci ? anyCase(escape(t)) : escape(t)
@@ -223,14 +224,19 @@ const knownOf = (h: Held) => {
     } else forms.push({ text: v, src: src(v) })
     if (ci) alt.set(v.toLowerCase(), p)
     const e = encoded(v)
-    if (e !== v) { forms.push({ text: e, src: src(e) }); alt.set(ci ? e.toLowerCase() : e, p) }
+    if (e !== v) { forms.push({ text: e, src: src(e) }); enc.set(ci ? e.toLowerCase() : e, { p, ci }) }
   }
   forms.sort((a, b) => b.text.length - a.text.length)
-  return h.known = { re: new RegExp('(?<!\\w)(?:' + forms.map(f => f.src).join('|') + ')(?!\\w)', 'g'), alt, multi }
+  return h.known = { re: new RegExp('(?<!\\w)(?:' + forms.map(f => f.src).join('|') + ')(?!\\w)', 'g'), alt, multi, enc }
 }
-// the placeholder a known-values match stands for
-const knownPh = (h: Held, k: Known, m: string) =>
-  h.byValue.get(m) ?? k.alt.get(m) ?? k.alt.get(m.toLowerCase()) ?? k.multi.find(x => x.re.test(m))?.p
+// the placeholder a known-values match stands for; an encoded match gets one of its own, under its
+// value's label and `by`
+const knownPh = (h: Held, k: Known, m: string) => {
+  const p = h.byValue.get(m) ?? k.alt.get(m) ?? k.alt.get(m.toLowerCase()) ?? k.multi.find(x => x.re.test(m))?.p
+  if (p) return p
+  const e = k.enc.get(m) ?? k.enc.get(m.toLowerCase())
+  return e && mint(h, m, e.p.slice(OPEN.length, e.p.lastIndexOf('_')), h.v.by?.[e.p] ?? 'rule unknown', e.ci)
+}
 
 // `f` over the text between placeholders, the placeholders left as they are
 const between = (s: string, f: (part: string) => string) => s.split(PH_SPLIT).map((part, i) => i % 2 ? part : f(part)).join('')
