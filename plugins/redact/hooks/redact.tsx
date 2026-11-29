@@ -50,9 +50,12 @@ export const EXAMPLES: Rule[] = [
     replacement: 'API_KEY', enabled: false },
   // Starts where a run of address characters does, so a local part past 64 is left whole rather
   // than cut. Not `git@`, a git host's ssh user; a TLD of letters leaves `react@18.2.0` alone,
-  // `(?![1-9]x\.)` an image's `@2x.png`.
+  // `(?![1-9]x\.)` an image's `@2x.png`. Not the `pass@host` of `scheme://user:pass@host`, nor a
+  // systemd unit (`getty@tty1.service`) or a call (`obj@foo.bar()`): the TLD is no unit suffix and
+  // no `(` follows it. The domain ends where no `.label` follows, so a rejected TLD is not
+  // traded for a shorter domain.
   { name: 'Example: email addresses',
-    pattern: /(?<![\w.+-])(?!git@)[\w.+-]{1,64}@(?![1-9]x\.)(?:[\w-]{1,63}\.){1,8}[A-Za-z]{2,24}(?![\w-])/.source,
+    pattern: /(?<![\w.+-])(?!git@)[\w.+-]{1,64}(?<!:\/\/[^\s\/@:]{1,64}:[^\s\/@]{0,128})@(?![1-9]x\.)(?:[\w-]{1,63}\.){1,8}(?!(?:service|socket|target|mount|timer|slice|path|device|scope|swap|automount)(?![\w-]))[A-Za-z]{2,24}(?![\w-]|\.[\w-]|\()/.source,
     replacement: 'EMAIL', enabled: false },
 ]
 
@@ -124,22 +127,36 @@ const fromDraft = (d: Draft): Rule => {
 
 // A session's vault: the next number per label and each placeholder's value, as the store keeps
 // it, and which rule or pattern masked each (`by`, absent from a vault saved before it was
-// kept); `at` is when it last changed, for pruning. Held adds the reverse index and the
-// known-values pattern, both rebuilt from `ph`, and whether it changed since it was saved.
-// `known` is undefined until knownOf builds it, null when the vault is empty.
-type Vault = { at: number; n: Record<string, number>; ph: Record<string, string>; by?: Record<string, string> }
-type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: RegExp | null; dirty: boolean }
+// kept); `ci` marks the placeholders an ignoreCase rule masked, which match in any case (absent
+// from a vault saved before it was kept); `env` the env key a seeded one came from, for the
+// pane's forget to skip; `at` is when it last changed, for pruning. Held adds
+// the reverse index and the known-values pattern, both rebuilt from `ph`, and whether it changed
+// since it was saved. `known` is undefined until knownOf builds it, null when the vault is empty.
+type Vault = { at: number; n: Record<string, number>; ph: Record<string, string>; by?: Record<string, string>; ci?: Record<string, true>; env?: Record<string, string> }
+type Known = { re: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string }[]; enc: Map<string, { p: string; ci: boolean }> }
+type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: Known | null; dirty: boolean }
 export const fresh = (id = ''): Held => ({ id, v: { at: 0, n: {}, ph: {} }, byValue: new Map(), dirty: false })
 
-// The placeholder of a value: the one it has, or the next number under its label.
-const mint = (h: Held, value: string, label: string, by: string) => {
+// An email address matches in any case, as a value an ignoreCase rule masked does: both come back
+// cased differently (a header, a login form) and are one value. No `/` or `:` before the `@`: a
+// credential URL (`scheme://user:password@host`) is no address, and its password is case-sensitive.
+const EMAIL_SHAPE = /^[^\s@\/:]+@[^\s@]+\.[A-Za-z]{2,}$/
+const caseless = (h: Held, value: string, p: string) => !!h.v.ci?.[p] || (value.includes('@') && EMAIL_SHAPE.test(value))
+// The placeholder of a value: the one it has (in any case, where both match in any case), or the
+// next number under its label. `ci`: an ignoreCase rule masked it.
+const mint = (h: Held, value: string, label: string, by: string, ci = false) => {
   let p = h.byValue.get(value)
   if (p) return p
+  if (ci || (value.includes('@') && EMAIL_SHAPE.test(value))) {
+    const lower = value.toLowerCase()
+    for (const [v, q] of h.byValue) if (v.toLowerCase() === lower && caseless(h, v, q)) return q
+  }
   const n = (h.v.n[label] ?? 0) + 1
   h.v.n[label] = n
   p = `${OPEN}${label}_${n}⟧`
   h.v.ph[p] = value
   ;(h.v.by ??= {})[p] = by
+  if (ci) (h.v.ci ??= {})[p] = true
   h.byValue.set(value, p)
   h.known = undefined
   h.dirty = true
@@ -167,7 +184,7 @@ const swap = (part: string, h: Held, x: Pattern) => {
     if (!value || value.includes(OPEN) || !ALNUM.test(value) || (x.strong && !strong(value)) || value.length < (x.min ?? 0)) continue
     if (x.min && WORD.test(value)) continue
     if (x.prose && /:[ \t]*$/.test(part.slice(r.index, from)) && PROSE.test(part.slice(r.index + r[0].length))) continue
-    out += part.slice(at, from) + mint(h, value, x.label, x.by ?? 'a pattern')
+    out += part.slice(at, from) + mint(h, value, x.label, x.by ?? 'a pattern', x.re.flags.includes('i'))
     at = to
   }
   return at ? out + part.slice(at) : part
@@ -181,12 +198,45 @@ const strong = (s: string) => s.length >= 8 && [/[A-Za-z]/, /[0-9]/, /[^A-Za-z0-
 // from word characters, so `abc123xy` leaves `abc123xyz` alone; null when the vault is empty.
 // Weak ones too (`hunter2`, a PIN): a value comes back in shapes no rule matches (a prompt the
 // model writes for a subagent, after restore). The price: a word or number a rule misread stays
-// masked, as a whole word, for the whole session.
+// masked, as a whole word, for the whole session. The lookarounds stand once, around the whole
+// alternation: around each value, the cost grew with the vault on every row (seconds at thousands).
+// A value also matches in the shapes it comes back in: in any case where `caseless`; URL-encoded
+// (an address's `@` as `%40`); and, spanning lines, with its lines apart by `\r?\n` and a prefix
+// (Read's line number, grep -n's `path:12:` or `12-`, an indent). The prefix is at most 80
+// characters and ends on a non-word one, so a line run into a word is not the value's line.
+// Base64 and a `_` beside the value are not matched (ROADMAP). `alt` and `multi` map a match
+// back to its placeholder; `enc` maps an encoded match to its value's placeholder, from which mask
+// mints the encoded text its own, so restore gives back the encoded text, not the raw value.
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')
+const anyCase = (src: string) => src.replace(/[A-Za-z]/g, c => `[${c.toLowerCase()}${c.toUpperCase()}]`)
+const LINE_GAP = '\\r?\\n(?:[^\\n]{0,79}?[^\\w\\n])?'
+const encoded = (v: string) => { try { return encodeURIComponent(v) } catch { return v } } // a lone surrogate throws
 const knownOf = (h: Held) => {
   if (h.known !== undefined) return h.known
-  const values = [...h.byValue.keys()].sort((a, b) => b.length - a.length)
-  return h.known = values.length ? new RegExp(values.map(s => '(?<!\\w)' + escape(s) + '(?!\\w)').join('|'), 'g') : null
+  if (!h.byValue.size) return h.known = null
+  const forms: { text: string; src: string }[] = [], alt = new Map<string, string>(), multi: Known['multi'] = [], enc: Known['enc'] = new Map()
+  for (const [v, p] of h.byValue) {
+    const ci = caseless(h, v, p)
+    const src = (t: string) => ci ? anyCase(escape(t)) : escape(t)
+    if (v.includes('\n')) {
+      const s = v.split(/\r?\n/).map(src).join(LINE_GAP)
+      forms.push({ text: v, src: s })
+      multi.push({ re: new RegExp(`^${s}$`), p })
+    } else forms.push({ text: v, src: src(v) })
+    if (ci) alt.set(v.toLowerCase(), p)
+    const e = encoded(v)
+    if (e !== v) { forms.push({ text: e, src: src(e) }); enc.set(ci ? e.toLowerCase() : e, { p, ci }) }
+  }
+  forms.sort((a, b) => b.text.length - a.text.length)
+  return h.known = { re: new RegExp('(?<!\\w)(?:' + forms.map(f => f.src).join('|') + ')(?!\\w)', 'g'), alt, multi, enc }
+}
+// the placeholder a known-values match stands for; an encoded match gets one of its own, under its
+// value's label and `by`
+const knownPh = (h: Held, k: Known, m: string) => {
+  const p = h.byValue.get(m) ?? k.alt.get(m) ?? k.alt.get(m.toLowerCase()) ?? k.multi.find(x => x.re.test(m))?.p
+  if (p) return p
+  const e = k.enc.get(m) ?? k.enc.get(m.toLowerCase())
+  return e && mint(h, m, e.p.slice(OPEN.length, e.p.lastIndexOf('_')), h.v.by?.[e.p] ?? 'rule unknown', e.ci)
 }
 
 // `f` over the text between placeholders, the placeholders left as they are
@@ -203,7 +253,7 @@ export const mask = (s: string, h: Held, patterns: readonly Pattern[]) => {
   if (!ruled.includes(OPEN) && !h.byValue.size) return ruled
   const known = h.byValue.size ? knownOf(h) : null
   const placeholder = (p: string) => p.startsWith(ESC) || p in h.v.ph ? p : ESC + p.slice(OPEN.length)
-  const text = (t: string) => known ? t.replace(known, m => h.byValue.get(m) ?? m) : t
+  const text = (t: string) => known ? t.replace(known.re, m => knownPh(h, known, m) ?? m) : t
   return ruled.split(PH_SPLIT).map((part, i) => i % 2 ? placeholder(part) : text(part)).join('')
 }
 
@@ -313,8 +363,10 @@ export const migrate = (t: string) => {
 type Tab = 'session' | 'rules'
 // help and guide open Session with its help shown: the Help tab became a toggle on each tab
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
+// A value from the rules file's `values`: its text, label, ignoreCase, and its index in the raw list
+type Val = { text: string; label: string; ci: boolean; at: number }
 type Kept = { rules: unknown[]; compiled: Pattern[]; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envOn?: boolean; saving: Promise<unknown>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -354,6 +406,20 @@ const take = (k: Kept, t: string) => {
   k.broken = undefined
   k.rules = rules
   k.envOn = JSON.parse(t).envFiles !== false
+  // the env keys never seeded; anything but a list of strings skips none
+  const skip = JSON.parse(t).envSkip
+  const was = k.envSkip
+  k.envSkip = Array.isArray(skip) && skip.every(x => typeof x === 'string') ? skip : []
+  // seeding reads only changed files, so a key taken off the list is seeded only once all are read again
+  if (JSON.stringify(was) !== JSON.stringify(k.envSkip)) k.env = undefined
+  // literal values, each kept only as a picked value would be (pickable) under a label; the raw
+  // list is what a save writes back, so an entry skipped here is never lost
+  const vals = JSON.parse(t).values
+  k.rawValues = Array.isArray(vals) ? vals : []
+  k.values = k.rawValues.flatMap((x: any, at) => {
+    const text = typeof x?.text === 'string' ? pickable(x.text) : undefined
+    return text !== undefined && text === x.text && typeof x?.label === 'string' && LABEL.test(x.label) ? [{ text, label: x.label, ci: x.ignoreCase === true, at }] : []
+  })
   k.compiled = compile(rules, YOURS)
 }
 // Every masked event comes through here (a row, an attachment, a tool's description), so the file is read only when its
@@ -414,6 +480,31 @@ const envTurn = async ($: EngineInterface, k: Kept, on: boolean) => {
   return await save($, k, rules => rules, { envFiles: on })
     ?? (on ? 'env files on, from the next prompt' : 'env files off. Values already masked stay masked')
 }
+// /redact mask LABEL: text, a literal value kept in the rules file's `values` and put in the
+// session's vault at once. No reply names the value: a reply to a typed command can reach the model.
+const maskValue = async ($: EngineInterface, k: Kept, typed: string) => {
+  const [, label = '', rest = ''] = /^([^:\s]*)\s*:\s*([\s\S]*)$/.exec(typed) ?? []
+  if (!LABEL.test(label)) return 'not added: give LABEL: text, the label in capitals, digits and _'
+  const text = pickable(rest)
+  if (!text) return 'not added: a value needs 4 to 16384 characters with a letter or digit'
+  await sync($, k)
+  const had = k.values.find(v => v.text === text)
+  if (had) return `already there, as value ${had.at + 1}`
+  const not = await save($, k, rules => rules, { values: [...k.rawValues, { text, label }] })
+  if (not) return not
+  await seedValues($, k)
+  return `masked as ${label} from now on, kept as value ${k.rawValues.length}`
+}
+// drops the rules file's value the pane drew; what the vault holds stays masked this session. Found
+// by its text and label, not the drawn index: the file may have been edited since the pane drew.
+const removeValue = async ($: EngineInterface, k: Kept, drawn: { text: string; label: string; at: number }) => {
+  await sync($, k)
+  const same = (x: any) => x?.text === drawn.text && x?.label === drawn.label
+  const at = same(k.rawValues[drawn.at]) ? drawn.at : k.rawValues.findIndex(same)
+  if (at < 0) return 'no such value'
+  return await save($, k, rules => rules, { values: k.rawValues.filter((_, j) => j !== at) })
+    ?? `removed value ${at + 1}. Already masked, it stays masked this session`
+}
 const remove = async ($: EngineInterface, k: Kept, ref: string) => {
   await sync($, k)
   const i = pick(k, ref)
@@ -426,7 +517,7 @@ const REFUSED = /^(not added|not saved|nothing added|already|no such|env files a
 // /redact's reply to its arguments, undefined for the pane. It answers in a toast, never as text:
 // a command's output row is one the model reads, and none of /redact is its business
 // (prompt.submit drops the line itself).
-const USAGE = 'show | rules | help | test [text] | add <rule> | remove <n|name> | on <n|name> | off <n|name> | env on|off'
+const USAGE = 'show | rules | help | test [text] | add <rule> | remove <n|name> | on <n|name> | off <n|name> | env on|off | mask <LABEL: text>'
 // A reply is its text, raw; `/redact test` adds the vault to hide it with (its trial, which holds
 // the session's and what the sample matched). The caller composes the whole toast line and hides
 // it once: no prefix or cleanup step comes after the hiding.
@@ -434,6 +525,7 @@ type Reply = string | { text: string; vault: Held }
 const answer = async ($: EngineInterface, k: Kept, fromSettings: Pattern[], args: string): Promise<Reply | undefined> => {
   const [, verb = '', rest = ''] = /^\s*(\S*)\s*([\s\S]*?)\s*$/.exec(args) ?? []
   if (verb === 'add') return add($, k, rest)
+  if (verb === 'mask') return maskValue($, k, rest)
   if (verb === 'off' || verb === 'on') return turn($, k, rest, verb === 'on')
   if (verb === 'remove') return remove($, k, rest)
   if (verb === 'env' && (rest === 'on' || rest === 'off')) return envTurn($, k, rest === 'on')
@@ -503,17 +595,27 @@ const drop = (h: Held, p: string) => {
   if (value === undefined) return false
   delete h.v.ph[p]
   delete h.v.by?.[p]
+  delete h.v.ci?.[p]
+  delete h.v.env?.[p]
   h.byValue.delete(value)
   h.known = undefined
   h.dirty = true
   return true
 }
+// A seeded value's key goes in `envSkip`, so the value stays out when its file changes; a
+// value seeded before the vault kept its key is only forgotten.
 const forget = async ($: EngineInterface, k: Kept, p: string) => {
   const h = await hold($, k)
+  const key = h.v.env?.[p]
   if (!drop(h, p)) return 'already forgotten'
   await keep($, k, h)
   badge($, k, h)
-  return `forgot ${p}. Claude can no longer use it`
+  const said = `forgot ${p}. Claude can no longer use it`
+  if (key === undefined) return said
+  await sync($, k)
+  if (k.envSkip.includes(key)) return said
+  const not = await save($, k, rules => rules, { envSkip: [...k.envSkip, key] })
+  return not ? `${said}; its key stays seeded, ${not}` : `${said}, and its env key is no longer seeded`
 }
 // every placeholder at once, in one save
 const forgetAll = async ($: EngineInterface, k: Kept) => {
@@ -612,6 +714,14 @@ const keep = ($: EngineInterface, k: Kept, h: Held) => {
     catch (err) { h.dirty = true; throw err }
   })
 }
+// Marks the session's vault as used now, so `prune` goes by last use: a session resumed for weeks
+// that masks nothing new keeps its vault. In the save queue, so it never lands over a newer copy.
+const touch = ($: EngineInterface, k: Kept) => k.saving = k.saving.catch(() => {}).then(async () => {
+  const h = await hold($, k)
+  if (!Object.keys(h.v.ph).length) return // an empty vault is not stored
+  h.v.at = await $.clock.now()
+  await $.store.set(VAULT + h.id, h.v)
+})
 const GUIDE_ID = 'redact:placeholders'
 export const PLACEHOLDER_GUIDE = [
   `Tokens shaped like ${OPEN}LABEL_n⟧ (such as ${OPEN}API_KEY_n⟧) are live value handles substituted automatically with their real values before any tool runs.`,
@@ -624,13 +734,16 @@ export const COMPACT_NOTE = `Preserve any ${OPEN}LABEL_n⟧ tokens verbatim in t
 export const SUBAGENT_NOTE = `Note: Tokens shaped like ${OPEN}LABEL_n⟧ are live value handles restored automatically before tools run. Use them verbatim without asking for real values, probing to reveal them, or mentioning masking unless asked; escape literal text as ${ESC}LABEL_n⟧.`
 
 // One hook's masking: the session's vault with the file's rules that are on, then the settings'.
+// The file's values are seeded here too, so one added mid-turn masks the next tool result; seedValues
+// returns at once while the session id and the file's text are unchanged.
 const masker = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[]) => {
   await sync($, k)
+  await seedValues($, k)
   const h = await hold($, k)
   const patterns = [...k.compiled, ...fixed]
   return { h, m: (s: string) => mask(s, h, patterns), done: async () => { await keep($, k, h); badge($, k, h) } }
 }
-// drops the vaults of sessions untouched for KEEP_MS; a --resume of one finds its placeholders gone
+// drops the vaults of sessions not used for KEEP_MS (a session's start marks it used); a --resume of one finds its placeholders gone
 const prune = async ($: EngineInterface) => {
   const now = await $.clock.now()
   for (const key of await $.store.keys()) {
@@ -736,12 +849,30 @@ const isBenignTz = (v: string) => PLAIN_TZ.test(v) && !v.split('/').some(tokenLi
 const PLAIN_LOCALE = /^[a-z]{2,3}(?:_[A-Z]{2})?\.(?:UTF-?8|ASCII|ISO-8859-\d+)$/i
 const PLAIN_REGION = /^(?:(?:us|eu|ap|ca|sa|me|af|il|cn|us-gov)-(?:north|south|east|west|central|northeast|northwest|southeast|southwest)-\d|(?:us|europe|asia|australia|northamerica|southamerica|me|africa)-(?:north|south|east|west|central|northeast|northwest|southeast|southwest)\d)$/
 const PLAIN_SEMVER = /^v?\d+\.\d+\.\d+(?:-[a-z0-9.]{1,12})?$/
+// A container image: `name:tag` alone reads like `user:pass`, so under an IMAGE key only, or with a
+// registry or path (`ghcr.io/org/img:tag`) or a digest (`img@sha256:…`); a token-like tag is no tag.
+const IMAGE_REF = /^(?:[a-z0-9]+(?:[._-][a-z0-9]+)*(?::\d{1,5})?\/)*[a-z0-9]+(?:[._-][a-z0-9]+)*(?::([\w][\w.-]{0,127}))?(?:@sha256:[0-9a-f]{64})?$/
+const IMAGE_KEY = /(?:^|[_.-])(?:IMAGE|IMG)(?:$|[_.-])/i
+const isBenignImage = (key: string, v: string) => {
+  const m = IMAGE_REF.exec(v)
+  return !!m && (IMAGE_KEY.test(key) || v.includes('/') || v.includes('@')) && !(m[1] && tokenLikeSegment(m[1]))
+}
+// a comma list of benign URLs (CORS_ORIGINS=http://localhost:3000,http://localhost:5173)
+const isBenignUrlList = (v: string) => v.includes(',') && v.split(',').every(x => isBenignUrl(x.trim()))
+// a commit's hex SHA under a key that names one
+const SHA_KEY = /(?:^|[_.-])(?:SHA|COMMIT|REV|REVISION)(?:$|[_.-])/i
+// a profile or bucket name: lowercase words and digits (AWS_PROFILE=dev-admin2, BUCKET=my-bucket-2024)
+const NAME_KEY = /(?:^|[_.-])(?:PROFILE|BUCKET)(?:$|[_.-])/i
+const PLAIN_NAME = /^[a-z0-9]+(?:[._-][a-z0-9]+){0,7}$/
 export const isEnvSecret = (key: string, value: string) => {
   if (value.includes(OPEN) || REF.test(value) || !strong(value)) return false
   const secretKey = SECRET_KEY.test(key)
   if (isBenignPath(value) && (!secretKey || (PATH_KEY.test(key) && !HOOK_KEY.test(key)))) return false
   if (secretKey) return true
   if (isBenignUrl(value) || isBenignAddr(value) || PLAIN_DATE.test(value) || isBenignTz(value) || PLAIN_LOCALE.test(value) || PLAIN_REGION.test(value) || PLAIN_SEMVER.test(value)) return false
+  if (isBenignImage(key, value) || isBenignUrlList(value)) return false
+  if (SHA_KEY.test(key) && /^[0-9a-f]{7,40}$/i.test(value)) return false
+  if (NAME_KEY.test(key) && PLAIN_NAME.test(value)) return false
   return true
 }
 export const envValues = (text: string) => text.split(/\r?\n/).flatMap(l => {
@@ -754,8 +885,8 @@ export const envValues = (text: string) => text.split(/\r?\n/).flatMap(l => {
 // with no rule on. Only a `strong` value: `PORT=3000` or `DEBUG=true`, vaulted, would mask
 // every 3000 and true all session. A value the vault holds keeps its placeholder. The number added.
 // Run again before every prompt with the session's `seen`: a file is read only when its time or
-// size changed since, and only then are its values put in, so a value forgotten in the pane stays
-// out until its file changes.
+// size changed since, and only then are its values put in. A key in `skip` (envSkip) is never put
+// in; the pane's forget adds a seeded value's key there, so it stays out when its file changes.
 type Seen = Map<string, { sig: string; got: any }>
 const reread = async <T,>($: EngineInterface, seen: Seen, path: string, parse: (t: string) => T) => {
   const st = await $.fs.stat(path).catch(() => undefined)
@@ -766,7 +897,7 @@ const reread = async <T,>($: EngineInterface, seen: Seen, path: string, parse: (
   seen.set(path, { sig, got })
   return { got, changed: true }
 }
-const seed = async ($: EngineInterface, h: Held, dir: string, seen: Seen) => {
+const seed = async ($: EngineInterface, h: Held, dir: string, seen: Seen, skip: readonly string[] = []) => {
   const before = h.byValue.size
   const base = dir.replace(/[\\/]+$/, '')
   const entries = (await $.fs.list(dir)).filter(f => f.kind !== 'dir').map(f => f.name).sort()
@@ -783,23 +914,37 @@ const seed = async ($: EngineInterface, h: Held, dir: string, seen: Seen) => {
     const { got, changed } = await reread($, seen, path, envValues)
     if (!changed) continue
     for (const { key, value } of got) {
-      if (!isEnvSecret(key, value)) continue
+      if (skip.includes(key) || !isEnvSecret(key, value)) continue
       const label = key.toUpperCase().replace(/[.-]/g, '_')
-      mint(h, value, LABEL.test(label) ? label : 'ENV', `${name}: ${key}`)
+      const p = mint(h, value, LABEL.test(label) ? label : 'ENV', `${name}: ${key}`)
+      if (h.v.by?.[p] === `${name}: ${key}`) (h.v.env ??= {})[p] = key
     }
   }
   return h.byValue.size - before
+}
+// Puts the rules file's values in this session's vault, as `value: LABEL`; again only when the
+// session id or the rules file's text changed, so a value forgotten in the pane stays out until then.
+const seedValues = async ($: EngineInterface, k: Kept) => {
+  const h = await hold($, k)
+  const at = `${h.id}\n${k.last}`
+  if (k.valuesAt === at) return
+  for (const v of k.values) mint(h, v.text, v.label, `value: ${v.label}`, v.ci)
+  await keep($, k, h)
+  k.valuesAt = at
+  badge($, k, h)
 }
 // Seeds this session's vault from the env files at `dir`, the session's folder when absent; a new
 // session id (a /clear) reads every file again. A failure is logged, never thrown: the prompt it
 // runs before still goes.
 const seedHere = async ($: EngineInterface, k: Kept, dir?: string) => {
+  try { await sync($, k); await seedValues($, k) }
+  catch (err) { $.ui.log(`redact: values not seeded: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
   try {
     await sync($, k)
     if (k.envOn === false) return
     const h = await hold($, k)
     if (k.env?.id !== h.id) k.env = { id: h.id, seen: new Map() }
-    const n = await seed($, h, dir ?? await $.session.cwd(), k.env.seen)
+    const n = await seed($, h, dir ?? await $.session.cwd(), k.env.seen, k.envSkip)
     await keep($, k, h)
     badge($, k, h)
     if (n) told($, `redact: masked ${n} value${n > 1 ? 's' : ''} from .env files (/redact)`)
@@ -869,7 +1014,7 @@ export const register: Register = (on, options) => {
   const fromSettings = compile(settings.flatMap(line => lineFault(line) ? [] : [read(line)]), 'pattern from settings')
   const skipped = settings.flatMap((src, i) => lineFault(src) ? [`#${i + 1}`] : [])
   // note: the pane's answer to its last add, remove or forget
-  const kept: Kept = { rules: [], compiled: [], note: '', extra: fromSettings.length, saving: Promise.resolve(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
+  const kept: Kept = { rules: [], compiled: [], note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
   // The tamper guard is off while redact is being developed (it refuses the work on its own
   // files); the tests turn it on with this undeclared option. Default it back to on before release.
   const guarded = options.guard === true
@@ -881,6 +1026,7 @@ export const register: Register = (on, options) => {
     try { await prune($) } catch (err) { $.ui.log(`redact: old vaults not pruned: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
     try { await sync($, kept); badge($, kept, await hold($, kept)) } // a --resume starts with a vault
     catch (err) { $.ui.log(`redact: vault not loaded: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
+    try { await touch($, kept) } catch (err) { $.ui.log(`redact: vault time not refreshed: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
     // the project's env values, masked from the first request on
     await seedHere($, kept, e.cwd)
     return next(e)
@@ -1030,10 +1176,14 @@ export const register: Register = (on, options) => {
   // ---- Restoring: the real values, where they run or are drawn on this machine.
 
   on('tool.call', async ($, e, next) => {
-    const h = await hold($, kept)
+    // No opening bracket, nothing to restore: the vault is not read, so a store that can't be read
+    // refuses only the calls that carry a placeholder. The guard below still runs.
+    let open = false
+    deep(e, s => { open ||= s.includes(OPEN); return s })
+    const h = open ? await hold($, kept) : undefined
     const missing = new Set<string>()
     const masked = MODEL_FIELDS[e.tool] ?? []
-    const input = Object.fromEntries(Object.entries(e).map(([k, x]) =>
+    const input = !h ? e : Object.fromEntries(Object.entries(e).map(([k, x]) =>
       [k, masked.includes(k) ? x : deep(x, s => restore(s, h, missing))])) as typeof e
     if (missing.size) {
       const names = [...missing].join(', ')
@@ -1544,6 +1694,20 @@ export const register: Register = (on, options) => {
             })}
             {addForm()}
           </Box>
+          {/* only when the file lists one: a value's text on the terminal, as a rule's regex shows
+              there; elsewhere its label and length, never the text, which the vault may not hold */}
+          {kept.values.length > 0 && <Box flexDirection="column">
+            {section('sec-values', 'Values', count(kept.values.length, 'value'))}
+            {tip(`Each exact text masks as its label in every session. Saved in ${tilde(file)}; add one with /redact mask LABEL: text.`)}
+            {kept.values.map(v => (
+              <Box key={`value-${v.at}`} justifyContent="space-between" columnGap={1}>
+                <Box flexShrink={1}><Text wrap="truncate-middle">{e.surface === 'terminal' ? clean(lf(`${desk ? '' : '  '}${v.label}  ${v.text}`)).replace(/\n/g, '⏎') : `${desk ? '' : '  '}${v.label}  ${v.text.length} chars`}</Text></Box>
+                <Box flexShrink={0}>
+                  <Button key={`value-x-${v.at}`} label="remove value" plain onPress={async () => redraw(await removeValue($, kept, v))}><Text dimColor>✗</Text></Button>
+                </Box>
+              </Box>
+            ))}
+          </Box>}
           <Box flexDirection="column">
             <Box gap={1}>
               <Box flexShrink={1} flexGrow={desk ? 1 : undefined}>{section('sec-test', 'Test', sample ? `${hits.length} matched` : undefined)}</Box>

@@ -6,6 +6,7 @@ Open work found in the council review of the desktop surface. None of it shows a
 
 - **A rule matching across a held value**: a rule can match text that straddles a value the vault already holds and split it, so neither part is masked whole.
 - **A held value inside a word**: masking known values matches whole words only, so a held value inside a longer word goes to Claude as it is. The desktop pane and `/redact test` warn when this happens; masking does not catch it yet.
+- **A held value base64-encoded**: masking known values matches a value as it is, URL-encoded, in another case or spread over prefixed lines, not base64-encoded. A held value next to `_` is a value inside a word, as above.
 - **Overlapping vault saves**: two saves in flight at once (a prompt and a pick, say) can race in `keep()`.
 - **What "off" means**: with no rule and no env files on, the status reads `redact off`, yet values already in the vault are still masked. Decide on the wording or the behaviour.
 - **Letters and digits beyond ASCII**: word boundaries and the pickable check count ASCII letters and digits only.
