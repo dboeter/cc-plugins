@@ -1267,6 +1267,17 @@ test('a value forgotten in the pane is not seeded again until the rules file cha
   expect(Object.keys((store.get('vault:s1') as any).ph)).toEqual([ph('CUSTOMER', 2)])
 })
 
+test('a value added to the rules file mid-turn masks the next tool result, before any new prompt', async ($, on) => {
+  const { files } = world(on, {}, { [RULES]: JSON.stringify({ envFiles: false, rules: ON }) })
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  const session = mock.session(on)
+  await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
+  files.set(RULES, JSON.stringify({ envFiles: false, values: [{ text: CUST, label: 'CUSTOMER' }], rules: ON }))
+  await $.session.append({ door: 'tool-result', origin: { kind: 'tool', tool: 'Bash' }, uuid: 'u1',
+    message: { type: 'user', role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: [{ type: 'text', text: `hi ${CUST}` }] }] } } as any)
+  expect((session.appended() as any[])[0].message.content[0].content[0].text).toBe(`hi ${ph('CUSTOMER')}`)
+})
+
 test('/redact mask LABEL: text keeps a value in the rules file and masks it at once; its reply names no value', async ($, on) => {
   const kept = { text: 'x', label: 'bad label' }
   const { files, entered } = world(on, {}, { [RULES]: JSON.stringify({ values: [kept], rules: ON }) })

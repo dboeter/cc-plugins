@@ -724,8 +724,11 @@ export const COMPACT_NOTE = `Preserve any ${OPEN}LABEL_n⟧ tokens verbatim in t
 export const SUBAGENT_NOTE = `Note: Tokens shaped like ${OPEN}LABEL_n⟧ are live value handles restored automatically before tools run. Use them verbatim without asking for real values, probing to reveal them, or mentioning masking unless asked; escape literal text as ${ESC}LABEL_n⟧.`
 
 // One hook's masking: the session's vault with the file's rules that are on, then the settings'.
+// The file's values are seeded here too, so one added mid-turn masks the next tool result; seedValues
+// returns at once while the session id and the file's text are unchanged.
 const masker = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[]) => {
   await sync($, k)
+  await seedValues($, k)
   const h = await hold($, k)
   const patterns = [...k.compiled, ...fixed]
   return { h, m: (s: string) => mask(s, h, patterns), done: async () => { await keep($, k, h); badge($, k, h) } }
