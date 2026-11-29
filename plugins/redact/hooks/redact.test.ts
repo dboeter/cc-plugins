@@ -1281,3 +1281,45 @@ test('/redact mask LABEL: text keeps a value in the rules file and masks it at o
   expect(await run(`mask bad: ${bob}`)).toBe('not added: give LABEL: text, the label in capitals, digits and _')
   expect(await entered($, `from ${bob}.`)).toBe(`from ${ph('NAME')}.`)
 })
+
+// #27: behaviour pinned as it is, not as it should be.
+// (a) A forked session gets a new id but carries its parent's rows. The vault is keyed by id, so the
+// fork's starts empty: an old placeholder is refused, and once a value is masked under the same
+// label it takes the same number, so the old placeholder then restores to that other value.
+// Pinned, not fixed: a known issue (#27).
+test('a forked session starts with an empty vault: a carried placeholder is refused, then restores to a new value of the same number', async ($, on) => {
+  // the parent's vault under s0; the fork runs as s1, the world's session id
+  const { store, entered } = world(on, { 'vault:s0': HOLDS_GH['vault:s1'] }, BOTH)
+  const ran: any[] = []
+  on('tool.call', async (_$: any, e: any) => { ran.push(e); return { result: {} } as any })
+  const r: any = await $.tool.call({ tool: 'Bash', command: `echo ${ph('API_KEY')}` })
+  expect(r.deny).toContain('is no placeholder')
+  expect(await entered($, `key ${ANT}`)).toBe(`key ${ph('API_KEY')}`)
+  await $.tool.call({ tool: 'Bash', command: `echo ${ph('API_KEY')}` })
+  expect(ran.map(e => e.command)).toEqual([`echo ${ANT}`])
+  expect((store.get('vault:s1') as any).ph).toEqual({ [ph('API_KEY')]: ANT })
+  expect((store.get('vault:s0') as any).ph).toEqual({ [ph('API_KEY')]: GH })
+})
+
+// (b) prompt.suggest restores whatever surface the event names. Whether the real event carries a
+// surface is unverified: the kit hands on any event given. The engine (2.1.332) sends a headless
+// session's suggestion to an attached client as `ui_prompt_suggest`, text "as the prompt.suggest
+// hooks left it", so a restored value can reach a client off the terminal.
+test('prompt.suggest restores values with no surface check, a non-terminal surface named included', async ($, on) => {
+  world(on, HOLDS_GH)
+  const got: string[] = []
+  on('prompt.suggest', (_$: any, e: any) => { got.push(e.text); return { isShown: true } as any })
+  await $.prompt.suggest({ text: `use ${ph('API_KEY')}`, surface: 'mobile' } as any)
+  await $.prompt.suggest({ text: `use ${ph('API_KEY')}` } as any)
+  expect(got).toEqual([`use ${GH}`, `use ${GH}`])
+})
+
+// (c) An Agent call's prompt is restored like any tool input: the subagent's first row is masked
+// again by the known-values pass, which a fresh session id (a workflow run) would not hold.
+test("tool.call restores an Agent call's prompt to the real value", async ($, on) => {
+  world(on, HOLDS_GH)
+  const ran: any[] = []
+  on('tool.call', async (_$: any, e: any) => { ran.push(e); return { result: {} } as any })
+  await $.tool.call({ tool: 'Agent', description: 'd', prompt: `log in with ${ph('API_KEY')}`, subagent_type: 'general-purpose' } as any)
+  expect(ran[0].prompt).toBe(`log in with ${GH}`)
+})
