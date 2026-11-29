@@ -106,6 +106,17 @@ test('a held value comes back in another case: an ignoreCase rule\'s value or an
   expect(mask('HUNTER2ISGOOD Hunter2isgood', s, [])).toBe('HUNTER2ISGOOD Hunter2isgood')
 })
 
+test('a credential URL is no email address: one differing only in its password\'s case gets its own placeholder', () => {
+  const h = fresh()
+  const url = (pw: string) => 'postgres://admin:' + pw + '@db.example.com'
+  const rule = pat('postgres://\\S+', 'DB_URL')
+  expect(mask(url('Hunter2pass'), h, [rule])).toBe(ph('DB_URL'))
+  expect(mask(url('hunter2PASS'), h, [rule])).toBe(ph('DB_URL', 2))
+  // a plain address still folds case
+  mask(MAIL, h, EX)
+  expect(mask(MAIL.toUpperCase(), h, [])).toBe(ph('EMAIL'))
+})
+
 test('a held value comes back URL-encoded and masks under its own placeholder; slashes, quotes and mailto: still mask', () => {
   const h = fresh()
   mask(MAIL, h, EX)

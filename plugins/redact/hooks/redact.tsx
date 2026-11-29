@@ -138,8 +138,9 @@ type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: Known 
 export const fresh = (id = ''): Held => ({ id, v: { at: 0, n: {}, ph: {} }, byValue: new Map(), dirty: false })
 
 // An email address matches in any case, as a value an ignoreCase rule masked does: both come back
-// cased differently (a header, a login form) and are one value.
-const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$/
+// cased differently (a header, a login form) and are one value. No `/` or `:` before the `@`: a
+// credential URL (`scheme://user:password@host`) is no address, and its password is case-sensitive.
+const EMAIL_SHAPE = /^[^\s@\/:]+@[^\s@]+\.[A-Za-z]{2,}$/
 const caseless = (h: Held, value: string, p: string) => !!h.v.ci?.[p] || (value.includes('@') && EMAIL_SHAPE.test(value))
 // The placeholder of a value: the one it has (in any case, where both match in any case), or the
 // next number under its label. `ci`: an ignoreCase rule masked it.
