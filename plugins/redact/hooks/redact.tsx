@@ -181,12 +181,13 @@ const strong = (s: string) => s.length >= 8 && [/[A-Za-z]/, /[0-9]/, /[^A-Za-z0-
 // from word characters, so `abc123xy` leaves `abc123xyz` alone; null when the vault is empty.
 // Weak ones too (`hunter2`, a PIN): a value comes back in shapes no rule matches (a prompt the
 // model writes for a subagent, after restore). The price: a word or number a rule misread stays
-// masked, as a whole word, for the whole session.
+// masked, as a whole word, for the whole session. The lookarounds stand once, around the whole
+// alternation: around each value, the cost grew with the vault on every row (seconds at thousands).
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')
 const knownOf = (h: Held) => {
   if (h.known !== undefined) return h.known
   const values = [...h.byValue.keys()].sort((a, b) => b.length - a.length)
-  return h.known = values.length ? new RegExp(values.map(s => '(?<!\\w)' + escape(s) + '(?!\\w)').join('|'), 'g') : null
+  return h.known = values.length ? new RegExp('(?<!\\w)(?:' + values.map(escape).join('|') + ')(?!\\w)', 'g') : null
 }
 
 // `f` over the text between placeholders, the placeholders left as they are

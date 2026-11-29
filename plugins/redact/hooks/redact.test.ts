@@ -680,6 +680,19 @@ test('crafted output is masked in linear time', () => {
   }
 })
 
+// The known values as one pattern: a vault of thousands, a large row holding none of them. With
+// lookarounds around every value this took seconds; factored out, a fraction of one.
+test('a large vault masks a large row in time', () => {
+  const h = fresh()
+  // values of every first letter, so no shared prefix lets the engine skip ahead
+  mask(Array.from({ length: 8000 }, (_, i) => ((i * 7919 + 13) * 104729).toString(36) + 'z' + i).join(' '), h, [pat('\\w+')])
+  expect(h.byValue.size).toBe(8000)
+  const row = Array.from({ length: 15000 }, (_, i) => (i * 31337).toString(36)).join(' ')
+  const t = Date.now()
+  expect(mask(row, h, [])).toBe(row)
+  expect(Date.now() - t).toBeLessThan(1500)
+})
+
 test('the pane opens on Session, a long value cut to its ends until revealed, and forgets all at once', async ($, on) => {
   const KEY = 'PRIV' + 'ATE KEY-----'
   const pem = `-----BEGIN RSA ${KEY}\nMIIEowIBAAKCAQEA\nabc+/=`
