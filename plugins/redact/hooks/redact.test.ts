@@ -1369,12 +1369,36 @@ test('prompt.suggest restores values only while the terminal is the only surface
   expect(got).toEqual([`use ${GH}`, `use ${ph('API_KEY')}`, `use ${ph('API_KEY')}`])
 })
 
-// (c) An Agent call's prompt is restored like any tool input: the subagent's first row is masked
-// again by the known-values pass, which a fresh session id (a workflow run) would not hold.
+// #27 (c): an Agent call's prompt is restored like any tool input, as decided: a subagent shares
+// the session's id and so its vault (measured, 2026-11-30), and its first row is masked again by
+// the known-values pass. A teammate in another process holds a vault of its own.
 test("tool.call restores an Agent call's prompt to the real value", async ($, on) => {
   world(on, HOLDS_GH)
   const ran: any[] = []
   on('tool.call', async (_$: any, e: any) => { ran.push(e); return { result: {} } as any })
   await $.tool.call({ tool: 'Agent', description: 'd', prompt: `log in with ${ph('API_KEY')}`, subagent_type: 'general-purpose' } as any)
   expect(ran[0].prompt).toBe(`log in with ${GH}`)
+})
+
+// SendMessage's text was restored in tool.call; leaving the conversation, it is masked again, so
+// another session or process (with a vault of its own) never reads the value.
+test('a message sent to another agent or session is masked, a new value too', async ($, on) => {
+  const { store } = world(on, HOLDS_GH, BOTH)
+  const sent: string[] = []
+  on('session.send', (_$: any, e: any) => { sent.push(e.text); return { isDelivered: true } as any })
+  const r: any = await $.session.send({ to: 'scout', text: `use ${GH} and ${ANT}` } as any)
+  expect(r.isDelivered).toBe(true)
+  expect(sent).toEqual([`use ${ph('API_KEY')} and ${ph('API_KEY', 2)}`])
+  expect((store.get('vault:s1') as any).ph[ph('API_KEY', 2)]).toBe(ANT)
+})
+
+test('a message whose masking fails is not sent', async ($, on) => {
+  on('session.id', () => ({ value: 's1' }))
+  on('store.get', () => { throw new Error('store down') })
+  const sent: string[] = []
+  on('session.send', (_$: any, e: any) => { sent.push(e.text); return { isDelivered: true } as any })
+  const r: any = await $.session.send({ to: 'scout', text: `use ${GH}` } as any)
+  expect(r.isDelivered).toBe(false)
+  expect(r.reason).toContain('redact')
+  expect(sent).toEqual([])
 })

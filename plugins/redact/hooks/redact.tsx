@@ -3,7 +3,8 @@ import type { EngineInterface, Register } from 'claude-code'
 // Swaps secret-shaped values for numbered placeholders (⟦API_KEY_n⟧) in what the model reads,
 // before it leaves the machine: the prompt and a command's arguments, the first request's
 // context blocks and system prompt, the reminders and mentioned files the engine injects, a
-// skill's text, and every row a conversation keeps (tool results, a subagent's rows too). The
+// skill's text, every row a conversation keeps (tool results, a subagent's rows too), and a
+// message sent to another agent or session (SendMessage), masked again after its restore. The
 // values stay in this session's vault, in the plugin's $.store, never in a request; a value keeps
 // its placeholder for the whole session, its subagents and a --resume.
 // Every tool call gets the real values back in its input before it runs, a remote tool's too
@@ -1183,6 +1184,16 @@ export const register: Register = (on, options) => {
     await done()
     return next(content === e.message.content ? e : { ...e, message: { ...e.message, content } })
   }).catch((_, e, next) => next({ ...e, message: { ...e.message, content: blocks(e.message.content, () => WITHHELD) } }))
+
+  // A message leaving for another agent or session (SendMessage, `$.session.send`): tool.call
+  // restored its placeholders, and the recipient may hold a vault of its own (another process,
+  // another session), so it is masked again. Failing, it is not sent.
+  on('session.send', async ($, e, next) => {
+    const { m, done } = await masker($, kept, fromSettings)
+    const text = m(e.text)
+    await done()
+    return next(text === e.text ? e : { ...e, text })
+  }).catch(() => ({ isDelivered: false, reason: 'redact: this message was not sent, as masking it failed.' }))
 
   // ---- Restoring: the real values, where they run or are drawn on this machine.
 
