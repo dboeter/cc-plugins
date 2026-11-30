@@ -393,3 +393,45 @@ test('with a vault that cannot be read, turning env files on when already on is 
   await $.command.run({ command: 'redact', args: 'env on' } as any)
   expect(toasts.at(-1)).toMatch(/^redact: not done, but its reply is not shown/)
 })
+
+// #25: off the terminal a row shows its value's length; on the desktop, a row's show button draws
+// that one value for 10 s, or until it is pressed again. Mobile and VS Code have no such button.
+test('desktop: show draws one value for 10 s, or until hide is pressed', async ($, on) => {
+  const { clock } = world(on, TWO, { [RULES]: file(EXAMPLES) })
+  const m = await mount($, { surface: 'desktop' })
+  expect((await texts(m)).join('\n')).not.toContain(GH)
+  await m.press({ key: `show-${ph('API_KEY')}` })
+  let all = (await texts(m)).join('\n')
+  expect(all).toContain(GH)
+  expect(all).not.toContain(PASS)
+  expect(all).toContain(`${PASS.length} chars`)
+  expect((await m.find({ key: `show-${ph('API_KEY')}` }))?.props.label).toBe('hide')
+  await m.press({ key: `show-${ph('API_KEY')}` })
+  expect((await texts(m)).join('\n')).not.toContain(GH)
+  await m.press({ key: `show-${ph('API_KEY')}` })
+  await clock.advance(9_000)
+  expect((await texts(m)).join('\n')).toContain(GH)
+  await clock.advance(1_000)
+  all = (await texts(m)).join('\n')
+  expect(all).not.toContain(GH)
+  expect(all).toContain(`${GH.length} chars`)
+})
+
+test('desktop: showing a second value hides the first', async ($, on) => {
+  world(on, TWO, { [RULES]: file(EXAMPLES) })
+  const m = await mount($, { surface: 'desktop' })
+  await m.press({ key: `show-${ph('API_KEY')}` })
+  await m.press({ key: `show-${ph('SECRET')}` })
+  const all = (await texts(m)).join('\n')
+  expect(all).toContain(PASS)
+  expect(all).not.toContain(GH)
+})
+
+test('mobile and VS Code: no show button, values as their length', async ($, on) => {
+  world(on, TWO, { [RULES]: file(EXAMPLES) })
+  for (const surface of ['mobile', 'vscode']) {
+    const m = await mount($, { surface })
+    expect(await m.findAll({ key: `show-${ph('API_KEY')}` })).toEqual([])
+    expect((await texts(m)).join('\n')).not.toContain(GH)
+  }
+})

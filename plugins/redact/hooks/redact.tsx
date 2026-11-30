@@ -332,6 +332,8 @@ const json = (rules: readonly unknown[]) => JSON.stringify({ rules }, null, 2) +
 // each session's vault, under its id, in the store; one untouched this long is dropped
 const VAULT = 'vault:'
 const KEEP_MS = 30 * 24 * 3600 * 1000
+// how long the desktop pane's show draws a value
+const PEEK_MS = 10_000
 
 // The patterns file of the version before, which shipped these rules in code and turned one off
 // with an `off <id>` line. Moved into a rules file once, when there is none: each pattern line
@@ -367,7 +369,7 @@ const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'se
 // A value from the rules file's `values`: its text, label, ignoreCase, and its index in the raw list
 type Val = { text: string; label: string; ci: boolean; at: number }
 type Kept = { rules: unknown[]; compiled: Pattern[]; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -572,6 +574,7 @@ const hold = async ($: EngineInterface, k: Kept) => {
   const id = await $.session.id()
   if (k.vault?.id !== id) {
     k.revealed.clear() // a new session numbers from 1 again: no reveal carries over to its placeholders
+    k.peek?.timer.cancel(); k.peek = undefined
     const held = load($, id)
     k.vault = { id, held }
     held.catch(() => { if (k.vault?.held === held) k.vault = undefined })
@@ -1417,13 +1420,14 @@ export const register: Register = (on, options) => {
       </Box>
     )
     // The value, on the terminal only: every other surface (mobile, desktop, VS Code) keeps the
-    // placeholders, so the pane never sends a value there either. The model never reads a pane, and a tool that reads the
+    // placeholders, so the pane never sends a value there either, but for the desktop's show (peek). The model never reads a pane, and a tool that reads the
     // screen back (a Bash `tmux capture-pane`) returns text the vault masks again, as it holds
     // every value shown here; a screenshot is an image, which nothing masks (README, Limits).
     // A value with a line break or past 40 characters (a private key runs to 8 KB) is cut to its ends
     // until its reveal is pressed, so one key does not fill the pane or show whole on a shared screen.
     const long = (v: string) => e.surface === 'terminal' && (v.includes('\n') || v.length > 40)
     const shown = (p: string, v: string) => {
+      if (desk && kept.peek?.p === p) return v
       if (e.surface !== 'terminal') return `${v.length} chars`
       if (!long(v) || kept.revealed.has(p)) return v
       const lines = v.split('\n').length
@@ -1439,6 +1443,17 @@ export const register: Register = (on, options) => {
     // that replaces characters (line breaks to ⏎) hides before it too: oneLine.
     const offTerminal = (s: string) => e.surface === 'terminal' ? clean(lf(s)) : seen(s, held)
     const oneLine = (s: string) => offTerminal((e.surface === 'terminal' ? s : seen(s, held)).replace(/\r\n|\r|\n/g, '⏎'))
+    // The desktop's show (#25): one value at a time, for PEEK_MS or until pressed again, as the
+    // desktop reports no focus to hide it on. Mobile and VS Code keep the length only.
+    const peek = (p: string) => {
+      const was = kept.peek?.p
+      kept.peek?.timer.cancel(); kept.peek = undefined
+      if (was !== p) {
+        const timer = $.clock.after(PEEK_MS, () => { if (kept.peek?.p === p) { kept.peek = undefined; $.ui.invalidate('ui.render') } })
+        kept.peek = { p, timer }
+      }
+      $.ui.invalidate('ui.render')
+    }
     const reveal = (p: string) => { kept.revealed.has(p) ? kept.revealed.delete(p) : kept.revealed.add(p); $.ui.invalidate('ui.render') }
     // a long pattern is cut in the middle, so its row keeps the remove button on a narrow terminal
     const pattern = (text: string) => <Box flexShrink={1}><Text wrap="truncate-middle">{offTerminal(text)}</Text></Box>
@@ -1557,7 +1572,8 @@ export const register: Register = (on, options) => {
                 </Box>
                 {/* on every row, as a rule's ✗ is: the arrows walk the ring in document order, and
                     buttons that came and went with the cursor made each step land somewhere new */}
-                <Box flexShrink={0}>
+                <Box flexShrink={0} columnGap={2}>
+                  {desk && <Button key={`show-${p}`} label={kept.peek?.p === p ? 'hide' : 'show'} plain dimColor onPress={() => peek(p)} />}
                   <Button key={`forget-${p}`} label="forget" plain onPress={() => forgetCur(p)}><Text dimColor>✗</Text></Button>
                 </Box>
               </Box>
@@ -1572,7 +1588,7 @@ export const register: Register = (on, options) => {
             {row('unknown', "a tool call with a placeholder this session doesn't hold is refused")}
             {row(notation('LABEL', ESC), `writes the placeholder as plain text`)}
             {row('tools', 'all of them get real values, web and MCP tools too')}
-            {row('other apps', 'only the terminal shows real values. Desktop, VS Code and mobile show placeholders.')}
+            {row('other apps', `only the terminal shows real values. Desktop, VS Code and mobile show placeholders${desk ? "; a row's show draws its value for 10 seconds" : ''}.`)}
             {desk && row('right-click', 'selected text in the conversation: test it here, or mask it from now on')}
           </Box>
         )}
