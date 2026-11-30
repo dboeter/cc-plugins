@@ -1426,8 +1426,8 @@ export const register: Register = (on, options) => {
     // A value with a line break or past 40 characters (a private key runs to 8 KB) is cut to its ends
     // until its reveal is pressed, so one key does not fill the pane or show whole on a shared screen.
     const long = (v: string) => e.surface === 'terminal' && (v.includes('\n') || v.length > 40)
-    const shown = (p: string, v: string) => {
-      if (desk && kept.peek?.p === p) return v
+    const shown = (p: string, v: string, row = false) => {
+      if (row && desk && kept.peek?.p === p) return v
       if (e.surface !== 'terminal') return `${v.length} chars`
       if (!long(v) || kept.revealed.has(p)) return v
       const lines = v.split('\n').length
@@ -1568,7 +1568,7 @@ export const register: Register = (on, options) => {
                 <Box flexShrink={1}>
                   {!desk && <Text>{focused && p === cur ? '› ' : '  '}</Text>}
                   <Box flexShrink={0}>{desk ? <Text>{p}</Text> : <Button key={`pick-${p}`} label={p} plain autoFocus={p === cur || undefined} onPress={() => aim(p)} />}</Box>
-                  <Box flexShrink={1}><Text wrap="truncate-end">{desk ? '  ' : ' '.repeat(pw - len(p) + 2)}{shown(p, v).replace(/\r\n|\r|\n/g, '⏎')}</Text></Box>
+                  <Box flexShrink={1}><Text wrap="truncate-end">{desk ? '  ' : ' '.repeat(pw - len(p) + 2)}{shown(p, v, true).replace(/\r\n|\r|\n/g, '⏎')}</Text></Box>
                 </Box>
                 {/* on every row, as a rule's ✗ is: the arrows walk the ring in document order, and
                     buttons that came and went with the cursor made each step land somewhere new */}
