@@ -1397,10 +1397,15 @@ export const register: Register = (on, options) => {
     }
     // Any press but a rule's ✗ disarms it, its note with it. Session's own presses need not: the
     // tab switch that reaches them disarms.
+    // The desktop app drew a native button from its label alone, its children dropped (seen
+    // 2026-11-30): sentence case there, and any state a child showed (● on, ✗) drawn beside it.
+    const cap = (s: string) => desk ? s.charAt(0).toUpperCase() + s.slice(1) : s
     const disarm = () => { if (kept.arm !== undefined) { kept.arm = undefined; kept.note = '' } }
     const redraw = (s: string) => { disarm(); kept.note = s; $.ui.invalidate('ui.render') }
     const go = (t: Tab) => { disarm(); kept.tab = t; kept.note = ''; $.ui.invalidate('ui.render') }
-    const tabBtn = (t: Tab, title: string, hk: string) => (
+    const tabBtn = (t: Tab, title: string, hk: string) => desk ? (
+      <Button key={`tab-${t}`} label={title} variant={tab === t ? 'primary' : undefined} dimColor={tab !== t} onPress={() => go(t)} />
+    ) : (
       <Button key={`tab-${t}`} label={title} hotkey={desk ? undefined : hk} plain dimColor={tab !== t} onPress={() => go(t)}>
         {tab === t ? <Text weight="bold" underline>{title}</Text> : title}
       </Button>
@@ -1474,16 +1479,33 @@ export const register: Register = (on, options) => {
     let testField = <Text dimColor>{'  try a sample with /redact test <text>'}</Text>
     const hasInput = e.surface !== 'mobile' // mobile has no Input
     const Input = hasInput ? $.ui.resolve(e).Input : undefined
-    if (Input) testField = <Box paddingLeft={2}><Input key="test" value={fieldValue} label="test" placeholder="paste text to see what Claude gets" submitLabel="test" onSubmit={v => { disarm(); kept.sample = v; $.ui.invalidate('ui.render') }} /></Box>
+    if (Input) testField = <Box paddingLeft={desk ? 0 : 2}><Input key="test" value={fieldValue} label={desk ? undefined : 'test'} placeholder="paste text to see what Claude gets" submitLabel="test" onSubmit={v => { disarm(); kept.sample = v; $.ui.invalidate('ui.render') }} /></Box>
     // a rule's or the env files' on/off button: green when on, dim when off or the rule is skipped
     // `active`, not `on`: the hook loader refuses a name that shadows on()
-    const toggle = (key: string, active: boolean, label: string, onPress: () => void, faulty?: string, autoFocus?: boolean) => (
+    const toggle = (key: string, active: boolean, label: string, onPress: () => void, faulty?: string, autoFocus?: boolean) => desk ? (
+      <Button key={key} label={cap(label)} autoFocus={autoFocus || undefined} onPress={onPress} />
+    ) : (
       <Button key={key} label={label} plain autoFocus={autoFocus || undefined} onPress={onPress}><Text color={active && !faulty ? 'green' : undefined} dimColor={!active || !!faulty}>{active ? '● on' : '○ off'}</Text></Button>
     )
 
+    // The desktop's one list row, for a rule and the env files alike: its state as a dot beside its
+    // name, a dim detail under it, the buttons at its end. minWidth 0 lets the name wrap rather
+    // than push the buttons off the pane.
+    const deskRow = (k: string, active: boolean | undefined, title: unknown, detail: unknown, buttons: unknown) => (
+      <Box key={k} justifyContent="space-between" alignItems="center" columnGap="md">
+        <Box flexDirection="column" flexShrink={1} flexGrow={1} minWidth={0}>
+          <Box columnGap="xs" minWidth={0}>
+            {active !== undefined && <Box flexShrink={0}><Text color={active ? 'success' : undefined} dimColor={!active}>{active ? '●' : '○'}</Text></Box>}
+            <Box flexShrink={1} minWidth={0}>{title as any}</Box>
+          </Box>
+          {detail as any}
+        </Box>
+        <Box flexShrink={0} columnGap="xs">{buttons as any}</Box>
+      </Box>
+    )
     // indented by padding, not leading spaces, so a line that wraps keeps its indent
     // dim by default; 'ink' sets it in the full text colour, any other colour names itself
-    const para = (text: string, color?: string) => <Box paddingLeft={2}><Text dimColor={!color} color={color === 'ink' ? undefined : color} wrap="wrap">{text}</Text></Box>
+    const para = (text: string, color?: string) => <Box paddingLeft={desk ? 0 : 2}><Text dimColor={!color} color={color === 'ink' ? undefined : color} wrap="wrap">{text}</Text></Box>
     const count = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
     // What masks from now on. A fresh install has env files on and no rule: said, so the green
     // line does not read as everything covered.
@@ -1491,8 +1513,8 @@ export const register: Register = (on, options) => {
     const envOn = kept.envOn !== false
     const masking = [ruleCount ? count(ruleCount, 'rule') : '', envOn ? 'env files' : ''].filter(Boolean)
     const status = masking.length
-      ? <Text color="green" wrap="wrap">● On: {masking.join(' and ')}{ruleCount ? '' : desk ? ' only, no rules' : ' only, no rules (r)'}</Text>
-      : <Text color="warning" wrap="wrap">○ Off: no rules on{desk ? '' : ' (r)'}</Text>
+      ? <Text color={desk ? 'success' : 'green'} weight={desk ? 'medium' : undefined} wrap="wrap">● On: {masking.join(' and ')}{ruleCount ? '' : desk ? ' only, no rules' : ' only, no rules (r)'}</Text>
+      : <Text color="warning" weight={desk ? 'medium' : undefined} wrap="wrap">○ Off: no rules on{desk ? '' : ' (r)'}</Text>
     // Help is a toggle on each tab, off by default: the pane shows what is on and what to press,
     // and h adds the why. A Help tab of its own was a page nobody opened at the moment of doubt.
     const help = kept.help === true
@@ -1507,7 +1529,26 @@ export const register: Register = (on, options) => {
     // The draw switch's two states, the one drawn now bracketed and bold, the other dim and padded to
     // the same width, so a flip moves nothing. It switches the transcript, not this pane: named so.
     const drawState = (title: string, active: boolean) => <Text dimColor={!active} weight={active ? 'bold' : undefined}>{active ? `[${title}]` : ` ${title} `}</Text>
-    const topBar = () => (
+    // the desktop's: the state in a panel of its own, first, as it holds on both tabs; the tabs under
+    // it with help at their end
+    const topBar = () => desk ? (
+      <Box flexDirection="column" gap="md">
+        <Box key="status" borderStyle="round" borderColor={masking.length ? 'success' : 'warning'} paddingX="md" paddingY="sm" flexDirection="column">
+          {status}
+        </Box>
+        <Box justifyContent="space-between" columnGap="md" flexWrap="wrap">
+          <Box columnGap="xs">
+            {tabBtn('session', `Session (${vault.length})`, 's')}
+            {tabBtn('rules', 'Rules', 'r')}
+          </Box>
+          <Box columnGap="md" alignItems="center">
+            {broken > 0 && <Text color="red">⚠ {count(broken, 'rule')} invalid</Text>}
+            <Button key="help" label={help ? 'Hide help' : 'Help'} dimColor onPress={() => { disarm(); kept.help = !help; $.ui.invalidate('ui.render') }} />
+          </Box>
+        </Box>
+        {note && <Text color={REFUSED.test(note) ? 'warning' : undefined} dimColor={!REFUSED.test(note)}>{offTerminal(note)}</Text>}
+      </Box>
+    ) : (
       <Box flexDirection="column">
         {/* the tabs on a row of their own: beside the status, a long one wrapped a tab away */}
         <Box flexWrap="wrap" columnGap={2}>
@@ -1545,7 +1586,7 @@ export const register: Register = (on, options) => {
       curValue !== undefined && long(curValue) && <Button key="cur-reveal" label={kept.revealed.has(cur!) ? 'hide' : 'reveal'} hotkey="v" plain dimColor onPress={() => reveal(cur!)} />,
       <Button key="cur-forget" label="forget" hotkey="x" plain dimColor onPress={() => cur && forgetCur(cur)} />,
     ].filter(Boolean), 'x forget',
-    vault.length > 1 && <Button key="forget-all" label="forget all" plain dimColor onPress={async () => redraw(await forgetAll($, kept))} />)
+    vault.length > 1 && <Button key="forget-all" label={cap('forget all')} plain dimColor onPress={async () => redraw(await forgetAll($, kept))} />)
     const sessionTab = () => (
       <Box flexDirection="column">
         {help && (
@@ -1564,17 +1605,17 @@ export const register: Register = (on, options) => {
             {/* one line per value, a revealed one too (its line breaks draw as ⏎): the value shrinks,
                 the placeholder, padded to the widest, and the cursor's actions do not */}
             {xs.map(({ p, v }) => (
-              <Box key={p} justifyContent="space-between" columnGap={2}>
-                <Box flexShrink={1}>
+              <Box key={p} justifyContent="space-between" columnGap={2} alignItems={desk ? 'center' : undefined}>
+                <Box flexShrink={1} minWidth={desk ? 0 : undefined} columnGap={desk ? 'md' : undefined}>
                   {!desk && <Text>{focused && p === cur ? '› ' : '  '}</Text>}
-                  <Box flexShrink={0}>{desk ? <Text>{p}</Text> : <Button key={`pick-${p}`} label={p} plain autoFocus={p === cur || undefined} onPress={() => aim(p)} />}</Box>
-                  <Box flexShrink={1}><Text wrap="truncate-end">{desk ? '  ' : ' '.repeat(pw - len(p) + 2)}{shown(p, v, true).replace(/\r\n|\r|\n/g, '⏎')}</Text></Box>
+                  <Box flexShrink={0}>{desk ? <Text mono>{p}</Text> : <Button key={`pick-${p}`} label={p} plain autoFocus={p === cur || undefined} onPress={() => aim(p)} />}</Box>
+                  <Box flexShrink={1}><Text wrap="truncate-end" dimColor={desk && kept.peek?.p !== p}>{desk ? '' : ' '.repeat(pw - len(p) + 2)}{shown(p, v, true).replace(/\r\n|\r|\n/g, '⏎')}</Text></Box>
                 </Box>
                 {/* on every row, as a rule's ✗ is: the arrows walk the ring in document order, and
                     buttons that came and went with the cursor made each step land somewhere new */}
                 <Box flexShrink={0} columnGap={2}>
-                  {desk && <Button key={`show-${p}`} label={kept.peek?.p === p ? 'hide' : 'show'} plain dimColor onPress={() => peek(p)} />}
-                  <Button key={`forget-${p}`} label="forget" plain onPress={() => forgetCur(p)}><Text dimColor>✗</Text></Button>
+                  {desk && <Button key={`show-${p}`} label={kept.peek?.p === p ? 'Hide' : 'Show'} plain dimColor onPress={() => peek(p)} />}
+                  <Button key={`forget-${p}`} label={cap('forget')} plain onPress={() => forgetCur(p)}><Text dimColor>✗</Text></Button>
                 </Box>
               </Box>
             ))}
@@ -1604,7 +1645,7 @@ export const register: Register = (on, options) => {
     const armOf = (i: number) => `${i}:${JSON.stringify(kept.rules[i])}`
     const removeRule = async (i: number) => {
       await sync($, kept)
-      if (kept.arm !== armOf(i)) { kept.arm = armOf(i); kept.ruleAt = i; kept.note = `press ✗ again to remove rule ${i + 1}`; $.ui.invalidate('ui.render'); return }
+      if (kept.arm !== armOf(i)) { kept.arm = armOf(i); kept.ruleAt = i; kept.note = desk ? `press Remove? to remove rule ${i + 1}` : `press ✗ again to remove rule ${i + 1}`; $.ui.invalidate('ui.render'); return }
       kept.ruleAt = Math.max(0, i - (i === kept.rules.length - 1 ? 1 : 0))
       redraw(await remove($, kept, `${i + 1}`))
     }
@@ -1664,23 +1705,23 @@ export const register: Register = (on, options) => {
       <Button key={key} label={`${text} ${set ? 'on' : 'off'}`} plain onPress={flip}><Text color={set ? "green" : undefined} dimColor={!set}>{set ? "●" : "○"}</Text> {text}</Button>
     )
     const field = (label: string, input: unknown) => (
-      <Box columnGap={1}><Box width={9} flexShrink={0}><Text dimColor>{label}</Text></Box><Box flexGrow={1} flexShrink={1}>{input as any}</Box></Box>
+      <Box columnGap={1}><Box width={desk ? 8 : 9} flexShrink={0}><Text dimColor>{label}</Text></Box><Box flexGrow={1} flexShrink={1}>{input as any}</Box></Box>
     )
     const addForm = () => {
       if (!Input) return <Text dimColor>{'  add one with /redact add LABEL: regex'}</Text>
-      if (!draft) return <Box paddingLeft={2}><Button key="new-rule" label="new rule" hotkey={desk ? undefined : 'a'} plain dimColor onPress={() => { disarm(); setDraft({ ...DRAFT }); focusOn('add') }} /></Box>
+      if (!draft) return <Box paddingLeft={desk ? 0 : 2} marginTop={desk ? 'sm' : undefined} alignItems={desk ? 'flex-start' : undefined}><Button key="new-rule" label={cap('new rule')} hotkey={desk ? undefined : 'a'} plain dimColor onPress={() => { disarm(); setDraft({ ...DRAFT }); focusOn('add') }} /></Box>
       const c = check(draft)
       // each switch as the rule would have it: set in the form, else as a pasted line has it
       let pasted: Rule | undefined
       try { pasted = read(draft.pattern.trim()) } catch {}
       const sw = { i: draft.i ?? !!pasted?.ignoreCase, strong: draft.strong ?? !!pasted?.strong, prose: draft.prose ?? !!pasted?.prose }
       return (
-        <Box flexDirection="column" paddingLeft={2} marginTop={1}>
+        <Box flexDirection="column" paddingLeft={desk ? 0 : 2} marginTop={1} gap={desk ? 'xs' : undefined}>
           {field('pattern', <Input key="add" value={draft.pattern} placeholder={String.raw`a regex, like \be\d{6}\b`} submitLabel="add" autoFocus onInput={v => edit({ pattern: v })} onSubmit={v => { edit({ pattern: v }); return submitDraft('pattern') }} />)}
-          {c.why ? <Box paddingLeft={10}><Text color="warning" wrap="wrap">{c.why}</Text></Box> : c.found ? <Box paddingLeft={10}><Text dimColor>{c.found}</Text></Box> : null}
+          {c.why ? <Box paddingLeft={desk ? 9 : 10}><Text color="warning" wrap="wrap">{c.why}</Text></Box> : c.found ? <Box paddingLeft={desk ? 9 : 10}><Text dimColor>{c.found}</Text></Box> : null}
           {field('name', <Input key="new-name" value={draft.name} placeholder="like Employee ID (optional)" submitLabel="add" onInput={v => edit({ name: v })} onSubmit={v => { edit({ name: v }); return submitDraft('name') }} />)}
-          <Box paddingLeft={10}><Text dimColor>masks as {notation(c.as)}</Text></Box>
-          <Box paddingLeft={10} columnGap={2} flexWrap="wrap">
+          <Box paddingLeft={desk ? 9 : 10}><Text dimColor>masks as {notation(c.as)}</Text></Box>
+          <Box paddingLeft={desk ? 9 : 10} columnGap={2} flexWrap="wrap">
             {opt('new-i', sw.i, 'ignore case', () => edit({ i: !sw.i }))}
             {opt('new-strong', sw.strong, 'mixed characters only', () => edit({ strong: !sw.strong }))}
             {opt('new-prose', sw.prose, 'skip prose', () => edit({ prose: !sw.prose }))}
@@ -1693,8 +1734,8 @@ export const register: Register = (on, options) => {
             {row('min', 'masks only values this long or longer that are not all lowercase')}
           </Box>}
           <Box columnGap={2} marginTop={1}>
-            <Button key="new-add" label="add rule" variant="primary" onPress={() => submitDraft()} />
-            <Button key="new-cancel" label="cancel" plain dimColor onPress={() => { disarm(); kept.note = ''; setDraft(undefined); focusOn('new-rule') }} />
+            <Button key="new-add" label={cap('add rule')} variant="primary" onPress={() => submitDraft()} />
+            <Button key="new-cancel" label={cap('cancel')} plain dimColor onPress={() => { disarm(); kept.note = ''; setDraft(undefined); focusOn('new-rule') }} />
           </Box>
         </Box>
       )
@@ -1713,11 +1754,20 @@ export const register: Register = (on, options) => {
             {section('sec-rules', 'Rules', `${lit} of ${rules.length} on`)}
             {tip(`A rule masks what it matches while it's on. Saved in ${tilde(file)}, for all projects.`)}
             {kept.broken && para(`${FILE} ${kept.broken}. Using the last rules that read until you fix it.`, 'red')}
-            {rules.length === 0 && <Text dimColor>  none yet</Text>}
+            {rules.length === 0 && <Text dimColor>{desk ? 'none yet' : '  none yet'}</Text>}
             {rules.map((r: any, i) => {
               const src = typeof r?.pattern === 'string' ? r.pattern : JSON.stringify(r)
               const name = typeof r?.name === 'string' && r.name ? r.name : undefined
               const f = fault(r), enabled = isOn(r), atRow = focused && !desk && i === ruleAt, armed = kept.arm === armOf(i)
+              if (desk) return deskRow(`rule-${i}`, enabled && !f,
+                name ? <Text weight="medium" wrap="wrap">{offTerminal(`${i + 1}. ${name}`)}</Text> : <Text mono wrap="truncate-middle">{offTerminal(`${i + 1}. ${src}`)}</Text>,
+                <Box flexDirection="column" minWidth={0}>
+                  {!f && <Text dimColor mono size="footnote" wrap="truncate-middle">{notation(spec(r).label)}</Text>}
+                  {skip(f)}
+                  {name && help && <Text dimColor mono size="footnote" wrap="truncate-middle">{offTerminal(src)}</Text>}
+                </Box>,
+                [toggle(`turn-${i}`, enabled, enabled ? 'turn off' : 'turn on', () => turnRule(i), f, i === ruleAt),
+                  <Button key={`remove-${i}`} label={armed ? 'Remove?' : 'Remove'} dimColor={!armed} onPress={() => removeRule(i)} />])
               return (
                 <Box key={`rule-${i}`} flexDirection="column">
                   {/* a named rule gets its name on its own line and the regex dimmed below it:
@@ -1747,7 +1797,7 @@ export const register: Register = (on, options) => {
               <Box key={`value-${v.at}`} justifyContent="space-between" columnGap={1}>
                 <Box flexShrink={1}><Text wrap="truncate-middle">{e.surface === 'terminal' ? clean(lf(`${desk ? '' : '  '}${v.label}  ${v.text}`)).replace(/\n/g, '⏎') : `${desk ? '' : '  '}${v.label}  ${v.text.length} chars`}</Text></Box>
                 <Box flexShrink={0}>
-                  <Button key={`value-x-${v.at}`} label="remove value" plain onPress={async () => redraw(await removeValue($, kept, v))}><Text dimColor>✗</Text></Button>
+                  <Button key={`value-x-${v.at}`} label={desk ? 'Remove' : 'remove value'} plain onPress={async () => redraw(await removeValue($, kept, v))}><Text dimColor>✗</Text></Button>
                 </Box>
               </Box>
             ))}
@@ -1755,7 +1805,7 @@ export const register: Register = (on, options) => {
           <Box flexDirection="column">
             <Box gap={1}>
               <Box flexShrink={1} flexGrow={desk ? 1 : undefined}>{section('sec-test', 'Test', sample ? `${hits.length} matched` : undefined)}</Box>
-              {sample && <Box flexShrink={0}><Button key="clear-test" label="clear" plain onPress={() => { disarm(); kept.sample = ''; $.ui.invalidate('ui.render') }}><Text dimColor>✗</Text></Button></Box>}
+              {sample && <Box flexShrink={0}><Button key="clear-test" label={cap('clear')} plain onPress={() => { disarm(); kept.sample = ''; $.ui.invalidate('ui.render') }}><Text dimColor>✗</Text></Button></Box>}
             </Box>
             {testField}
             {tip('Shows what Claude gets from your sample with the rules that are on and the values already masked this session. Nothing is saved.')}
@@ -1764,24 +1814,26 @@ export const register: Register = (on, options) => {
                 {para(e.surface === 'terminal' ? clean(lf(`Claude gets: ${preview}`)) : seen(`Claude gets: ${preview}`, tried!.trial), 'ink')}
                 {inside(preview, tried!.trial) && para(INSIDE, 'warning')}
                 {hits.length === 0
-                  ? <Text dimColor>    {lit + fromSettings.length ? 'no rule matched' : 'no rule matched: none is on'}</Text>
-                  : hits.map(x => { const line = `    ${x.p}  ${shown(x.p, x.v).replace(/\r\n|\r|\n/g, '⏎')} · by ${x.by}`; return <Text key={x.p} dimColor>{e.surface === 'terminal' ? clean(lf(line)) : seen(line, tried!.trial)}</Text> })}
+                  ? <Text dimColor>{desk ? '' : '    '}{lit + fromSettings.length ? 'no rule matched' : 'no rule matched: none is on'}</Text>
+                  : hits.map(x => { const line = `${desk ? '' : '    '}${x.p}  ${shown(x.p, x.v).replace(/\r\n|\r|\n/g, '⏎')} · by ${x.by}`; return <Text key={x.p} dimColor>{e.surface === 'terminal' ? clean(lf(line)) : seen(line, tried!.trial)}</Text> })}
               </Box>
             )}
           </Box>
           <Box flexDirection="column">
             {section('sec-env', 'Env files') /* no state at its end: the switch below reads it */}
-            <Box justifyContent="space-between" columnGap={1}>
+            {desk ? deskRow('env-row', envOn, <Text weight="medium">.env files</Text>,
+              here ? <Text dimColor mono size="footnote" wrap="truncate-middle">{offTerminal(here)}</Text> : null,
+              toggle('env', envOn, envOn ? 'turn off' : 'turn on', async () => redraw(await envTurn($, kept, !envOn)))) : <Box justifyContent="space-between" columnGap={1}>
               <Box flexShrink={1}>{para(`.env files${here ? ` in ${here}` : ''}`)}</Box>
               <Box flexShrink={0}>{toggle('env', kept.envOn !== false, kept.envOn === false ? 'turn on' : 'turn off', async () => redraw(await envTurn($, kept, kept.envOn === false)))}</Box>
-            </Box>
+            </Box>}
             {tip('Masks values that look like secrets, with no rule. Values already masked stay masked when you turn it off.')}
           </Box>
           {/* only when the option is set: an empty section of an advanced option was noise to a new user (Help names it) */}
           {settings.length > 0 && <Box flexDirection="column">
             {section('sec-settings', 'From settings', `${settings.length} on`)}
             {tip('Always on. Set by the patterns option in settings.json.')}
-            {settings.map((src, i) => <Box key={`set-${i}`}>{pattern(`  ${src}`)}{lineFault(src) ? null : label(read(src))}{skip(lineFault(src))}</Box>)}
+            {settings.map((src, i) => <Box key={`set-${i}`}>{pattern(`${desk ? '' : '  '}${src}`)}{lineFault(src) ? null : label(read(src))}{skip(lineFault(src))}</Box>)}
           </Box>}
           {help && (
             <Box flexDirection="column">
@@ -1798,7 +1850,7 @@ export const register: Register = (on, options) => {
     })()
 
     return (
-      <Box flexDirection="column" gap={1} width={w}>
+      <Box key="pane-root" flexDirection="column" gap={desk ? 'lg' : 1} width={desk ? undefined : w}>
         {topBar()}{tab === 'session' && sessionTab()}{tab === 'rules' && rulesTab()}
         {tab === 'session' && sessionKeys()}{tab === 'rules' && rulesKeys()}
       </Box>

@@ -405,7 +405,7 @@ test('desktop: show draws one value for 10 s, or until hide is pressed', async (
   expect(all).toContain(GH)
   expect(all).not.toContain(PASS)
   expect(all).toContain(`${PASS.length} chars`)
-  expect((await m.find({ key: `show-${ph('API_KEY')}` }))?.props.label).toBe('hide')
+  expect((await m.find({ key: `show-${ph('API_KEY')}` }))?.props.label).toBe('Hide')
   await m.press({ key: `show-${ph('API_KEY')}` })
   expect((await texts(m)).join('\n')).not.toContain(GH)
   await m.press({ key: `show-${ph('API_KEY')}` })
@@ -434,4 +434,47 @@ test('mobile and VS Code: no show button, values as their length', async ($, on)
     expect(await m.findAll({ key: `show-${ph('API_KEY')}` })).toEqual([])
     expect((await texts(m)).join('\n')).not.toContain(GH)
   }
+})
+
+// The desktop layout (2026-11-30): native buttons draw their label alone, so state lives outside
+// them; the status is a panel of its own; long names wrap and paths cut in the middle, so no row
+// pushes its buttons off the pane.
+test('desktop: the status is a bordered panel in the colour of its state', async ($, on) => {
+  world(on, {}, { [RULES]: file(EXAMPLES) })
+  const m = await mount($, { surface: 'desktop' })
+  expect((await m.find({ key: 'status' }))?.props).toMatchObject({ borderStyle: 'round', borderColor: 'success' })
+  await m.press({ key: 'tab-rules' })
+  await m.press({ key: 'env' })
+  expect((await m.find({ key: 'status' }))?.props).toMatchObject({ borderStyle: 'round', borderColor: 'warning' })
+})
+
+test('desktop: the tab shown is the primary button, the other is not; no width counted in cells', async ($, on) => {
+  world(on, {}, { [RULES]: file(EXAMPLES) })
+  const m = await mount($, { surface: 'desktop' })
+  expect((await m.find({ key: 'tab-session' }))?.props.variant).toBe('primary')
+  expect((await m.find({ key: 'tab-rules' }))?.props.variant).toBeUndefined()
+  await m.press({ key: 'tab-rules' })
+  expect((await m.find({ key: 'tab-rules' }))?.props.variant).toBe('primary')
+  expect((await m.find({ key: 'pane-root' }))?.props.width).toBeUndefined()
+})
+
+test('desktop: a rule row shows its state beside its name and says remove? in its button once armed', async ($, on) => {
+  world(on, {}, { [RULES]: file([{ ...EXAMPLES[0], enabled: true }, EXAMPLES[1]]) })
+  const m = await mount($, { surface: 'desktop' })
+  await m.press({ key: 'tab-rules' })
+  // rule 1's dot and the env files', ○ for rule 2; the status's ● is part of its line
+  expect((await m.findAll({ type: 'Text', text: '●' })).map((t: any) => t.props.color)).toEqual(['success', 'success', 'success'])
+  expect(await m.findAll({ type: 'Text', text: '○' })).toHaveLength(1)
+  expect((await m.find({ key: 'turn-0' }))?.props.label).toBe('Turn off')
+  expect((await m.find({ key: 'turn-1' }))?.props.label).toBe('Turn on')
+  expect((await m.find({ key: 'remove-1' }))?.props.label).toBe('Remove')
+  await m.press({ key: 'remove-1' })
+  expect((await m.find({ key: 'remove-1' }))?.props.label).toBe('Remove?')
+})
+
+test('desktop: the env files folder is its own line, cut in the middle', async ($, on) => {
+  world(on, {}, { [RULES]: file(EXAMPLES) }, '/h/some/deep/project')
+  const m = await mount($, { surface: 'desktop' })
+  await m.press({ key: 'tab-rules' })
+  expect((await m.find({ type: 'Text', text: '~/some/deep/project' }))?.props.wrap).toBe('truncate-middle')
 })
