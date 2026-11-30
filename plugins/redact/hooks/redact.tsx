@@ -547,12 +547,23 @@ const answer = async ($: EngineInterface, k: Kept, fromSettings: Pattern[], args
   return `usage: /redact ${USAGE}`
 }
 
+// A session with no vault yet may carry rows already: a fork (`--fork-session`) gets a new id but
+// its parent's rows, and the API names no parent. Each label's highest number in them is reserved,
+// so an old placeholder stays refused instead of restoring to a new value of the same number.
+// Rows that can't be read reserve nothing: a new session has none, and a fork's then numbers from 1.
+const CARRIED = /⟦([A-Z][A-Z0-9_]*)_(\d+)⟧/g
+const carried = async ($: EngineInterface, h: Held): Promise<Held> => {
+  let rows = ''
+  try { rows = JSON.stringify(await $.session.messages()) } catch { return h }
+  for (const [, label, n] of rows.matchAll(CARRIED)) h.v.n[label!] = Math.max(h.v.n[label!] ?? 0, Number(n))
+  return h
+}
 // The vault of the session the hook runs in, read from the store once per session id (a /clear
 // starts a new one), every hook of that id sharing the one read, so two never number apart. A
 // read that fails is tried again by the next hook.
 const load = async ($: EngineInterface, id: string): Promise<Held> => {
   const v: any = await $.store.get(VAULT + id)
-  if (!v || typeof v.ph !== 'object' || typeof v.n !== 'object') return fresh(id)
+  if (!v || typeof v.ph !== 'object' || typeof v.n !== 'object') return carried($, fresh(id))
   const vault: Vault = JSON.parse(JSON.stringify(v)) // the store's copy may be frozen
   return { id, v: vault, byValue: new Map(Object.entries(vault.ph).map(([p, x]) => [x, p])), dirty: false }
 }
@@ -1234,8 +1245,14 @@ export const register: Register = (on, options) => {
     const h = await hold($, kept)
     return next({ ...e, props: { ...e.props, output: deep(e.props.output, s => restore(s, h)) } })
   })
-  // the engine's guess at the next prompt, in the box: submitted, it is masked again
-  on('prompt.suggest', async ($, e, next) => drawn(e.text) ? next({ ...e, text: restore(e.text, await hold($, kept)) }) : next(e))
+  // the engine's guess at the next prompt, in the box: submitted, it is masked again. The event
+  // names no surface and the engine sends the text on to attached clients, so values come back
+  // only while the terminal is the one surface (none, headless, restores nothing).
+  on('prompt.suggest', async ($, e, next) => {
+    if (!drawn(e.text)) return next(e)
+    const s = await $.session.surfaces()
+    return s.length === 1 && s[0] === 'terminal' ? next({ ...e, text: restore(e.text, await hold($, kept)) }) : next(e)
+  })
 
   // The pane's one cursor is the engine's focus ring, which the arrows and Tab walk: the row cursor
   // (›) and the key line follow it onto a row's buttons, and stay put on any other stop (a tab).
