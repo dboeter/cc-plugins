@@ -478,3 +478,10 @@ test('desktop: the env files folder is its own line, cut in the middle', async (
   await m.press({ key: 'tab-rules' })
   expect((await m.find({ type: 'Text', text: '~/some/deep/project' }))?.props.wrap).toBe('truncate-middle')
 })
+
+test('desktop: a long rule name keeps to one row, cut at its end', async ($, on) => {
+  world(on, {}, { [RULES]: file(EXAMPLES) })
+  const m = await mount($, { surface: 'desktop' })
+  await m.press({ key: 'tab-rules' })
+  expect((await m.find({ type: 'Text', text: `1. ${EXAMPLES[0].name}` }))?.props).toMatchObject({ maxLines: 1 })
+})

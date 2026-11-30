@@ -1489,16 +1489,16 @@ export const register: Register = (on, options) => {
     )
 
     // The desktop's one list row, for a rule and the env files alike: its state as a dot beside its
-    // name, a dim detail under it, the buttons at its end. minWidth 0 lets the name wrap rather
-    // than push the buttons off the pane.
+    // name, a dim detail under the name, the buttons at its end. minWidth 0 lets the name shrink
+    // rather than push the buttons off the pane.
     const deskRow = (k: string, active: boolean | undefined, title: unknown, detail: unknown, buttons: unknown) => (
       <Box key={k} justifyContent="space-between" alignItems="center" columnGap="md">
-        <Box flexDirection="column" flexShrink={1} flexGrow={1} minWidth={0}>
-          <Box columnGap="xs" minWidth={0}>
-            {active !== undefined && <Box flexShrink={0}><Text color={active ? 'success' : undefined} dimColor={!active}>{active ? '●' : '○'}</Text></Box>}
-            <Box flexShrink={1} minWidth={0}>{title as any}</Box>
+        <Box columnGap="xs" flexShrink={1} flexGrow={1} minWidth={0}>
+          {active !== undefined && <Box flexShrink={0}><Text color={active ? 'success' : undefined} dimColor={!active}>{active ? '●' : '○'}</Text></Box>}
+          <Box flexDirection="column" flexShrink={1} minWidth={0}>
+            {title as any}
+            {detail as any}
           </Box>
-          {detail as any}
         </Box>
         <Box flexShrink={0} columnGap="xs">{buttons as any}</Box>
       </Box>
@@ -1760,7 +1760,7 @@ export const register: Register = (on, options) => {
               const name = typeof r?.name === 'string' && r.name ? r.name : undefined
               const f = fault(r), enabled = isOn(r), atRow = focused && !desk && i === ruleAt, armed = kept.arm === armOf(i)
               if (desk) return deskRow(`rule-${i}`, enabled && !f,
-                name ? <Text weight="medium" wrap="wrap">{offTerminal(`${i + 1}. ${name}`)}</Text> : <Text mono wrap="truncate-middle">{offTerminal(`${i + 1}. ${src}`)}</Text>,
+                name ? <Text weight="medium" maxLines={1}>{offTerminal(`${i + 1}. ${name}`)}</Text> : <Text mono wrap="truncate-middle">{offTerminal(`${i + 1}. ${src}`)}</Text>,
                 <Box flexDirection="column" minWidth={0}>
                   {!f && <Text dimColor mono size="footnote" wrap="truncate-middle">{notation(spec(r).label)}</Text>}
                   {skip(f)}
