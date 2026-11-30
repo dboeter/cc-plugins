@@ -15,6 +15,7 @@ Open work found in the council review of the desktop surface. None of it shows a
 ## Desktop
 
 - **A held value split across two drawn texts**: each text is hidden on its own, so a value whose halves land in two separate elements is drawn.
+- **A fork of a very long session**: a fork reserves the placeholder numbers in the rows `$.session.messages()` returns, the newest 4096, so a number used only in older rows is not reserved.
 - **A client attaching after a suggestion is shown**: the suggested next prompt is restored only while the terminal is the one surface, but a client that attaches while a restored suggestion sits in the box may be sent it.
 - **Placeholder numbers in a `/redact test` preview**: if a prompt saves a new value while a test runs, the preview can show the same number for two values. Cosmetic; no value is shown.
 
