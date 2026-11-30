@@ -1,4 +1,4 @@
-import type { EngineInterface, Register } from 'claude-code'
+import type { AgentInfo, EngineInterface, Register } from 'claude-code'
 
 // Swaps secret-shaped values for numbered placeholders (⟦API_KEY_n⟧) in what the model reads,
 // before it leaves the machine: the prompt and a command's arguments, the first request's
@@ -554,11 +554,13 @@ const answer = async ($: EngineInterface, k: Kept, fromSettings: Pattern[], args
 // its parent's rows, and the API names no parent. Each label's highest number in them is reserved,
 // so an old placeholder stays refused instead of restoring to a new value of the same number.
 // Rows that can't be read reserve nothing: a new session has none, and a fork's then numbers from 1.
+// A row can hold any text, so a number of more than 9 digits (no vault mints a billion values)
+// reserves nothing: past 2^53, +1 stops counting and new values would share one placeholder.
 const CARRIED = /⟦([A-Z][A-Z0-9_]*)_(\d+)⟧/g
 const carried = async ($: EngineInterface, h: Held): Promise<Held> => {
   let rows = ''
   try { rows = JSON.stringify(await $.session.messages()) } catch { return h }
-  for (const [, label, n] of rows.matchAll(CARRIED)) h.v.n[label!] = Math.max(h.v.n[label!] ?? 0, Number(n))
+  for (const [, label, n] of rows.matchAll(CARRIED)) if (n!.length <= 9) h.v.n[label!] = Math.max(h.v.n[label!] ?? 0, Number(n))
   return h
 }
 // The vault of the session the hook runs in, read from the store once per session id (a /clear
@@ -580,6 +582,13 @@ const hold = async ($: EngineInterface, k: Kept) => {
     held.catch(() => { if (k.vault?.held === held) k.vault = undefined })
   }
   return k.vault.held
+}
+// Whether a message's recipient reads this session's vault: a subagent of it, as SendMessage names
+// one (its id or name), and only that; a name an agent of another kind also holds is not one.
+// A list that can't be read says no, so placeholders go escaped.
+const sharesVault = async ($: EngineInterface, to: string) => {
+  const named = ((await $.agent.list().catch(() => [])) as AgentInfo[]).filter(a => a.id === to || a.name === to)
+  return named.length > 0 && named.every(a => a.kind === 'local_agent')
 }
 // A toast that never throws: a catch's notice of what it left out (the model never learns it is
 // missing), a refusal the person should see.
@@ -1189,12 +1198,15 @@ export const register: Register = (on, options) => {
   }).catch((_, e, next) => next({ ...e, message: { ...e.message, content: blocks(e.message.content, () => WITHHELD) } }))
 
   // A message leaving for another agent or session (SendMessage, `$.session.send`): tool.call
-  // restored its placeholders, and the recipient may hold a vault of its own (another process,
-  // another session), so it is masked again. Failing, it is not sent.
+  // restored its placeholders, so it is masked again. Only a subagent of this session shares its
+  // vault; any other recipient (another session, a teammate) may hold one where the same number
+  // names another value, so there its placeholders go escaped, text it can never restore.
+  // Failing, it is not sent.
   on('session.send', async ($, e, next) => {
     const { m, done } = await masker($, kept, fromSettings)
-    const text = m(e.text)
+    const masked = m(e.text)
     await done()
+    const text = await sharesVault($, e.to) ? masked : masked.replace(PH_OR_ESC, `${ESC}$2`)
     return next(text === e.text ? e : { ...e, text })
   }).catch(() => ({ isDelivered: false, reason: 'redact: this message was not sent, as masking it failed.' }))
 

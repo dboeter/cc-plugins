@@ -1346,6 +1346,16 @@ test("a forked session reserves the carried rows' placeholder numbers: an old on
   expect((store.get('vault:s0') as any).ph).toEqual({ [ph('API_KEY')]: GH })
 })
 
+// A carried row can hold any text (a file, a tool's output): a placeholder-shaped one numbered past
+// what a vault ever mints reserves nothing, so the counter never reaches where +1 stops counting.
+test("a carried placeholder with a number too large to count from reserves nothing, so new values stay apart", async ($, on) => {
+  const { store, entered } = world(on, {}, BOTH)
+  on('session.messages', () => ({ value: [{ role: 'user', text: `see ${ph('API_KEY', 9007199254740992)} and ${ph('API_KEY', 1234567890)}`, toolUses: [] }] }) as any)
+  expect(await entered($, `key ${GH}`)).toBe(`key ${ph('API_KEY')}`)
+  expect(await entered($, `key ${ANT}`)).toBe(`key ${ph('API_KEY', 2)}`)
+  expect((store.get('vault:s1') as any).ph).toEqual({ [ph('API_KEY')]: GH, [ph('API_KEY', 2)]: ANT })
+})
+
 test('a new session whose rows cannot be read starts its vault from 1', async ($, on) => {
   const { entered } = world(on, {}, BOTH)
   on('session.messages', () => { throw new Error('no rows') })
@@ -1380,16 +1390,33 @@ test("tool.call restores an Agent call's prompt to the real value", async ($, on
   expect(ran[0].prompt).toBe(`log in with ${GH}`)
 })
 
-// SendMessage's text was restored in tool.call; leaving the conversation, it is masked again, so
-// another session or process (with a vault of its own) never reads the value.
-test('a message sent to another agent or session is masked, a new value too', async ($, on) => {
+// SendMessage's text was restored in tool.call; leaving the conversation, it is masked again. A
+// subagent of this session shares its vault, so its placeholders stay live handles there.
+test('a message sent to a subagent of this session is masked, a new value too, its placeholders live', async ($, on) => {
   const { store } = world(on, HOLDS_GH, BOTH)
+  on('agent.list', () => ({ value: [{ id: 'a1', name: 'scout', kind: 'local_agent' }] }) as any)
   const sent: string[] = []
   on('session.send', (_$: any, e: any) => { sent.push(e.text); return { isDelivered: true } as any })
   const r: any = await $.session.send({ to: 'scout', text: `use ${GH} and ${ANT}` } as any)
+  await $.session.send({ to: 'a1', text: `use ${GH}` } as any)
   expect(r.isDelivered).toBe(true)
-  expect(sent).toEqual([`use ${ph('API_KEY')} and ${ph('API_KEY', 2)}`])
+  expect(sent).toEqual([`use ${ph('API_KEY')} and ${ph('API_KEY', 2)}`, `use ${ph('API_KEY')}`])
   expect((store.get('vault:s1') as any).ph[ph('API_KEY', 2)]).toBe(ANT)
+})
+
+// Any other recipient (another session, a teammate) may hold a vault of its own, where the same
+// number names another value: the placeholders go escaped, as text it can never restore.
+test('a message sent to another session or a teammate carries its placeholders escaped', async ($, on) => {
+  world(on, HOLDS_GH, BOTH)
+  let agents: any = [{ id: 'a1', name: 'scout', kind: 'local_agent' }, { id: 'researcher@t', name: 'researcher', kind: 'in_process_teammate' }]
+  on('agent.list', () => { if (!agents) throw new Error('no list'); return { value: agents } as any })
+  const sent: string[] = []
+  on('session.send', (_$: any, e: any) => { sent.push(e.text); return { isDelivered: true } as any })
+  await $.session.send({ to: 'other-session', text: `use ${GH}, ${ph('API_KEY')} and ${esc('EMAIL', 3)}` } as any)
+  await $.session.send({ to: 'researcher', text: `use ${GH}` } as any)
+  agents = null
+  await $.session.send({ to: 'scout', text: `use ${GH}` } as any)
+  expect(sent).toEqual([`use ${esc('API_KEY')}, ${esc('API_KEY')} and ${esc('EMAIL', 3)}`, `use ${esc('API_KEY')}`, `use ${esc('API_KEY')}`])
 })
 
 test('a message whose masking fails is not sent', async ($, on) => {
