@@ -1358,6 +1358,21 @@ test("a carried placeholder with a number too large to count from reserves nothi
   expect((store.get('vault:s1') as any).n.EMAIL).toBe(999999999)
 })
 
+// A label's counter that a carried row set to the most a fork reserves goes on under LABEL_X, so no
+// value is minted a number the next fork would skip: its rows keep both reserved.
+test('a label reserved at 9 nines mints under LABEL_X', async ($, on) => {
+  const { store, entered } = world(on, {}, BOTH)
+  on('session.messages', () => ({ value: [{ role: 'user', text: `see ${ph('API_KEY', 999999999)}`, toolUses: [] }] }) as any)
+  expect(await entered($, `key ${GH}`)).toBe(`key ${ph('API_KEY_X')}`)
+  expect((store.get('vault:s1') as any).n).toEqual({ API_KEY: 999999999, API_KEY_X: 1 })
+})
+
+test("the fork's own fork, carrying both, reserves LABEL_X's number too", async ($, on) => {
+  const { entered } = world(on, {}, BOTH)
+  on('session.messages', () => ({ value: [{ role: 'user', text: `see ${ph('API_KEY', 999999999)} and ${ph('API_KEY_X')}`, toolUses: [] }] }) as any)
+  expect(await entered($, `key ${ANT}`)).toBe(`key ${ph('API_KEY_X', 2)}`)
+})
+
 test('a new session whose rows cannot be read starts its vault from 1', async ($, on) => {
   const { entered } = world(on, {}, BOTH)
   on('session.messages', () => { throw new Error('no rows') })
