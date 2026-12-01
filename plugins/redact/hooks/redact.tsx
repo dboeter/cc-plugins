@@ -1760,6 +1760,15 @@ export const register: Register = (on, options) => {
       const cwd = await $.session.cwd().catch(() => undefined)
       const tilde = (p: string | undefined) => p && home && p.startsWith(home) && /^(?:[\\/]|$)/.test(p.slice(home.length)) ? '~' + p.slice(home.length) : p
       const here = tilde(cwd)
+      // The desktop cuts any text at its end, which lost the folder's name: there, the last two
+      // folders after …, or the last alone when its parent is an id-like name past 20 characters.
+      const tail = (p: string) => {
+        const sep = p.includes('\\') ? '\\' : '/'
+        const parts = p.split(/[\\/]/).filter(Boolean)
+        if (parts.length <= 2) return p
+        const keep = parts.at(-2)!.length > 20 ? parts.slice(-1) : parts.slice(-2)
+        return `…${sep}${keep.join(sep)}`
+      }
       return () => (
         <Box flexDirection="column" gap={1}>
           <Box flexDirection="column">
@@ -1834,7 +1843,7 @@ export const register: Register = (on, options) => {
           <Box flexDirection="column">
             {section('sec-env', 'Env files') /* no state at its end: the switch below reads it */}
             {desk ? deskRow('env-row', envOn, <Text weight="medium">.env files</Text>,
-              here ? <Text dimColor mono size="footnote" wrap="truncate-middle">{offTerminal(here)}</Text> : null,
+              here ? <Text dimColor mono size="footnote" wrap="truncate-middle">{offTerminal(tail(here))}</Text> : null,
               toggle('env', envOn, envOn ? 'turn off' : 'turn on', async () => redraw(await envTurn($, kept, !envOn)))) : <Box justifyContent="space-between" columnGap={1}>
               <Box flexShrink={1}>{para(`.env files${here ? ` in ${here}` : ''}`)}</Box>
               <Box flexShrink={0}>{toggle('env', kept.envOn !== false, kept.envOn === false ? 'turn on' : 'turn off', async () => redraw(await envTurn($, kept, kept.envOn === false)))}</Box>
