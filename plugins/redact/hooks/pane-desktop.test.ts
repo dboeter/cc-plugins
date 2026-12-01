@@ -472,11 +472,25 @@ test('desktop: a rule row shows its state beside its name and says remove? in it
   expect((await m.find({ key: 'remove-1' }))?.props.label).toBe('Remove?')
 })
 
-test('desktop: the env files folder is its own line, cut in the middle', async ($, on) => {
+test('desktop: the env files folder is its own line, its last two folders after …', async ($, on) => {
   world(on, {}, { [RULES]: file(EXAMPLES) }, '/h/some/deep/project')
   const m = await mount($, { surface: 'desktop' })
   await m.press({ key: 'tab-rules' })
-  expect((await m.find({ type: 'Text', text: '~/some/deep/project' }))?.props.wrap).toBe('truncate-middle')
+  expect(await m.find({ type: 'Text', text: '…/deep/project' })).toBeDefined()
+})
+
+test('desktop: a Windows folder under an id-like parent shows its own name alone', async ($, on) => {
+  world(on, {}, { [RULES]: file(EXAMPLES) }, 'C:\\Users\\x\\a64b2873-9f94-4d68-bf4a-3bdacf63af46\\scratch-2026-11-27-2bc013')
+  const m = await mount($, { surface: 'desktop' })
+  await m.press({ key: 'tab-rules' })
+  expect(await m.find({ type: 'Text', text: '…\\scratch-2026-11-27-2bc013' })).toBeDefined()
+})
+
+test('desktop: a short folder shows whole', async ($, on) => {
+  world(on, {}, { [RULES]: file(EXAMPLES) }, '/h/proj')
+  const m = await mount($, { surface: 'desktop' })
+  await m.press({ key: 'tab-rules' })
+  expect(await m.find({ type: 'Text', text: '~/proj' })).toBeDefined()
 })
 
 test('desktop: a long rule name keeps to one row, cut at its end', async ($, on) => {
