@@ -584,11 +584,13 @@ const hold = async ($: EngineInterface, k: Kept) => {
   return k.vault.held
 }
 // Whether a message's recipient reads this session's vault: a subagent of it, as SendMessage names
-// one (its id or name), and only that; a name an agent of another kind also holds is not one.
-// A list that can't be read says no, so placeholders go escaped.
-const sharesVault = async ($: EngineInterface, to: string) => {
-  const named = ((await $.agent.list().catch(() => [])) as AgentInfo[]).filter(a => a.id === to || a.name === to)
-  return named.length > 0 && named.every(a => a.kind === 'local_agent')
+// one (its id or name), or `main` when a subagent sends; a name an agent of another kind also
+// holds is not one. A list that can't be read says no, so placeholders go escaped.
+const sharesVault = async ($: EngineInterface, to: string, from?: string) => {
+  const agents = (await $.agent.list().catch(() => [])) as AgentInfo[]
+  const sub = (named: AgentInfo[]) => named.length > 0 && named.every(a => a.kind === 'local_agent')
+  if (to === 'main') return !!from && sub(agents.filter(a => a.id === from))
+  return sub(agents.filter(a => a.id === to || a.name === to))
 }
 // A toast that never throws: a catch's notice of what it left out (the model never learns it is
 // missing), a refusal the person should see.
@@ -1199,14 +1201,14 @@ export const register: Register = (on, options) => {
 
   // A message leaving for another agent or session (SendMessage, `$.session.send`): tool.call
   // restored its placeholders, so it is masked again. Only a subagent of this session shares its
-  // vault; any other recipient (another session, a teammate) may hold one where the same number
+  // vault (and its main conversation, to a subagent); any other recipient (another session, a teammate) may hold one where the same number
   // names another value, so there its placeholders go escaped, text it can never restore.
   // Failing, it is not sent.
   on('session.send', async ($, e, next) => {
     const { m, done } = await masker($, kept, fromSettings)
     const masked = m(e.text)
     await done()
-    const text = await sharesVault($, e.to) ? masked : masked.replace(PH_OR_ESC, `${ESC}$2`)
+    const text = await sharesVault($, e.to, e.agentId) ? masked : masked.replace(PH_OR_ESC, `${ESC}$2`)
     return next(text === e.text ? e : { ...e, text })
   }).catch(() => ({ isDelivered: false, reason: 'redact: this message was not sent, as masking it failed.' }))
 
