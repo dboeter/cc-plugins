@@ -1621,7 +1621,8 @@ export const register: Register = (on, options) => {
                 <Box flexShrink={1} minWidth={desk ? 0 : undefined} columnGap={desk ? 'md' : undefined}>
                   {!desk && <Text>{focused && p === cur ? '› ' : '  '}</Text>}
                   <Box flexShrink={0}>{desk ? <Text mono>{p}</Text> : <Button key={`pick-${p}`} label={p} plain autoFocus={p === cur || undefined} onPress={() => aim(p)} />}</Box>
-                  <Box flexShrink={1}><Text wrap="truncate-end" dimColor={desk && kept.peek?.p !== p}>{desk ? '' : ' '.repeat(pw - len(p) + 2)}{shown(p, v, true).replace(/\r\n|\r|\n/g, '⏎')}</Text></Box>
+                  {/* minWidth 0, or the desktop keeps a shown value at its full width, under the buttons */}
+                  <Box flexShrink={1} minWidth={desk ? 0 : undefined}><Text wrap="truncate-end" dimColor={desk && kept.peek?.p !== p}>{desk ? '' : ' '.repeat(pw - len(p) + 2)}{shown(p, v, true).replace(/\r\n|\r|\n/g, '⏎')}</Text></Box>
                 </Box>
                 {/* on every row, as a rule's ✗ is: the arrows walk the ring in document order, and
                     buttons that came and went with the cursor made each step land somewhere new */}

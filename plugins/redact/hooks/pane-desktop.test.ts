@@ -417,6 +417,17 @@ test('desktop: show draws one value for 10 s, or until hide is pressed', async (
   expect(all).toContain(`${GH.length} chars`)
 })
 
+// A flex item does not shrink below its text's width unless its minWidth is 0: a shown value
+// drew over its Hide and Forget buttons at the pane's default width.
+test('desktop: a shown value shrinks to cut at its end, rather than run under its buttons', async ($, on) => {
+  world(on, TWO, { [RULES]: file(EXAMPLES) })
+  const m = await mount($, { surface: 'desktop' })
+  await m.press({ key: `show-${ph('API_KEY')}` })
+  const boxes = (await m.findAll({ type: 'Box', text: GH })).filter((b: any) => !b.text.includes(ph('API_KEY')))
+  expect(boxes.length).toBeGreaterThan(0)
+  for (const b of boxes) expect(b.props).toMatchObject({ minWidth: 0 })
+})
+
 test('desktop: showing a second value hides the first', async ($, on) => {
   world(on, TWO, { [RULES]: file(EXAMPLES) })
   const m = await mount($, { surface: 'desktop' })
