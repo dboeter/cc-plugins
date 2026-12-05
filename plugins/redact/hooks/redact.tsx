@@ -1763,10 +1763,11 @@ export const register: Register = (on, options) => {
       const here = tilde(cwd)
       // The desktop cuts any text at its end, which lost the folder's name: there, the last two
       // folders after …, or the last alone when its parent is an id-like name past 20 characters.
+      // A leading ~ is no folder: ~/a/b as …/a/b would lose the home marker and save no width.
       const tail = (p: string) => {
         const sep = p.includes('\\') ? '\\' : '/'
         const parts = p.split(/[\\/]/).filter(Boolean)
-        if (parts.length <= 2) return p
+        if (parts.length - (parts[0] === '~' ? 1 : 0) <= 2) return p
         const keep = parts.at(-2)!.length > 20 ? parts.slice(-1) : parts.slice(-2)
         return `…${sep}${keep.join(sep)}`
       }
