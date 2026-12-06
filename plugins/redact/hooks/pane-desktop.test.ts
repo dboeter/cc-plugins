@@ -417,6 +417,17 @@ test('desktop: show draws one value for 10 s, or until hide is pressed', async (
   expect(all).toContain(`${GH.length} chars`)
 })
 
+// A flex item does not shrink below its text's width unless its minWidth is 0: a shown value
+// drew over its Hide and Forget buttons at the pane's default width.
+test('desktop: a shown value shrinks to cut at its end, rather than run under its buttons', async ($, on) => {
+  world(on, TWO, { [RULES]: file(EXAMPLES) })
+  const m = await mount($, { surface: 'desktop' })
+  await m.press({ key: `show-${ph('API_KEY')}` })
+  const boxes = (await m.findAll({ type: 'Box', text: GH })).filter((b: any) => !b.text.includes(ph('API_KEY')))
+  expect(boxes.length).toBeGreaterThan(0)
+  for (const b of boxes) expect(b.props).toMatchObject({ minWidth: 0 })
+})
+
 test('desktop: showing a second value hides the first', async ($, on) => {
   world(on, TWO, { [RULES]: file(EXAMPLES) })
   const m = await mount($, { surface: 'desktop' })
@@ -476,22 +487,25 @@ test('desktop: the env files folder is its own line, its last two folders after 
   world(on, {}, { [RULES]: file(EXAMPLES) }, '/h/some/deep/project')
   const m = await mount($, { surface: 'desktop' })
   await m.press({ key: 'tab-rules' })
-  expect(await m.find({ type: 'Text', text: '…/deep/project' })).toBeDefined()
+  expect(await m.find({ type: 'Text', text: /^…\/deep\/project$/ })).toBeDefined()
 })
 
 test('desktop: a Windows folder under an id-like parent shows its own name alone', async ($, on) => {
   world(on, {}, { [RULES]: file(EXAMPLES) }, 'C:\\Users\\x\\a64b2873-9f94-4d68-bf4a-3bdacf63af46\\scratch-2026-11-27-2bc013')
   const m = await mount($, { surface: 'desktop' })
   await m.press({ key: 'tab-rules' })
-  expect(await m.find({ type: 'Text', text: '…\\scratch-2026-11-27-2bc013' })).toBeDefined()
+  expect(await m.find({ type: 'Text', text: /^…\\scratch-2026-11-27-2bc013$/ })).toBeDefined()
 })
 
-test('desktop: a short folder shows whole', async ($, on) => {
-  world(on, {}, { [RULES]: file(EXAMPLES) }, '/h/proj')
-  const m = await mount($, { surface: 'desktop' })
-  await m.press({ key: 'tab-rules' })
-  expect(await m.find({ type: 'Text', text: '~/proj' })).toBeDefined()
-})
+// find matches a string by inclusion, so these match the whole text: …/~/proj would contain ~/proj.
+for (const [cwd, shown] of [['/h/proj', /^~\/proj$/], ['/h/a/b', /^~\/a\/b$/], ['/srv/x', /^\/srv\/x$/]] as const) {
+  test(`desktop: a short folder shows whole, its ~ not counted as a folder (${cwd})`, async ($, on) => {
+    world(on, {}, { [RULES]: file(EXAMPLES) }, cwd)
+    const m = await mount($, { surface: 'desktop' })
+    await m.press({ key: 'tab-rules' })
+    expect(await m.find({ type: 'Text', text: shown })).toBeDefined()
+  })
+}
 
 test('desktop: a long rule name keeps to one row, cut at its end', async ($, on) => {
   world(on, {}, { [RULES]: file(EXAMPLES) })

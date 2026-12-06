@@ -1628,7 +1628,8 @@ export const register: Register = (on, options) => {
                 <Box flexShrink={1} minWidth={desk ? 0 : undefined} columnGap={desk ? 'md' : undefined}>
                   {!desk && <Text>{focused && p === cur ? '› ' : '  '}</Text>}
                   <Box flexShrink={0}>{desk ? <Text mono>{p}</Text> : <Button key={`pick-${p}`} label={p} plain autoFocus={p === cur || undefined} onPress={() => aim(p)} />}</Box>
-                  <Box flexShrink={1}><Text wrap="truncate-end" dimColor={desk && kept.peek?.p !== p}>{desk ? '' : ' '.repeat(pw - len(p) + 2)}{shown(p, v, true).replace(/\r\n|\r|\n/g, '⏎')}</Text></Box>
+                  {/* minWidth 0, or the desktop keeps a shown value at its full width, under the buttons */}
+                  <Box flexShrink={1} minWidth={desk ? 0 : undefined}><Text wrap="truncate-end" dimColor={desk && kept.peek?.p !== p}>{desk ? '' : ' '.repeat(pw - len(p) + 2)}{shown(p, v, true).replace(/\r\n|\r|\n/g, '⏎')}</Text></Box>
                 </Box>
                 {/* on every row, as a rule's ✗ is: the arrows walk the ring in document order, and
                     buttons that came and went with the cursor made each step land somewhere new */}
@@ -1769,10 +1770,11 @@ export const register: Register = (on, options) => {
       const here = tilde(cwd)
       // The desktop cuts any text at its end, which lost the folder's name: there, the last two
       // folders after …, or the last alone when its parent is an id-like name past 20 characters.
+      // A leading ~ is no folder: ~/a/b as …/a/b would lose the home marker and save no width.
       const tail = (p: string) => {
         const sep = p.includes('\\') ? '\\' : '/'
         const parts = p.split(/[\\/]/).filter(Boolean)
-        if (parts.length <= 2) return p
+        if (parts.length - (parts[0] === '~' ? 1 : 0) <= 2) return p
         const keep = parts.at(-2)!.length > 20 ? parts.slice(-1) : parts.slice(-2)
         return `…${sep}${keep.join(sep)}`
       }
