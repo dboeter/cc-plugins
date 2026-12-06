@@ -143,6 +143,8 @@ export const fresh = (id = ''): Held => ({ id, v: { at: 0, n: {}, ph: {} }, byVa
 // credential URL (`scheme://user:password@host`) is no address, and its password is case-sensitive.
 const EMAIL_SHAPE = /^[^\s@\/:]+@[^\s@]+\.[A-Za-z]{2,}$/
 const caseless = (h: Held, value: string, p: string) => !!h.v.ci?.[p] || (value.includes('@') && EMAIL_SHAPE.test(value))
+// The highest number a fork reserves from its carried rows, and so the highest mint gives
+const MAX_N = 999_999_999
 // The placeholder of a value: the one it has (in any case, where both match in any case), or the
 // next number under its label. `ci`: an ignoreCase rule masked it.
 const mint = (h: Held, value: string, label: string, by: string, ci = false) => {
@@ -152,6 +154,8 @@ const mint = (h: Held, value: string, label: string, by: string, ci = false) => 
     const lower = value.toLowerCase()
     for (const [v, q] of h.byValue) if (v.toLowerCase() === lower && caseless(h, v, q)) return q
   }
+  // a label at the most a fork reserves goes on as LABEL_X, never to a number a fork would skip
+  while ((h.v.n[label] ?? 0) >= MAX_N) label += '_X'
   const n = (h.v.n[label] ?? 0) + 1
   h.v.n[label] = n
   p = `${OPEN}${label}_${n}⟧`
@@ -554,13 +558,14 @@ const answer = async ($: EngineInterface, k: Kept, fromSettings: Pattern[], args
 // its parent's rows, and the API names no parent. Each label's highest number in them is reserved,
 // so an old placeholder stays refused instead of restoring to a new value of the same number.
 // Rows that can't be read reserve nothing: a new session has none, and a fork's then numbers from 1.
-// A row can hold any text, so a number of more than 9 digits (no vault mints a billion values)
-// reserves nothing: past 2^53, +1 stops counting and new values would share one placeholder.
+// A row can hold any text, so a number past MAX_N reserves nothing: past 2^53, +1 stops counting
+// and new values would share one placeholder. mint stays at or under MAX_N, so it never gives a
+// number a later fork would skip.
 const CARRIED = /⟦([A-Z][A-Z0-9_]*)_(\d+)⟧/g
 const carried = async ($: EngineInterface, h: Held): Promise<Held> => {
   let rows = ''
   try { rows = JSON.stringify(await $.session.messages()) } catch { return h }
-  for (const [, label, n] of rows.matchAll(CARRIED)) if (n!.length <= 9) h.v.n[label!] = Math.max(h.v.n[label!] ?? 0, Number(n))
+  for (const [, label, n] of rows.matchAll(CARRIED)) if (n!.length <= 9 && Number(n) <= MAX_N) h.v.n[label!] = Math.max(h.v.n[label!] ?? 0, Number(n))
   return h
 }
 // The vault of the session the hook runs in, read from the store once per session id (a /clear
@@ -584,11 +589,13 @@ const hold = async ($: EngineInterface, k: Kept) => {
   return k.vault.held
 }
 // Whether a message's recipient reads this session's vault: a subagent of it, as SendMessage names
-// one (its id or name), and only that; a name an agent of another kind also holds is not one.
-// A list that can't be read says no, so placeholders go escaped.
-const sharesVault = async ($: EngineInterface, to: string) => {
-  const named = ((await $.agent.list().catch(() => [])) as AgentInfo[]).filter(a => a.id === to || a.name === to)
-  return named.length > 0 && named.every(a => a.kind === 'local_agent')
+// one (its id or name), or `main` when a subagent sends; a name an agent of another kind also
+// holds is not one. A list that can't be read says no, so placeholders go escaped.
+const sharesVault = async ($: EngineInterface, to: string, from?: string) => {
+  const agents = (await $.agent.list().catch(() => [])) as AgentInfo[]
+  const sub = (named: AgentInfo[]) => named.length > 0 && named.every(a => a.kind === 'local_agent')
+  if (to === 'main') return !!from && sub(agents.filter(a => a.id === from))
+  return sub(agents.filter(a => a.id === to || a.name === to))
 }
 // A toast that never throws: a catch's notice of what it left out (the model never learns it is
 // missing), a refusal the person should see.
@@ -1199,14 +1206,14 @@ export const register: Register = (on, options) => {
 
   // A message leaving for another agent or session (SendMessage, `$.session.send`): tool.call
   // restored its placeholders, so it is masked again. Only a subagent of this session shares its
-  // vault; any other recipient (another session, a teammate) may hold one where the same number
+  // vault (and its main conversation, to a subagent); any other recipient (another session, a teammate) may hold one where the same number
   // names another value, so there its placeholders go escaped, text it can never restore.
   // Failing, it is not sent.
   on('session.send', async ($, e, next) => {
     const { m, done } = await masker($, kept, fromSettings)
     const masked = m(e.text)
     await done()
-    const text = await sharesVault($, e.to) ? masked : masked.replace(PH_OR_ESC, `${ESC}$2`)
+    const text = await sharesVault($, e.to, e.agentId) ? masked : masked.replace(PH_OR_ESC, `${ESC}$2`)
     return next(text === e.text ? e : { ...e, text })
   }).catch(() => ({ isDelivered: false, reason: 'redact: this message was not sent, as masking it failed.' }))
 
