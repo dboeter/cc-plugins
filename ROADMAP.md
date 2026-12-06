@@ -11,6 +11,7 @@ No milestones yet.
 
 Tickets that are part of no milestone.
 
+- [x] T-135 Resolve PR #31 merge conflict with main (done on 2026-12-06)
 - [x] T-109 Fix the desktop folder tail for ~ paths and tighten its tests (done on 2026-12-05)
 
 ## Untracked work
