@@ -139,21 +139,20 @@ type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: Known 
 export const fresh = (id = ''): Held => ({ id, v: { at: 0, n: {}, ph: {} }, byValue: new Map(), dirty: false })
 
 // An email address matches in any case, as a value an ignoreCase rule masked does: both come back
-// cased differently (a header, a login form) and are one value. No `/` or `:` before the `@`: a
+// cased differently (a header, a login form, a folder). Each spelling masks under a number of
+// its own (mint), so restore writes back the text that stood there. No `/` or `:` before the `@`: a
 // credential URL (`scheme://user:password@host`) is no address, and its password is case-sensitive.
 const EMAIL_SHAPE = /^[^\s@\/:]+@[^\s@]+\.[A-Za-z]{2,}$/
 const caseless = (h: Held, value: string, p: string) => !!h.v.ci?.[p] || (value.includes('@') && EMAIL_SHAPE.test(value))
 // The highest number a fork reserves from its carried rows, and so the highest mint gives
 const MAX_N = 999_999_999
-// The placeholder of a value: the one it has (in any case, where both match in any case), or the
-// next number under its label. `ci`: an ignoreCase rule masked it.
+// The placeholder of a value: the one it has, spelled exactly so, or the next number under its
+// label. Another case of a caseless value gets a number of its own, as restore writes back the
+// text one placeholder holds: a lowercase folder named by a title-case value would not be found.
+// `ci`: an ignoreCase rule masked it.
 const mint = (h: Held, value: string, label: string, by: string, ci = false) => {
   let p = h.byValue.get(value)
   if (p) return p
-  if (ci || (value.includes('@') && EMAIL_SHAPE.test(value))) {
-    const lower = value.toLowerCase()
-    for (const [v, q] of h.byValue) if (v.toLowerCase() === lower && caseless(h, v, q)) return q
-  }
   // a label at the most a fork reserves goes on as LABEL_X, never to a number a fork would skip
   while ((h.v.n[label] ?? 0) >= MAX_N) label += '_X'
   const n = (h.v.n[label] ?? 0) + 1
@@ -209,9 +208,9 @@ const strong = (s: string) => s.length >= 8 && [/[A-Za-z]/, /[0-9]/, /[^A-Za-z0-
 // (an address's `@` as `%40`); and, spanning lines, with its lines apart by `\r?\n` and a prefix
 // (Read's line number, grep -n's `path:12:` or `12-`, an indent). The prefix is at most 80
 // characters and ends on a non-word one, so a line run into a word is not the value's line.
-// Base64 and a `_` beside the value are not matched (ROADMAP). `alt` and `multi` map a match
-// back to its placeholder; `enc` maps an encoded match to its value's placeholder, from which mask
-// mints the encoded text its own, so restore gives back the encoded text, not the raw value.
+// Base64 and a `_` beside the value are not matched (ROADMAP). `multi` maps a match back to its
+// placeholder; `alt` (another case) and `enc` (encoded) map a match to its value's placeholder,
+// from which mask mints the match its own, so restore gives back the text as it stood.
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')
 const anyCase = (src: string) => src.replace(/[A-Za-z]/g, c => `[${c.toLowerCase()}${c.toUpperCase()}]`)
 const LINE_GAP = '\\r?\\n(?:[^\\n]{0,79}?[^\\w\\n])?'
@@ -235,13 +234,16 @@ const knownOf = (h: Held) => {
   forms.sort((a, b) => b.text.length - a.text.length)
   return h.known = { re: new RegExp('(?<!\\w)(?:' + forms.map(f => f.src).join('|') + ')(?!\\w)', 'g'), alt, multi, enc }
 }
-// the placeholder a known-values match stands for; an encoded match gets one of its own, under its
-// value's label and `by`
+// the placeholder a known-values match stands for; another case of a caseless value, or an
+// encoded match, gets one of its own, under its value's label and `by`
+const labelOf = (p: string) => p.slice(OPEN.length, p.lastIndexOf('_'))
 const knownPh = (h: Held, k: Known, m: string) => {
-  const p = h.byValue.get(m) ?? k.alt.get(m) ?? k.alt.get(m.toLowerCase()) ?? k.multi.find(x => x.re.test(m))?.p
+  const p = h.byValue.get(m) ?? k.multi.find(x => x.re.test(m))?.p
   if (p) return p
+  const q = k.alt.get(m.toLowerCase())
+  if (q) return mint(h, m, labelOf(q), h.v.by?.[q] ?? 'rule unknown', !!h.v.ci?.[q])
   const e = k.enc.get(m) ?? k.enc.get(m.toLowerCase())
-  return e && mint(h, m, e.p.slice(OPEN.length, e.p.lastIndexOf('_')), h.v.by?.[e.p] ?? 'rule unknown', e.ci)
+  return e && mint(h, m, labelOf(e.p), h.v.by?.[e.p] ?? 'rule unknown', e.ci)
 }
 
 // `f` over the text between placeholders, the placeholders left as they are

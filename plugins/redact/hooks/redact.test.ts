@@ -85,21 +85,25 @@ test('a value once matched is masked wherever it comes back, as a whole word, wi
   expect(mask('hunter2isgoods and xhunter2isgood', h, [])).toBe('hunter2isgoods and xhunter2isgood')
 })
 
-test('a held value comes back in another case: an ignoreCase rule\'s value or an email address keeps its number; others stay case-sensitive', () => {
+test('a held value comes back in another case: an ignoreCase rule\'s value or an email address masks under a number of its own per spelling, so restore gives each back as written; others stay case-sensitive', () => {
   const h = fresh()
   const ci = { re: new RegExp('acme_[a-z0-9]{8}', 'gdi'), label: 'SECRET' }
+  const MIXED = 'Acme' + '_K3Y9x2q7'
   expect(mask(`id ${ACME}`, h, [ci])).toBe(`id ${ph('SECRET')}`)
-  // the rule still on: a case variant reuses the placeholder
-  expect(mask(`id ${ACME.toUpperCase()}`, h, [ci])).toBe(`id ${ph('SECRET')}`)
-  // the rule off: the known pass matches it in any case
-  expect(mask(`a ${ACME.toUpperCase()} b ${'Acme' + '_K3Y9x2q7'}`, h, [])).toBe(`a ${ph('SECRET')} b ${ph('SECRET')}`)
-  expect(Object.keys(h.v.ph)).toEqual([ph('SECRET')])
+  // the rule still on: a case variant gets its own placeholder, under the same label
+  expect(mask(`id ${ACME.toUpperCase()}`, h, [ci])).toBe(`id ${ph('SECRET', 2)}`)
+  // the rule off: the known pass matches it in any case, a new spelling under a new number
+  expect(mask(`a ${ACME.toUpperCase()} b ${MIXED} c ${ACME}`, h, [])).toBe(`a ${ph('SECRET', 2)} b ${ph('SECRET', 3)} c ${ph('SECRET')}`)
+  expect(h.v.by?.[ph('SECRET', 3)]).toBe('a pattern')
+  expect(h.v.ci?.[ph('SECRET', 3)]).toBe(true)
+  // a lowercase folder named by a title-case value restores as the folder is spelled
+  expect(restore(`cd /srv/${ph('SECRET', 2)}/${ph('SECRET')}`, h)).toBe(`cd /srv/${ACME.toUpperCase()}/${ACME}`)
   // an email address, from a rule without ignoreCase
   const e = fresh()
   expect(mask(`to ${MAIL}`, e, EX)).toBe(`to ${ph('EMAIL')}`)
-  expect(mask(`to ${MAIL.toUpperCase()}`, e, EX)).toBe(`to ${ph('EMAIL')}`)
-  expect(mask(`to ${MAIL.toUpperCase()} and ${'Ann' + '@Example.com'}`, e, [])).toBe(`to ${ph('EMAIL')} and ${ph('EMAIL')}`)
-  expect(Object.keys(e.v.ph)).toEqual([ph('EMAIL')])
+  expect(mask(`to ${MAIL.toUpperCase()}`, e, EX)).toBe(`to ${ph('EMAIL', 2)}`)
+  expect(mask(`to ${MAIL.toUpperCase()} and ${'Ann' + '@Example.com'}`, e, [])).toBe(`to ${ph('EMAIL', 2)} and ${ph('EMAIL', 3)}`)
+  expect(restore(ph('EMAIL', 3), e)).toBe('Ann' + '@Example.com')
   // a value of a case-sensitive rule stays case-sensitive
   const s = fresh()
   mask('PASS=hunter2isgood', s, [pat('(?<=PASS=)\\S+')])
@@ -112,9 +116,9 @@ test('a credential URL is no email address: one differing only in its password\'
   const rule = pat('postgres://\\S+', 'DB_URL')
   expect(mask(url('Hunter2pass'), h, [rule])).toBe(ph('DB_URL'))
   expect(mask(url('hunter2PASS'), h, [rule])).toBe(ph('DB_URL', 2))
-  // a plain address still folds case
+  // a plain address in another case still masks, under a number of its own
   mask(MAIL, h, EX)
-  expect(mask(MAIL.toUpperCase(), h, [])).toBe(ph('EMAIL'))
+  expect(mask(MAIL.toUpperCase(), h, [])).toBe(ph('EMAIL', 2))
 })
 
 test('a held value comes back URL-encoded and masks under its own placeholder; slashes, quotes and mailto: still mask', () => {
@@ -125,7 +129,8 @@ test('a held value comes back URL-encoded and masks under its own placeholder; s
   expect(mask(`?to=${enc}&x=1`, h, [])).toBe(`?to=${ph('EMAIL', 2)}&x=1`)
   expect(restore(`?to=${ph('EMAIL', 2)}&x=1`, h)).toBe(`?to=${enc}&x=1`)
   expect(h.v.by?.[ph('EMAIL', 2)]).toBe(h.v.by?.[ph('EMAIL')])
-  expect(mask(`?to=${enc.toUpperCase()}`, h, [])).toBe(`?to=${ph('EMAIL', 2)}`)
+  expect(mask(`?to=${enc.toUpperCase()}`, h, [])).toBe(`?to=${ph('EMAIL', 3)}`)
+  expect(restore(ph('EMAIL', 3), h)).toBe(enc.toUpperCase())
   const t = fresh()
   mask('TOKEN=a&b9secret', t, [pat('(?<=TOKEN=)\\S+')])
   expect(mask('?token=a%26b9secret&x=1', t, [])).toBe(`?token=${ph('SECRET', 2)}&x=1`)
@@ -1282,7 +1287,8 @@ test('values in the rules file seed every session, env files off too, under thei
   expect(vault.ph).toEqual({ [ph('CUSTOMER')]: CUST })
   expect(vault.by[ph('CUSTOMER')]).toBe('value: CUSTOMER')
   expect(vault.ci[ph('CUSTOMER')]).toBe(true)
-  expect(await entered($, `call ${CUST.toLowerCase()} today`)).toBe(`call ${ph('CUSTOMER')} today`)
+  // another case masks too, under a number of its own, so restore writes it as it was spelled
+  expect(await entered($, `call ${CUST.toLowerCase()} today`)).toBe(`call ${ph('CUSTOMER', 2)} today`)
 })
 
 test('a value forgotten in the pane is not seeded again until the rules file changes', async ($, on) => {
