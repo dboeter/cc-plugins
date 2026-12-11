@@ -178,6 +178,17 @@ test('a held value spanning lines masks as Read, grep -n or an indent shows it, 
   // a line run into a word is not the value's line
   const glued = shown((l, i) => i === 2 ? `x${l}` : l)
   expect(mask(glued, h, [])).toBe(glued)
+  // a caseless one in another case, as Read shows it, masks as a variant: restore gives back the
+  // lines in that case, without the prefixes, and with the value's own line breaks
+  const ci = fresh()
+  mask(key.replace(/\n/g, '\r\n'), ci, [{ re: new RegExp(block.re.source, 'gdi'), label: 'SECRET' }])
+  const lower = (f: (l: string, i: number) => string) => lines.map(l => l.toLowerCase()).map(f).join('\n')
+  expect(mask(lower((l, i) => `${i + 1}\t${l}`), ci, [])).toBe(`1\t${ph('SECRET', '1b')}`)
+  expect(restore(ph('SECRET', '1b'), ci)).toBe(key.toLowerCase().replace(/\n/g, '\r\n'))
+  // the same spelling again, shown another way, is the same variant; the first spelling stays the base
+  expect(mask(lower(l => `    ${l}`), ci, [])).toBe(`    ${ph('SECRET', '1b')}`)
+  expect(mask(shown((l, i) => `${i + 1}\t${l}`), ci, [])).toBe(`1\t${ph('SECRET')}`)
+  expect(Object.keys(ci.v.ph)).toEqual([ph('SECRET'), ph('SECRET', '1b')])
 })
 
 test("a rule's options: strong, min and prose", () => {

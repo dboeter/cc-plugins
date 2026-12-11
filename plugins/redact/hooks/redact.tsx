@@ -136,7 +136,7 @@ const fromDraft = (d: Draft): Rule => {
 // the reverse index and the known-values pattern, both rebuilt from `ph`, and whether it changed
 // since it was saved. `known` is undefined until knownOf builds it, null when the vault is empty.
 type Vault = { at: number; n: Record<string, number>; ph: Record<string, string>; by?: Record<string, string>; ci?: Record<string, true>; env?: Record<string, string>; vn?: Record<string, number> }
-type Known = { re: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string }[]; enc: Map<string, { p: string; ci: boolean }> }
+type Known = { re: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string; breaks: string[] }[]; enc: Map<string, { p: string; ci: boolean }> }
 type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: Known | null; dirty: boolean }
 export const fresh = (id = ''): Held => ({ id, v: { at: 0, n: {}, ph: {} }, byValue: new Map(), dirty: false })
 
@@ -229,8 +229,9 @@ const strong = (s: string) => s.length >= 8 && [/[A-Za-z]/, /[0-9]/, /[^A-Za-z0-
 // (an address's `@` as `%40`); and, spanning lines, with its lines apart by `\r?\n` and a prefix
 // (Read's line number, grep -n's `path:12:` or `12-`, an indent). The prefix is at most 80
 // characters and ends on a non-word one, so a line run into a word is not the value's line.
-// Base64 and a `_` beside the value are not matched (ROADMAP). `multi` maps a match back to its
-// placeholder; `alt` (another case) and `enc` (encoded) map a match to its value's placeholder,
+// Base64 and a `_` beside the value are not matched (ROADMAP). `multi` maps a match spanning
+// lines to its value's placeholder, or to a variant of its lines in another case, the prefixes
+// left out; `alt` (another case) and `enc` (encoded) map a match to its value's placeholder,
 // from which mask mints the match a variant, so restore gives back the text as it stood.
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')
 const anyCase = (src: string) => src.replace(/[A-Za-z]/g, c => `[${c.toLowerCase()}${c.toUpperCase()}]`)
@@ -244,9 +245,10 @@ const knownOf = (h: Held) => {
     const ci = caseless(h, v, p)
     const src = (t: string) => ci ? anyCase(escape(t)) : escape(t)
     if (v.includes('\n')) {
-      const s = v.split(/\r?\n/).map(src).join(LINE_GAP)
-      forms.push({ text: v, src: s })
-      multi.push({ re: new RegExp(`^${s}$`), p })
+      const lines = v.split(/\r?\n/)
+      forms.push({ text: v, src: lines.map(src).join(LINE_GAP) })
+      // each line captured, so knownPh can read the match's spelling without its prefixes
+      multi.push({ re: new RegExp(`^${lines.map(l => `(${src(l)})`).join(LINE_GAP)}$`), p, breaks: v.match(/\r?\n/g)! })
     } else forms.push({ text: v, src: src(v) })
     if (ci) alt.set(v.toLowerCase(), p)
     const e = encoded(v)
@@ -258,8 +260,18 @@ const knownOf = (h: Held) => {
 // the placeholder a known-values match stands for; another case of a caseless value, or an
 // encoded match, gets a variant of its value's placeholder, under its `by`
 const labelOf = (p: string) => p.slice(OPEN.length, p.lastIndexOf('_'))
+// A match spanning lines restores to its lines alone, rejoined with the value's own line breaks:
+// the prefixes (a line number, an indent) are how a tool showed it, not part of it.
+const spanned = (h: Held, k: Known, m: string) => {
+  for (const x of k.multi) {
+    const r = x.re.exec(m)
+    if (!r) continue
+    const text = r.slice(1).map((line, i) => (i ? x.breaks[i - 1] : '') + line).join('')
+    return text === h.v.ph[x.p] ? x.p : mint(h, text, labelOf(x.p), h.v.by?.[x.p] ?? 'rule unknown', !!h.v.ci?.[x.p], x.p)
+  }
+}
 const knownPh = (h: Held, k: Known, m: string) => {
-  const p = h.byValue.get(m) ?? k.multi.find(x => x.re.test(m))?.p
+  const p = h.byValue.get(m) ?? spanned(h, k, m)
   if (p) return p
   const q = k.alt.get(m.toLowerCase())
   if (q) return mint(h, m, labelOf(q), h.v.by?.[q] ?? 'rule unknown', !!h.v.ci?.[q], q)
