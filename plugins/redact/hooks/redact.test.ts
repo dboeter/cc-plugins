@@ -1007,6 +1007,26 @@ test('envSkip in the rules file keeps its keys out of seeding; the pane\'s ✗ o
   expect((store.get('vault:s1') as any).ph).toEqual({})
 })
 
+test('a value seeded from two keys in two cases is one value in two spellings: its ✗ skips both keys', async ($, on) => {
+  const mixed = 'Ops' + '@Example.com', lower = 'ops' + '@example.com'
+  const { store, files, entered } = world(on, {}, { [RULES]: JSON.stringify({ rules: [] }), '/p/.env': `A_KEY=${mixed}\nB_KEY=${lower}` })
+  listed(on, files)
+  on('session.cwd', () => ({ value: '/p' }))
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
+  const v = store.get('vault:s1') as any
+  expect(v.ph).toEqual({ [ph('A_KEY')]: mixed, [ph('A_KEY', '1b')]: lower })
+  expect(v.env).toEqual({ [ph('A_KEY')]: 'A_KEY', [ph('A_KEY', '1b')]: 'B_KEY' })
+  // listed under its base's source
+  expect(v.by[ph('A_KEY', '1b')]).toBe('.env: A_KEY')
+  const m = await mount($)
+  await m.press({ key: `forget-${ph('A_KEY', '1b')}` })
+  expect(JSON.parse(files.get(RULES)!).envSkip).toEqual(['A_KEY', 'B_KEY'])
+  files.set('/p/.env', `A_KEY=${mixed}\nB_KEY=${lower}\nC=1`)
+  expect(await entered($, `to ${lower}`)).toBe(`to ${lower}`)
+  expect((store.get('vault:s1') as any).ph).toEqual({})
+})
+
 test('a key removed from envSkip is seeded at the next prompt, its env file untouched', async ($, on) => {
   const { files, entered } = world(on, {}, { [RULES]: JSON.stringify({ envSkip: ['A_KEY'], rules: ON }), '/p/.env': `A_KEY=${ACME}` })
   listed(on, files)

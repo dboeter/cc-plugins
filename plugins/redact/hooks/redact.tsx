@@ -167,6 +167,8 @@ const mint = (h: Held, value: string, label: string, by: string, ci = false, of?
   }
   if (of) {
     const base = baseOf(of)
+    // its number's source, so the pane lists it under its base
+    by = h.v.by?.[base] ?? by
     const i = ((h.v.vn ??= {})[base] ?? 0) + 1
     h.v.vn[base] = i
     p = base.slice(0, -1) + letters(i) + '⟧'
@@ -654,23 +656,25 @@ const drop = (h: Held, p: string) => {
   h.dirty = true
   return true
 }
-// A placeholder goes with its variants, one value in all its spellings. A seeded value's key
-// goes in `envSkip`, so the value stays out when its file changes; a value seeded before the
-// vault kept its key is only forgotten.
+// A placeholder goes with its variants, one value in all its spellings. The keys they were
+// seeded from go in `envSkip`, so the value stays out when its file changes; a value seeded
+// before the vault kept its key is only forgotten.
 const forget = async ($: EngineInterface, k: Kept, p: string) => {
   const h = await hold($, k)
   const base = baseOf(p)
-  const key = h.v.env?.[base]
   const kin = Object.keys(h.v.ph).filter(q => baseOf(q) === base)
+  const keys = [...new Set(kin.map(q => h.v.env?.[q]).filter((x): x is string => x !== undefined))]
   if (!kin.filter(q => drop(h, q)).length) return 'already forgotten'
   await keep($, k, h)
   badge($, k, h)
   const said = kin.length > 1 ? `forgot ${base} and its other spellings. Claude can no longer use them` : `forgot ${p}. Claude can no longer use it`
-  if (key === undefined) return said
+  if (!keys.length) return said
   await sync($, k)
-  if (k.envSkip.includes(key)) return said
-  const not = await save($, k, rules => rules, { envSkip: [...k.envSkip, key] })
-  return not ? `${said}; its key stays seeded, ${not}` : `${said}, and its env key is no longer seeded`
+  const add = keys.filter(x => !k.envSkip.includes(x))
+  if (!add.length) return said
+  const not = await save($, k, rules => rules, { envSkip: [...k.envSkip, ...add] })
+  const its = keys.length > 1 ? 'its env keys' : 'its env key'
+  return not ? `${said}; ${its} stay${keys.length > 1 ? '' : 's'} seeded, ${not}` : `${said}, and ${its} ${keys.length > 1 ? 'are' : 'is'} no longer seeded`
 }
 // every placeholder at once, in one save
 const forgetAll = async ($: EngineInterface, k: Kept) => {
@@ -977,8 +981,10 @@ const seed = async ($: EngineInterface, h: Held, dir: string, seen: Seen, skip: 
     for (const { key, value } of got) {
       if (skip.includes(key) || !isEnvSecret(key, value)) continue
       const label = key.toUpperCase().replace(/[.-]/g, '_')
+      const had = h.byValue.has(value)
       const p = mint(h, value, LABEL.test(label) ? label : 'ENV', `${name}: ${key}`)
-      if (h.v.by?.[p] === `${name}: ${key}`) (h.v.env ??= {})[p] = key
+      // a new variant keeps its base's `by`, so the key it came from is kept by being new
+      if (!had || h.v.by?.[p] === `${name}: ${key}`) (h.v.env ??= {})[p] = key
     }
   }
   return h.byValue.size - before
@@ -1629,7 +1635,12 @@ export const register: Register = (on, options) => {
     const aim = (p: string | undefined) => { kept.cursor = p; $.ui.invalidate('ui.render') }
     const pw = Math.max(0, ...vault.map(x => len(x.p)))
     // the cursor goes on to the row after the forgotten one, wherever the cursor was
-    const forgetCur = async (p: string) => { const i = order.findIndex(x => x.p === p); kept.cursor = (order[i + 1] ?? order[i - 1])?.p; redraw(await forget($, kept, p)) }
+    // (past the forgotten value's other spellings, which go with it)
+    const forgetCur = async (p: string) => {
+      const i = order.findIndex(x => x.p === p), other = (x: { p: string }) => baseOf(x.p) !== baseOf(p)
+      kept.cursor = (order.slice(i + 1).find(other) ?? order.slice(0, i).reverse().find(other))?.p
+      redraw(await forget($, kept, p))
+    }
     const curValue = order[at]?.v
     const sessionKeys = () => vault.length > 0 && keyLine('session-keys', [
       curValue !== undefined && long(curValue) && <Button key="cur-reveal" label={kept.revealed.has(cur!) ? 'hide' : 'reveal'} hotkey="v" plain dimColor onPress={() => reveal(cur!)} />,

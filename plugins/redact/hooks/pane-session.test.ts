@@ -49,6 +49,17 @@ test('a variant is listed right after its number\'s other spelling, and forgetti
   expect(await m.find({ text: /forgot .* and its other spellings/ })).toBeDefined()
 })
 
+test('forgetting a value puts the cursor on the row after its other spellings', async ($, on) => {
+  // a row before the family, where a cursor lost with the forgotten variant would land
+  const v = VARIANT['vault:s1']
+  world(on, { 'vault:s1': { ...v, n: { ...v.n, SECRET: 1 }, ph: { [ph('SECRET')]: 'hunter2isgood', ...v.ph }, by: { [ph('SECRET')]: 'rule: pass', ...v.by } } })
+  const m = await mount($)
+  await ring($, `pick-${ph('EMAIL')}`)
+  expect(await at(m)).toBe(ph('EMAIL'))
+  await m.press({ key: 'cur-forget' })
+  expect(await at(m)).toBe(ph('EMAIL', 2))
+})
+
 test('placeholders are padded to the widest, so every value starts in one column', async ($, on) => {
   world(on, THREE)
   const m = await mount($)
