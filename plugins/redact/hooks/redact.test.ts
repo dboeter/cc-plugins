@@ -11,9 +11,9 @@ const ACME = 'acme' + '_k3y9x2q7'
 const MAIL = 'ann' + '@example.com'
 
 // A placeholder, spelled with escapes so no file of this plugin holds one a restore would fill in.
-const ph = (label: string, n = 1) => `⟦${label}_${n}⟧`
+const ph = (label: string, n: number | string = 1) => `⟦${label}_${n}⟧`
 // the same, escaped: restore writes it as the literal placeholder
-const esc = (label: string, n = 1) => `⟦!${label}_${n}⟧`
+const esc = (label: string, n: number | string = 1) => `⟦!${label}_${n}⟧`
 type Patterns = Parameters<typeof mask>[2]
 // the examples as patterns, on; a pattern of a regex, a label and options
 const EX: Patterns = EXAMPLES.map(r => ({ re: new RegExp(r.pattern, 'gd'), label: r.replacement }))
@@ -85,25 +85,41 @@ test('a value once matched is masked wherever it comes back, as a whole word, wi
   expect(mask('hunter2isgoods and xhunter2isgood', h, [])).toBe('hunter2isgoods and xhunter2isgood')
 })
 
-test('a held value comes back in another case: an ignoreCase rule\'s value or an email address masks under a number of its own per spelling, so restore gives each back as written; others stay case-sensitive', () => {
+test('a held value comes back in another case: an ignoreCase rule\'s value or an email address masks as a variant of its first placeholder (same number, a letter after it), so restore gives each spelling back as written; others stay case-sensitive', () => {
   const h = fresh()
   const ci = { re: new RegExp('acme_[a-z0-9]{8}', 'gdi'), label: 'SECRET' }
   const MIXED = 'Acme' + '_K3Y9x2q7'
   expect(mask(`id ${ACME}`, h, [ci])).toBe(`id ${ph('SECRET')}`)
-  // the rule still on: a case variant gets its own placeholder, under the same label
-  expect(mask(`id ${ACME.toUpperCase()}`, h, [ci])).toBe(`id ${ph('SECRET', 2)}`)
-  // the rule off: the known pass matches it in any case, a new spelling under a new number
-  expect(mask(`a ${ACME.toUpperCase()} b ${MIXED} c ${ACME}`, h, [])).toBe(`a ${ph('SECRET', 2)} b ${ph('SECRET', 3)} c ${ph('SECRET')}`)
-  expect(h.v.by?.[ph('SECRET', 3)]).toBe('a pattern')
-  expect(h.v.ci?.[ph('SECRET', 3)]).toBe(true)
+  // the rule still on: a case variant keeps the number, with a letter after it
+  expect(mask(`id ${ACME.toUpperCase()}`, h, [ci])).toBe(`id ${ph('SECRET', '1b')}`)
+  // the rule off: the known pass matches it in any case, a new spelling the next letter
+  expect(mask(`a ${ACME.toUpperCase()} b ${MIXED} c ${ACME}`, h, [])).toBe(`a ${ph('SECRET', '1b')} b ${ph('SECRET', '1c')} c ${ph('SECRET')}`)
+  expect(h.v.n).toEqual({ SECRET: 1 })
+  expect(h.v.by?.[ph('SECRET', '1c')]).toBe('a pattern')
+  expect(h.v.ci?.[ph('SECRET', '1c')]).toBe(true)
   // a lowercase folder named by a title-case value restores as the folder is spelled
-  expect(restore(`cd /srv/${ph('SECRET', 2)}/${ph('SECRET')}`, h)).toBe(`cd /srv/${ACME.toUpperCase()}/${ACME}`)
+  expect(restore(`cd /srv/${ph('SECRET', '1b')}/${ph('SECRET')}`, h)).toBe(`cd /srv/${ACME.toUpperCase()}/${ACME}`)
+  // a variant escaped restores to its literal text, and one the vault does not hold is refused
+  expect(restore(esc('SECRET', '1b'), h)).toBe(ph('SECRET', '1b'))
+  const missing = new Set<string>()
+  restore(ph('SECRET', '1d'), h, missing)
+  expect([...missing]).toEqual([ph('SECRET', '1d')])
+  // masked twice is masked once; an unheld variant reads escaped
+  expect(mask(`${ph('SECRET', '1b')} ${ph('SECRET', '1d')}`, h, [])).toBe(`${ph('SECRET', '1b')} ${esc('SECRET', '1d')}`)
+  // past z the letters go on as aa, never one handed out before
+  const many = fresh()
+  mask('acme_aaaaaaaa', many, [ci])
+  const spell = (i: number) => 'acme_aaaaaaaa'.split('').map((c, j) => (i >> (j % 9)) & 1 && /[a-z]/.test(c) ? c.toUpperCase() : c).join('')
+  const seen = new Set<string>()
+  for (let i = 1; i <= 27; i++) seen.add(mask(spell(i * 37), many, []))
+  expect(seen.size).toBe(27)
+  expect([ph('SECRET', '1z'), ph('SECRET', '1aa'), ph('SECRET', '1ab')].every(p => seen.has(p))).toBe(true)
   // an email address, from a rule without ignoreCase
   const e = fresh()
   expect(mask(`to ${MAIL}`, e, EX)).toBe(`to ${ph('EMAIL')}`)
-  expect(mask(`to ${MAIL.toUpperCase()}`, e, EX)).toBe(`to ${ph('EMAIL', 2)}`)
-  expect(mask(`to ${MAIL.toUpperCase()} and ${'Ann' + '@Example.com'}`, e, [])).toBe(`to ${ph('EMAIL', 2)} and ${ph('EMAIL', 3)}`)
-  expect(restore(ph('EMAIL', 3), e)).toBe('Ann' + '@Example.com')
+  expect(mask(`to ${MAIL.toUpperCase()}`, e, EX)).toBe(`to ${ph('EMAIL', '1b')}`)
+  expect(mask(`to ${MAIL.toUpperCase()} and ${'Ann' + '@Example.com'}`, e, [])).toBe(`to ${ph('EMAIL', '1b')} and ${ph('EMAIL', '1c')}`)
+  expect(restore(ph('EMAIL', '1c'), e)).toBe('Ann' + '@Example.com')
   // a value of a case-sensitive rule stays case-sensitive
   const s = fresh()
   mask('PASS=hunter2isgood', s, [pat('(?<=PASS=)\\S+')])
@@ -116,25 +132,25 @@ test('a credential URL is no email address: one differing only in its password\'
   const rule = pat('postgres://\\S+', 'DB_URL')
   expect(mask(url('Hunter2pass'), h, [rule])).toBe(ph('DB_URL'))
   expect(mask(url('hunter2PASS'), h, [rule])).toBe(ph('DB_URL', 2))
-  // a plain address in another case still masks, under a number of its own
+  // a plain address in another case still masks, as a variant of its placeholder
   mask(MAIL, h, EX)
-  expect(mask(MAIL.toUpperCase(), h, [])).toBe(ph('EMAIL', 2))
+  expect(mask(MAIL.toUpperCase(), h, [])).toBe(ph('EMAIL', '1b'))
 })
 
-test('a held value comes back URL-encoded and masks under its own placeholder; slashes, quotes and mailto: still mask', () => {
+test('a held value comes back URL-encoded and masks as a variant of its placeholder; slashes, quotes and mailto: still mask', () => {
   const h = fresh()
   mask(MAIL, h, EX)
-  // the encoded form gets a placeholder of its own, so restore gives back the encoded text
+  // the encoded form gets a variant, so restore gives back the encoded text
   const enc = MAIL.replace('@', '%40')
-  expect(mask(`?to=${enc}&x=1`, h, [])).toBe(`?to=${ph('EMAIL', 2)}&x=1`)
-  expect(restore(`?to=${ph('EMAIL', 2)}&x=1`, h)).toBe(`?to=${enc}&x=1`)
-  expect(h.v.by?.[ph('EMAIL', 2)]).toBe(h.v.by?.[ph('EMAIL')])
-  expect(mask(`?to=${enc.toUpperCase()}`, h, [])).toBe(`?to=${ph('EMAIL', 3)}`)
-  expect(restore(ph('EMAIL', 3), h)).toBe(enc.toUpperCase())
+  expect(mask(`?to=${enc}&x=1`, h, [])).toBe(`?to=${ph('EMAIL', '1b')}&x=1`)
+  expect(restore(`?to=${ph('EMAIL', '1b')}&x=1`, h)).toBe(`?to=${enc}&x=1`)
+  expect(h.v.by?.[ph('EMAIL', '1b')]).toBe(h.v.by?.[ph('EMAIL')])
+  expect(mask(`?to=${enc.toUpperCase()}`, h, [])).toBe(`?to=${ph('EMAIL', '1c')}`)
+  expect(restore(ph('EMAIL', '1c'), h)).toBe(enc.toUpperCase())
   const t = fresh()
   mask('TOKEN=a&b9secret', t, [pat('(?<=TOKEN=)\\S+')])
-  expect(mask('?token=a%26b9secret&x=1', t, [])).toBe(`?token=${ph('SECRET', 2)}&x=1`)
-  expect(restore(`?token=${ph('SECRET', 2)}&x=1`, t)).toBe('?token=a%26b9secret&x=1')
+  expect(mask('?token=a%26b9secret&x=1', t, [])).toBe(`?token=${ph('SECRET', '1b')}&x=1`)
+  expect(restore(`?token=${ph('SECRET', '1b')}&x=1`, t)).toBe('?token=a%26b9secret&x=1')
   expect(mask(`mailto:${MAIL} "${MAIL}" /${MAIL}/ '${MAIL}'`, h, [])).toBe(`mailto:${ph('EMAIL')} "${ph('EMAIL')}" /${ph('EMAIL')}/ '${ph('EMAIL')}'`)
 })
 
@@ -1287,8 +1303,8 @@ test('values in the rules file seed every session, env files off too, under thei
   expect(vault.ph).toEqual({ [ph('CUSTOMER')]: CUST })
   expect(vault.by[ph('CUSTOMER')]).toBe('value: CUSTOMER')
   expect(vault.ci[ph('CUSTOMER')]).toBe(true)
-  // another case masks too, under a number of its own, so restore writes it as it was spelled
-  expect(await entered($, `call ${CUST.toLowerCase()} today`)).toBe(`call ${ph('CUSTOMER', 2)} today`)
+  // another case masks too, as a variant, so restore writes it as it was spelled
+  expect(await entered($, `call ${CUST.toLowerCase()} today`)).toBe(`call ${ph('CUSTOMER', '1b')} today`)
 })
 
 test('a value forgotten in the pane is not seeded again until the rules file changes', async ($, on) => {
@@ -1350,6 +1366,13 @@ test("a forked session reserves the carried rows' placeholder numbers: an old on
   // an escaped placeholder in a row reserves nothing
   expect((store.get('vault:s1') as any).n).toEqual({ API_KEY: 3 })
   expect((store.get('vault:s0') as any).ph).toEqual({ [ph('API_KEY')]: GH })
+})
+
+test("a forked session reserves a carried variant's number too", async ($, on) => {
+  const { store, entered } = world(on, {}, BOTH)
+  on('session.messages', () => ({ value: [{ role: 'user', text: `see ${ph('API_KEY', '4b')}`, toolUses: [] }] }) as any)
+  expect(await entered($, `key ${GH}`)).toBe(`key ${ph('API_KEY', 5)}`)
+  expect((store.get('vault:s1') as any).n).toEqual({ API_KEY: 5 })
 })
 
 // A carried row can hold any text (a file, a tool's output): a placeholder-shaped one numbered past
