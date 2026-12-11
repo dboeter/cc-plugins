@@ -5,7 +5,7 @@ import { EXAMPLES } from './redact'
 // The pane's Session tab: one line per vault entry under its source, the row cursor, and its empty states.
 // Fixtures split as in redact.test.ts, so no literal is secret-shaped.
 const GH = 'ghp_' + 'a'.repeat(36)
-const ph = (label: string, n = 1) => `⟦${label}_${n}⟧`
+const ph = (label: string, n: number | string = 1) => `⟦${label}_${n}⟧`
 
 // an element's own children, from a find (top level) or nested in a tree (in props)
 const kids = (el: any): unknown[] => el?.children ?? el?.props?.children ?? []
@@ -31,6 +31,33 @@ test('values sit under a header naming what masked them, a source once, in the v
   expect(heads.map((t: any) => t.text)).toEqual(['rule: Email', 'env file: .env'])
   expect(keys(await m.find({ key: 'by-rule: Email' })).filter(k => k.startsWith('⟦'))).toEqual([ph('EMAIL'), ph('EMAIL', 2)])
   expect(await m.find({ text: /→/ })).toBeUndefined()
+})
+
+// one value in two spellings: its variant was masked last, after another value of the rule
+const VARIANT = { 'vault:s1': { at: 39 * DAY, n: { EMAIL: 2 }, vn: { [ph('EMAIL')]: 1 }, ph: { [ph('EMAIL')]: 'a@b.co', [ph('EMAIL', 2)]: 'c@d.co', [ph('EMAIL', '1b')]: 'A@B.CO' },
+  by: { [ph('EMAIL')]: 'rule: Email', [ph('EMAIL', 2)]: 'rule: Email', [ph('EMAIL', '1b')]: 'rule: Email' } } }
+
+test('a variant is listed right after its number\'s other spelling, and forgetting one forgets the value in every spelling', async ($, on) => {
+  const { store } = world(on, VARIANT)
+  const m = await mount($)
+  expect(keys(await m.find({ key: 'by-rule: Email' })).filter(k => k.startsWith('⟦'))).toEqual([ph('EMAIL'), ph('EMAIL', '1b'), ph('EMAIL', 2)])
+  await m.press({ key: `forget-${ph('EMAIL', '1b')}` })
+  const v = store.get('vault:s1') as any
+  expect(Object.keys(v.ph)).toEqual([ph('EMAIL', 2)])
+  // neither the number nor the letter is handed out again
+  expect([v.n, v.vn]).toEqual([{ EMAIL: 2 }, { [ph('EMAIL')]: 1 }])
+  expect(await m.find({ text: /forgot .* and its other spellings/ })).toBeDefined()
+})
+
+test('forgetting a value puts the cursor on the row after its other spellings', async ($, on) => {
+  // a row before the family, where a cursor lost with the forgotten variant would land
+  const v = VARIANT['vault:s1']
+  world(on, { 'vault:s1': { ...v, n: { ...v.n, SECRET: 1 }, ph: { [ph('SECRET')]: 'hunter2isgood', ...v.ph }, by: { [ph('SECRET')]: 'rule: pass', ...v.by } } })
+  const m = await mount($)
+  await ring($, `pick-${ph('EMAIL')}`)
+  expect(await at(m)).toBe(ph('EMAIL'))
+  await m.press({ key: 'cur-forget' })
+  expect(await at(m)).toBe(ph('EMAIL', 2))
 })
 
 test('placeholders are padded to the widest, so every value starts in one column', async ($, on) => {
