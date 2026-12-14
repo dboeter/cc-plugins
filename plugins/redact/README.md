@@ -59,7 +59,7 @@ The top of the pane has the tabs (`Session (3)` counts the masked values, then `
 - `● On: env files only, no rules (r)` on a fresh install.
 - `○ Off: no rules on (r)` as a warning when nothing masks.
 
-On the terminal, `Transcript: [real values] Claude's view` switches what the transcript shows. `d` flips it.
+On the terminal, `Transcript: [real values] Claude's view` switches what the transcript shows. `d` flips it. In Claude's view, a value Claude got before it was masked shows marked `⚠`.
 
 Press `s` and `r` to switch tabs and `h` to show or hide help. Help adds a line or two of explanation to each section and a reference at the bottom. It is off by default.
 
