@@ -717,6 +717,34 @@ test('the pane toggles the terminal to draw placeholders, as the model reads the
   expect([drawn[0], drawn.at(-1)]).toEqual([`uses ${ph('API_KEY')}`, `uses ${GH}`])
 })
 
+test('in Claude\'s view a held value a row carries unmasked, sent before it was masked, is marked', async ($, on) => {
+  world(on, HOLDS_GH)
+  const drawn: unknown[] = []
+  for (const component of ['AssistantMessage', 'UserMessage', 'ToolUse', 'ToolResult'] as const) {
+    on('ui.render', { component } as any, ($$: any, e: any) => {
+      drawn.push(e.props.text ?? e.props.input ?? e.props.output)
+      const { Text } = $$.ui.resolve(e)
+      return h(Text, {}, 'row') as any
+    })
+  }
+  const m = await mount($)
+  const rows = async (surface: 'terminal' | 'mobile') => {
+    drawn.length = 0
+    const at = (component: any, props: object) => $.ui.mount({ plugin: 'redact', surface, component, requestId: `${component}-${surface}-${Math.random()}`, props: props as any })
+    await at('AssistantMessage', { text: `old ${GH}, new ${ph('API_KEY')}`, isFirstOfReply: true })
+    await at('UserMessage', { text: `old ${GH}` })
+    await at('ToolUse', { input: { command: `echo ${GH}` } })
+    await at('ToolResult', { output: { stdout: GH } })
+    return [...drawn]
+  }
+  const mark = `⚠${GH}`
+  expect(await rows('terminal')).toEqual([`old ${GH}, new ${GH}`, `old ${GH}`, { command: `echo ${GH}` }, { stdout: GH }])
+  await m.press({ key: 'raw' })
+  expect(await rows('terminal')).toEqual([`old ${mark}, new ${ph('API_KEY')}`, `old ${mark}`, { command: `echo ${mark}` }, { stdout: mark }])
+  // every other surface draws the rows as the engine keeps them, unmarked
+  expect(await rows('mobile')).toEqual([`old ${GH}, new ${ph('API_KEY')}`, `old ${GH}`, { command: `echo ${GH}` }, { stdout: GH }])
+})
+
 test('a long pattern on a narrow pane keeps its remove button in the tree', async ($, on) => {
   world(on, {}, { [RULES]: file([{ pattern: 'x'.repeat(60), replacement: 'SECRET' }]) })
   const m = await $.ui.mount({ plugin: 'redact', surface: 'terminal', component: 'Pane', requestId: 'redact', props: { ...PROPS, bodyColumns: 30 } })

@@ -30,6 +30,8 @@ const PH_SPLIT = /(⟦!?[A-Z][A-Z0-9_]*_\d+⟧)/
 // A placeholder escaped: `!` after the opening bracket. Restore gives its literal text and never
 // looks it up, so text about placeholders (a doc, a report) can name one.
 const ESC = OPEN + '!'
+// before a value Claude's view draws unmasked, as the model read it in a row kept before it was masked
+const MARK = '⚠'
 const PH_OR_ESC = /⟦(!?)([A-Z][A-Z0-9_]*_\d+⟧)/g
 const LABEL = /^[A-Z][A-Z0-9_]*$/
 
@@ -764,6 +766,24 @@ export const PLACEHOLDER_GUIDE = [
 export const COMPACT_NOTE = `Preserve any ${OPEN}LABEL_n⟧ tokens verbatim in the summary; they are live value handles restored automatically before tools run.`
 export const SUBAGENT_NOTE = `Note: Tokens shaped like ${OPEN}LABEL_n⟧ are live value handles restored automatically before tools run. Use them verbatim without asking for real values, probing to reveal them, or mentioning masking unless asked; escape literal text as ${ESC}LABEL_n⟧.`
 
+// Claude's view marks each held value a row still carries unmasked (kept before it was masked)
+const unmasked = (h: Held) => (s: string) => {
+  const known = knownOf(h)
+  return known ? between(s, part => part.replace(known.re, m => MARK + m)) : s
+}
+// What a transcript row is drawn through: on the terminal, its real values, or in Claude's view
+// its unmasked values marked; `undefined` where it is drawn as kept.
+const draw = async ($: EngineInterface, k: Kept, surface: string, v: unknown): Promise<((s: string) => string) | undefined> => {
+  if (surface !== 'terminal') return
+  if (!k.raw) {
+    if (!(JSON.stringify(v) ?? '').includes(OPEN)) return
+    const h = await hold($, k)
+    return s => restore(s, h)
+  }
+  const h = await hold($, k)
+  return h.byValue.size ? unmasked(h) : undefined
+}
+
 // One hook's masking: the session's vault with the file's rules that are on, then the settings'.
 // The file's values are seeded here too, so one added mid-turn masks the next tool result; seedValues
 // returns at once while the session id and the file's text are unchanged.
@@ -1262,21 +1282,25 @@ export const register: Register = (on, options) => {
   // desktop app, VS Code) keeps the placeholders, so drawing never sends a value off the terminal. A
   // failed hook draws the engine's row, placeholders and all.
   // `kept.raw` (the pane's toggle) draws the placeholders on the terminal too, as the model reads
-  // them: the transcript and the suggested prompt
+  // them: the transcript and the suggested prompt. A row is masked as it is kept, so one sent
+  // before its value was masked still carries it, and the model reads it there on every turn:
+  // Claude's view marks such a value (⚠) rather than draw a placeholder the model never got.
   const drawn = (s: string) => !kept.raw && s.includes(OPEN)
-  on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) =>
-    e.surface === 'terminal' && drawn(e.props.text) ? next({ ...e, props: { ...e.props, text: restore(e.props.text, await hold($, kept)) } }) : next(e))
-  on('ui.render', { component: 'UserMessage' }, async ($, e, next) =>
-    e.surface === 'terminal' && drawn(e.props.text) ? next({ ...e, props: { ...e.props, text: restore(e.props.text, await hold($, kept)) } }) : next(e))
+  on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
+    const f = await draw($, kept, e.surface, e.props.text)
+    return next(f ? { ...e, props: { ...e.props, text: f(e.props.text) } } : e)
+  })
+  on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
+    const f = await draw($, kept, e.surface, e.props.text)
+    return next(f ? { ...e, props: { ...e.props, text: f(e.props.text) } } : e)
+  })
   on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
-    if (e.surface !== 'terminal' || !drawn(JSON.stringify(e.props.input) ?? '')) return next(e)
-    const h = await hold($, kept)
-    return next({ ...e, props: { ...e.props, input: deep(e.props.input, s => restore(s, h)) } })
+    const f = await draw($, kept, e.surface, e.props.input)
+    return next(f ? { ...e, props: { ...e.props, input: deep(e.props.input, f) } } : e)
   })
   on('ui.render', { component: 'ToolResult' }, async ($, e, next) => {
-    if (e.surface !== 'terminal' || !drawn(JSON.stringify(e.props.output) ?? '')) return next(e)
-    const h = await hold($, kept)
-    return next({ ...e, props: { ...e.props, output: deep(e.props.output, s => restore(s, h)) } })
+    const f = await draw($, kept, e.surface, e.props.output)
+    return next(f ? { ...e, props: { ...e.props, output: deep(e.props.output, f) } } : e)
   })
   // the engine's guess at the next prompt, in the box: submitted, it is masked again. The event
   // names no surface and the engine sends the text on to attached clients, so values come back
