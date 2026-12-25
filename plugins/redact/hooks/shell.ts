@@ -10,7 +10,8 @@ export type Vars = { out: Map<number, { value: string; uses: number; set: Promis
 // How bash reads the placeholders of a command, live and escaped ones: `sh` and `dq` expand there
 // (bare, or in double quotes or an unquoted heredoc), `no` does not (single quotes, a quoted
 // heredoc, a comment, behind a backslash). Undefined where it can't tell: this is no bash parser,
-// and backticks, `case`, a quote left open or a substitution in a heredoc are past it.
+// and backticks, `case`, a quote left open, a word split over two lines by a backslash, and a
+// substitution or a line ending in a backslash in a heredoc are past it.
 type Spot = { at: number; esc: boolean; how: 'sh' | 'dq' | 'no' }
 const spots = (cmd: string): Spot[] | undefined => {
   const out: Spot[] = []
@@ -21,10 +22,20 @@ const spots = (cmd: string): Spot[] | undefined => {
   const phAt = (i: number) => { const m = PH_START.exec(cmd.slice(i, i + 300)); return m ? m[0].length : 0 }
   // `sh`: a command, at the top or in $( ); `dq`: inside double quotes, where ' is a plain character
   const stack: ('sh' | 'dq')[] = ['sh']
+  // where the last escaped character stands: an escaped blank or `;` ends no word
+  let lit = -1
+  // whether a word would start at i; only bash's own blanks count, not a \r
+  const fresh = (i: number) => i === 0 || (lit !== i - 1 && /[ \t\n;&|(]/.test(cmd[i - 1]!))
   let docs: { end: string; tabs: boolean; quoted: boolean }[] = []
   for (let i = 0; i < cmd.length; i++) {
     const c = cmd[i]!, at = stack.at(-1)!
-    if (c === '\\') { add(i + 1, i + 1 + phAt(i + 1), 'no'); i++; continue }
+    if (c === '\\' && cmd[i + 1] === '\n') {
+      // bash drops both and joins the lines: past a blank nothing joins, else a #, << or $( might
+      if (!fresh(i) && !/[ \t\n]/.test(cmd[i + 2] ?? '\n')) return undefined
+      i++
+      continue
+    }
+    if (c === '\\') { lit = i + 1; add(i + 1, i + 1 + phAt(i + 1), 'no'); i++; continue }
     if (c === '`') return undefined
     if (c === '"') { if (at === 'dq') stack.pop(); else stack.push('dq'); continue }
     if (c === '$') {
@@ -44,7 +55,8 @@ const spots = (cmd: string): Spot[] | undefined => {
     if (c === '(') stack.push('sh')
     else if (c === ')') { if (stack.length === 1) return undefined; stack.pop() }
     else if (c === 'c' && /^case\b/.test(cmd.slice(i, i + 5)) && !/\w/.test(cmd[i - 1] ?? '')) return undefined
-    else if (c === '#' && (i === 0 || /[\s;&|()]/.test(cmd[i - 1]!))) {
+    else if (c === '#' && cmd[i - 1] === ')') return undefined // a comment after ( ), part of the word after $( )
+    else if (c === '#' && fresh(i)) {
       const nl = cmd.indexOf('\n', i), to = nl < 0 ? cmd.length : nl
       add(i, to, 'no')
       i = to - 1
@@ -57,7 +69,7 @@ const spots = (cmd: string): Spot[] | undefined => {
       i = j
     } else if (cmd.startsWith('<<<', i)) i += 2
     else if (cmd.startsWith('<<', i)) {
-      const m = /^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|(\\?)([\w.-]+))(?=[\s;&|)<>]|$)/.exec(cmd.slice(i))
+      const m = /^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\\\n]+)"|(\\?)([\w.-]+))(?=[ \t\n;&|)<>]|$)/.exec(cmd.slice(i))
       if (!m) return undefined
       docs.push({ end: (m[2] ?? m[3] ?? m[5])!, tabs: !!m[1], quoted: !m[5] || !!m[4] })
       i += m[0].length - 1
@@ -69,6 +81,8 @@ const spots = (cmd: string): Spot[] | undefined => {
           const nl = cmd.indexOf('\n', from), to = nl < 0 ? cmd.length : nl
           const line = cmd.slice(from, to)
           if ((d.tabs ? line.replace(/^\t+/, '') : line) === d.end) { ended = true; end = from }
+          // bash joins such a line with the next, which then can't be the delimiter
+          else if (!d.quoted && /(?<!\\)(?:\\\\)*\\$/.test(line)) return undefined
           i = to - 1
           from = to + 1
         }
@@ -78,7 +92,7 @@ const spots = (cmd: string): Spot[] | undefined => {
           const n = phAt(cmd[j] === '\\' ? j + 1 : j)
           if (cmd[j] === '\\') { add(j + 1, j + 1 + n, 'no'); j += n || 1; continue }
           if (n) { add(j, j + n, 'dq'); j += n - 1; continue }
-          // a substitution has quoting of its own; a backslash at a line end may join the delimiter's line
+          // a substitution has quoting of its own
           if (cmd[j] === '`' || /^\$(?:\(|\[|\{(?!\w+\}))/.test(cmd.slice(j, end))) return undefined
         }
         i++ // onto the line end after the delimiter, where the next heredoc's body starts

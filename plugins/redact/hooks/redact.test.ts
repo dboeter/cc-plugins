@@ -467,6 +467,19 @@ test('an escaped placeholder is quoted where bash would expand its literal text'
   for (const s of ['a `b` "' + e + '"', `case x in x) a "${e}";; esac`, `cat <<EOF\n$(a "${e}")\nEOF`]) expect([s, quoteEscaped(s)]).toEqual([s, undefined])
 })
 
+// bash joins a line ending in a backslash with the next before it looks for words and delimiters
+test('a continued line, an escaped blank or a # after a substitution is not read as a comment or a delimiter', () => {
+  const e = esc('K'), p = ph('K')
+  for (const [s, want] of [
+    [`a \\\n  -b "${e}"`, `a \\\n  -b "\\${e}"`], [`a &&\\\n  b ${e}`, `a &&\\\n  b '${e}'`], [`a "x \\\n${e}"`, `a "x \\\n\\${e}"`],
+    [`a x\\ #${e}`, `a x\\ #'${e}'`], [`a \\;#${e}`, `a \\;#'${e}'`], [`a \\\n#${e}`, `a \\\n#${e}`],
+    [`cat <<A\nx\\\\\nA\nb ${e}`, `cat <<A\nx\\\\\nA\nb '${e}'`], [`cat <<'A'\nx\\\nA\nb ${e}`, `cat <<'A'\nx\\\nA\nb '${e}'`],
+  ] as [string, string][]) expect([s, quoteEscaped(s)]).toEqual([s, want])
+  for (const s of [`cat <<A\nx\\\nA\n${e}\nA`, `cat <<A\n${e}\nx\\\ny\nA`, `a x\\\n#${e}`, `a <\\\n<A\n${e}\nA`, `a $\\\n'${e}'`, `a $(b)#${e}`]) expect([s, quoteEscaped(s)]).toEqual([s, undefined])
+  expect(expands(`a \\\n  -H "k: ${p}" \\\n  b`)).toBe(true)
+  for (const s of [`cat <<A\nx\\\nA\n${p}\nA`, `a x\\\n#${p}`]) expect([s, expands(s)]).toEqual([s, false])
+})
+
 test('a shell command with an escaped placeholder runs with it as text, or is refused where the quoting is unclear', async ($, on) => {
   world(on, HOLDS_GH)
   const { ran } = shell(on)
