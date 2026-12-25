@@ -5,16 +5,16 @@ import { EXAMPLES } from './redact'
 // The pane's Session tab: one line per vault entry under its source, the row cursor, and its empty states.
 // Fixtures split as in redact.test.ts, so no literal is secret-shaped.
 const GH = 'ghp_' + 'a'.repeat(36)
-const ph = (label: string, n = 1) => `⟦${label}_${n}⟧`
+const ph = (label: string, n = 1) => '${REDACT_' + n + ':?' + label + '}'
 
 // an element's own children, from a find (top level) or nested in a tree (in props)
 const kids = (el: any): unknown[] => el?.children ?? el?.props?.children ?? []
 const strings = (el: any): string[] => kids(el).flatMap(c => typeof c === 'string' ? [c] : c && typeof c === 'object' ? strings(c) : [])
 const keys = (el: any): string[] => kids(el).flatMap(c => c && typeof c === 'object' ? [(c as any).props?.key, ...keys(c)].filter(Boolean) : [])
 
-const TWO = { 'vault:s1': { at: 39 * DAY, n: { API_KEY: 1, SECRET: 1 }, ph: { [ph('API_KEY')]: GH, [ph('SECRET')]: 'hunter2isgood' }, by: { [ph('SECRET')]: 'rule: pass' } } }
+const TWO = { 'vault:s1': { at: 39 * DAY, n: 2, ph: { [ph('API_KEY')]: GH, [ph('SECRET')]: 'hunter2isgood' }, by: { [ph('SECRET')]: 'rule: pass' } } }
 // two values from one rule and one from another, the rule's second added last
-const THREE = { 'vault:s1': { at: 39 * DAY, n: { EMAIL: 2, API_KEY: 1 }, ph: { [ph('EMAIL')]: 'a@b.co', [ph('API_KEY')]: GH, [ph('EMAIL', 2)]: 'c@d.co' },
+const THREE = { 'vault:s1': { at: 39 * DAY, n: 3, ph: { [ph('EMAIL')]: 'a@b.co', [ph('API_KEY')]: GH, [ph('EMAIL', 2)]: 'c@d.co' },
   by: { [ph('EMAIL')]: 'rule: Email', [ph('API_KEY')]: 'env file: .env', [ph('EMAIL', 2)]: 'rule: Email' } } }
 // a row as drawn: its Texts with the placeholder Button's label in place
 const drawn = (el: any): string[] => kids(el).flatMap(c => typeof c === 'string' ? [c] : (c as any)?.type === 'Button' ? [(c as any).props.label] : c && typeof c === 'object' ? drawn(c) : [])
@@ -22,14 +22,14 @@ const line = async (m: any, p: string) => drawn(await m.find({ key: p })).join('
 // the placeholder of the row the cursor (›) is on
 const at = async (m: any) => { for (const b of await m.findAll({ type: 'Button' })) { const k: string = b.props.key; if (k?.startsWith('pick-') && (await line(m, k.slice(5))).startsWith('›')) return k.slice(5) } }
 const hotkeys = async (m: any) => Object.fromEntries((await m.findAll({ type: 'Button' })).filter((x: any) => x.props.hotkey && !/^tab-|^raw$|^help$/.test(x.props.key)).map((x: any) => [x.props.hotkey, x.props.key]))
-const actions = async (m: any) => (await m.findAll({ type: 'Button' })).map((b: any) => b.props.key).filter((k: string) => /^(forget|reveal)-⟦/.test(k))
+const actions = async (m: any) => (await m.findAll({ type: 'Button' })).map((b: any) => b.props.key).filter((k: string) => /^(forget|reveal)-\$\{/.test(k))
 
 test('values sit under a header naming what masked them, a source once, in the vault\'s order', async ($, on) => {
   world(on, THREE)
   const m = await mount($)
   const heads = await m.findAll({ type: 'Text', text: /^(rule: Email|env file: \.env)$/ })
   expect(heads.map((t: any) => t.text)).toEqual(['rule: Email', 'env file: .env'])
-  expect(keys(await m.find({ key: 'by-rule: Email' })).filter(k => k.startsWith('⟦'))).toEqual([ph('EMAIL'), ph('EMAIL', 2)])
+  expect(keys(await m.find({ key: 'by-rule: Email' })).filter(k => k.startsWith('${'))).toEqual([ph('EMAIL'), ph('EMAIL', 2)])
   expect(await m.find({ text: /→/ })).toBeUndefined()
 })
 
@@ -73,7 +73,7 @@ test('clicking a placeholder puts the cursor on its row', async ($, on) => {
 
 test('on a narrow pane the value truncates; the placeholder and the row\'s ✗ do not shrink', async ($, on) => {
   const KEY = 'PRIV' + 'ATE KEY-----'
-  world(on, { 'vault:s1': { at: 39 * DAY, n: { PRIVATE_KEY: 1 }, ph: { [ph('PRIVATE_KEY')]: `-----BEGIN RSA ${KEY}\nMIIEowIBAAKCAQEA\nabc+/=` }, by: { [ph('PRIVATE_KEY')]: 'env file: .env' } } })
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('PRIVATE_KEY')]: `-----BEGIN RSA ${KEY}\nMIIEowIBAAKCAQEA\nabc+/=` }, by: { [ph('PRIVATE_KEY')]: 'env file: .env' } } })
   const m = await mount($, { bodyColumns: 30 })
   const [left, acts] = kids(await m.find({ key: ph('PRIVATE_KEY') })) as any[]
   expect(left.props.flexShrink).toBe(1)
@@ -85,7 +85,7 @@ test('on a narrow pane the value truncates; the placeholder and the row\'s ✗ d
 
 test('a multi-line value stays on its line, cut or revealed with v', async ($, on) => {
   const KEY = 'PRIV' + 'ATE KEY-----'
-  world(on, { 'vault:s1': { at: 39 * DAY, n: { PRIVATE_KEY: 1 }, ph: { [ph('PRIVATE_KEY')]: `-----BEGIN RSA ${KEY}\r\nMIIEowIBAAKCAQEA\nabc+/=` }, by: { [ph('PRIVATE_KEY')]: 'env file: .env' } } })
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('PRIVATE_KEY')]: `-----BEGIN RSA ${KEY}\r\nMIIEowIBAAKCAQEA\nabc+/=` }, by: { [ph('PRIVATE_KEY')]: 'env file: .env' } } })
   const m = await mount($)
   expect(await line(m, ph('PRIVATE_KEY'))).not.toMatch(/[\r\n]|MIIEow/)
   expect((await m.find({ key: 'cur-reveal' }))?.props.hotkey).toBe('v')
@@ -121,7 +121,7 @@ test('h shows what redact does and how to start, and Good to know, on the Sessio
   await m.press({ key: 'help' })
   expect((await m.find({ key: 'help' }))?.props.label).toBe('hide help')
   expect(await m.find({ text: /^How redact works$/ })).toBeDefined()
-  expect(await m.find({ text: /^redact swaps what your rules match for placeholders like ⟦API_KEY_n⟧ before Claude sees it\. Claude's tools still get the real value\./ })).toBeDefined()
+  expect(await m.find({ text: /^redact swaps what your rules match for placeholders like \$\{REDACT_n:\?API_KEY\} before Claude sees it\. Claude's tools still get the real value\./ })).toBeDefined()
   expect(await m.find({ text: /^To start, turn on a rule in Rules \(r\)/ })).toBeDefined()
   expect(await m.find({ text: /^Good to know$/ })).toBeDefined()
   expect(await m.find({ text: /No rules on yet/ })).toBeUndefined()
@@ -149,7 +149,7 @@ test('empty, with env files on but no rule: what to press, not nothing masked ye
 })
 
 test('a source with a line break draws in its header as ⏎', async ($, on) => {
-  world(on, { 'vault:s1': { at: 39 * DAY, n: { SECRET: 1 }, ph: { [ph('SECRET')]: 'hunter2isgood' }, by: { [ph('SECRET')]: 'rule: first\nsecond' } } })
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('SECRET')]: 'hunter2isgood' }, by: { [ph('SECRET')]: 'rule: first\nsecond' } } })
   expect(await (await mount($)).find({ text: /^rule: first⏎second$/ })).toBeDefined()
 })
 
@@ -157,7 +157,7 @@ test('a source with a line break draws in its header as ⏎', async ($, on) => {
 const LIT = 'tok' + 'en4f9a2c71'
 for (const surface of ['mobile', 'desktop'] as const)
   test(`${surface}: a rule's text that holds a value shows its placeholder, on Session and Rules`, async ($, on) => {
-    world(on, { 'vault:s1': { at: 39 * DAY, n: { SECRET: 1 }, ph: { [ph('SECRET')]: LIT }, by: { [ph('SECRET')]: `rule: ${LIT}` } } },
+    world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('SECRET')]: LIT }, by: { [ph('SECRET')]: `rule: ${LIT}` } } },
       { [RULES]: file([{ pattern: LIT, enabled: true }]) })
     const m = await mount($, { surface })
     const all = async () => (await m.findAll({ type: 'Text' })).flatMap(strings).join('\n')
@@ -171,7 +171,7 @@ for (const surface of ['mobile', 'desktop'] as const)
   })
 
 test('the terminal shows a rule\'s text as written', async ($, on) => {
-  world(on, { 'vault:s1': { at: 39 * DAY, n: { SECRET: 1 }, ph: { [ph('SECRET')]: LIT }, by: { [ph('SECRET')]: `rule: ${LIT}` } } })
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('SECRET')]: LIT }, by: { [ph('SECRET')]: `rule: ${LIT}` } } })
   expect(await (await mount($)).find({ text: new RegExp(`^rule: ${LIT}$`) })).toBeDefined()
 })
 

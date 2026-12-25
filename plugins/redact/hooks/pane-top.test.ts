@@ -6,10 +6,10 @@ import { DAY, RULES, file, mount, world } from './pane-helpers'
 // Fixtures are split as in redact.test.ts, so no literal matches the pre-push secret gate and the
 // live plugin leaves this file readable.
 const GH = 'ghp_' + 'a'.repeat(36)
-const ph = (label: string, n = 1) => `⟦${label}_${n}⟧`
+const ph = (label: string, n = 1) => '${REDACT_' + n + ':?' + label + '}'
 
 const ON = EXAMPLES.map(r => ({ ...r, enabled: true }))
-const HOLDS_GH = { 'vault:s1': { at: 39 * DAY, n: { API_KEY: 1 }, ph: { [ph('API_KEY')]: GH } } }
+const HOLDS_GH = { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('API_KEY')]: GH } } }
 // the status line, under the tabs and the invalid-rules marker
 const statusText = async (m: any) => (await m.findAll({ type: 'Text' })).find((t: any) => /^[●○] /.test(t.text))
 

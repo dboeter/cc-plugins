@@ -1,6 +1,6 @@
 import type { AgentInfo, EngineInterface, Register } from 'claude-code'
 
-// Swaps secret-shaped values for numbered placeholders (⟦API_KEY_n⟧) in what the model reads,
+// Swaps secret-shaped values for numbered placeholders (${REDACT_n:?API_KEY}) in what the model reads,
 // before it leaves the machine: the prompt and a command's arguments, the first request's
 // context blocks and system prompt, the reminders and mentioned files the engine injects, a
 // skill's text, every row a conversation keeps (tool results, a subagent's rows too), and a
@@ -10,29 +10,37 @@ import type { AgentInfo, EngineInterface, Register } from 'claude-code'
 // Every tool call gets the real values back in its input before it runs, a remote tool's too
 // (WebFetch, WebSearch, MCP): the person chose an uninterrupted workflow over blocking those,
 // knowing that a page telling the model to put a placeholder in a URL gets the value sent. Fields
-// a tool hands to a model or a search provider keep the placeholders (MODEL_FIELDS). The
-// permission check, which runs beneath this hook, sees the real values too, so auto mode's
-// classifier is skipped for a call that carries one: the person is asked. The terminal draws
-// them back, unless the pane's toggle shows them as the model reads them; a remote surface keeps
-// the placeholders.
+// a tool hands to a model or a search provider keep the placeholders (MODEL_FIELDS). A Bash
+// command that would need a permission runs as the model wrote it instead, its values in its
+// environment (`lend`), so auto mode's review of it stands. The permission check, which runs
+// beneath this hook, sees a filled-in value, so auto mode's classifier is skipped for a call that
+// carries one: the person is asked. The terminal draws them back, unless the pane's toggle shows
+// them as the model reads them; a remote surface keeps the placeholders.
 // Fails closed: a masking hook that throws or outruns its budget withholds what it masks (the
 // `.catch` on each), and a placeholder the vault does not hold refuses the call. The model's own
 // tool_use input is recorded before any hook runs, so the transcript keeps the placeholders.
 // Best-effort pattern list, not a guarantee.
 
-// ⟦ and ⟧ open and close a placeholder: no rule's value holds them (STOP below) and real text
-// rarely does, so a placeholder is never masked again and a token of its shape is read as ours.
-// Spelled as escapes, so no file of this plugin holds a placeholder a restore would fill in, nor
-// an escaped one (`!` after the bracket) a restore would rewrite.
-const OPEN = '⟦'
+// A placeholder is a shell parameter, ${REDACT_n:?LABEL}: bash expands it by itself where redact
+// sets REDACT_n (see `lend`), stops with LABEL as the error where it is unset, and real text
+// rarely holds one, so a token of its shape is read as ours. Numbers run across all labels, as the
+// number alone names the variable. No file of this plugin holds one with a number, escaped or not:
+// a restore would rewrite it.
+const OPEN = '${REDACT_'
+const token = (n: number | string, label: string) => `${OPEN}${n}:?${label}}`
 // a placeholder or an escaped one, both kept whole by every pass that splits on it
-const PH_SPLIT = /(⟦!?[A-Z][A-Z0-9_]*_\d+⟧)/
-// A placeholder escaped: `!` after the opening bracket. Restore gives its literal text and never
-// looks it up, so text about placeholders (a doc, a report) can name one.
-const ESC = OPEN + '!'
+const PH_SPLIT = /(\$\{!?REDACT_\d+:\?[A-Z][A-Z0-9_]*\})/
+// A placeholder escaped: `!` after the brace. Restore gives its literal text and never looks it
+// up, so text about placeholders (a doc, a report) can name one.
+const ESC = '${!REDACT_'
 // before a value Claude's view draws unmasked, as the model read it in a row kept before it was masked
 const MARK = '⚠'
-const PH_OR_ESC = /⟦(!?)([A-Z][A-Z0-9_]*_\d+⟧)/g
+const PH_OR_ESC = /\$\{(!?)(REDACT_\d+:\?[A-Z][A-Z0-9_]*\})/g
+const PLAIN_PH = /\$\{REDACT_(\d+):\?([A-Z][A-Z0-9_]*)\}/g
+// whether text may hold a placeholder, escaped or not
+const holdsPh = (s: string) => s.includes(OPEN) || s.includes(ESC)
+const numberOf = (p: string) => Number(p.slice(OPEN.length, p.indexOf(':')))
+const labelOf = (p: string) => p.slice(p.indexOf('?') + 1, -1)
 const LABEL = /^[A-Z][A-Z0-9_]*$/
 
 // A rule of the rules file: a JavaScript regex, the label its placeholders take (`replacement`:
@@ -128,27 +136,28 @@ const fromDraft = (d: Draft): Rule => {
   return r
 }
 
-// A session's vault: the next number per label and each placeholder's value, as the store keeps
+// A session's vault: the last number given, over all labels, and each placeholder's value, as the store keeps
 // it, and which rule or pattern masked each (`by`, absent from a vault saved before it was
 // kept); `ci` marks the placeholders an ignoreCase rule masked, which match in any case (absent
 // from a vault saved before it was kept); `env` the env key a seeded one came from, for the
 // pane's forget to skip; `at` is when it last changed, for pruning. Held adds
 // the reverse index and the known-values pattern, both rebuilt from `ph`, and whether it changed
 // since it was saved. `known` is undefined until knownOf builds it, null when the vault is empty.
-type Vault = { at: number; n: Record<string, number>; ph: Record<string, string>; by?: Record<string, string>; ci?: Record<string, true>; env?: Record<string, string> }
+type Vault = { at: number; n: number; ph: Record<string, string>; by?: Record<string, string>; ci?: Record<string, true>; env?: Record<string, string> }
 type Known = { re: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string }[]; enc: Map<string, { p: string; ci: boolean }> }
 type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: Known | null; dirty: boolean }
-export const fresh = (id = ''): Held => ({ id, v: { at: 0, n: {}, ph: {} }, byValue: new Map(), dirty: false })
+export const fresh = (id = ''): Held => ({ id, v: { at: 0, n: 0, ph: {} }, byValue: new Map(), dirty: false })
 
 // An email address matches in any case, as a value an ignoreCase rule masked does: both come back
 // cased differently (a header, a login form) and are one value. No `/` or `:` before the `@`: a
 // credential URL (`scheme://user:password@host`) is no address, and its password is case-sensitive.
 const EMAIL_SHAPE = /^[^\s@\/:]+@[^\s@]+\.[A-Za-z]{2,}$/
 const caseless = (h: Held, value: string, p: string) => !!h.v.ci?.[p] || (value.includes('@') && EMAIL_SHAPE.test(value))
-// The highest number a fork reserves from its carried rows, and so the highest mint gives
-const MAX_N = 999_999_999
+// The highest number a fork reserves from its carried rows: far under where +1 stops counting, so
+// a vault that starts there still numbers its values apart.
+const MAX_N = 999_999_999_999
 // The placeholder of a value: the one it has (in any case, where both match in any case), or the
-// next number under its label. `ci`: an ignoreCase rule masked it.
+// next number. `ci`: an ignoreCase rule masked it.
 const mint = (h: Held, value: string, label: string, by: string, ci = false) => {
   let p = h.byValue.get(value)
   if (p) return p
@@ -156,11 +165,7 @@ const mint = (h: Held, value: string, label: string, by: string, ci = false) => 
     const lower = value.toLowerCase()
     for (const [v, q] of h.byValue) if (v.toLowerCase() === lower && caseless(h, v, q)) return q
   }
-  // a label at the most a fork reserves goes on as LABEL_X, never to a number a fork would skip
-  while ((h.v.n[label] ?? 0) >= MAX_N) label += '_X'
-  const n = (h.v.n[label] ?? 0) + 1
-  h.v.n[label] = n
-  p = `${OPEN}${label}_${n}⟧`
+  p = token(++h.v.n, label)
   h.v.ph[p] = value
   ;(h.v.by ??= {})[p] = by
   if (ci) (h.v.ci ??= {})[p] = true
@@ -188,7 +193,7 @@ const swap = (part: string, h: Held, x: Pattern) => {
     const g = r.indices?.groups
     const [from, to] = g?.v ?? g?.v2 ?? [r.index, r.index + r[0].length]
     const value = part.slice(from, to)
-    if (!value || value.includes(OPEN) || !ALNUM.test(value) || (x.strong && !strong(value)) || value.length < (x.min ?? 0)) continue
+    if (!value || holdsPh(value) || !ALNUM.test(value) || (x.strong && !strong(value)) || value.length < (x.min ?? 0)) continue
     if (x.min && WORD.test(value)) continue
     if (x.prose && /:[ \t]*$/.test(part.slice(r.index, from)) && PROSE.test(part.slice(r.index + r[0].length))) continue
     out += part.slice(at, from) + mint(h, value, x.label, x.by ?? 'a pattern', x.re.flags.includes('i'))
@@ -243,7 +248,7 @@ const knownPh = (h: Held, k: Known, m: string) => {
   const p = h.byValue.get(m) ?? k.alt.get(m) ?? k.alt.get(m.toLowerCase()) ?? k.multi.find(x => x.re.test(m))?.p
   if (p) return p
   const e = k.enc.get(m) ?? k.enc.get(m.toLowerCase())
-  return e && mint(h, m, e.p.slice(OPEN.length, e.p.lastIndexOf('_')), h.v.by?.[e.p] ?? 'rule unknown', e.ci)
+  return e && mint(h, m, labelOf(e.p), h.v.by?.[e.p] ?? 'rule unknown', e.ci)
 }
 
 // `f` over the text between placeholders, the placeholders left as they are
@@ -257,7 +262,7 @@ const between = (s: string, f: (part: string) => string) => s.split(PH_SPLIT).ma
 // literal. Masking twice is masking once.
 export const mask = (s: string, h: Held, patterns: readonly Pattern[]) => {
   const ruled = patterns.reduce((acc, x) => between(acc, part => swap(part, h, x)), s)
-  if (!ruled.includes(OPEN) && !h.byValue.size) return ruled
+  if (!holdsPh(ruled) && !h.byValue.size) return ruled
   const known = h.byValue.size ? knownOf(h) : null
   const placeholder = (p: string) => p.startsWith(ESC) || p in h.v.ph ? p : ESC + p.slice(OPEN.length)
   const text = (t: string) => known ? t.replace(known.re, m => knownPh(h, known, m) ?? m) : t
@@ -267,7 +272,7 @@ export const mask = (s: string, h: Held, patterns: readonly Pattern[]) => {
 // The real values back in a string, and an escaped placeholder as its literal text; `missing`
 // collects the placeholders the vault does not hold.
 export const restore = (s: string, h: Held, missing?: Set<string>) =>
-  s.includes(OPEN) ? s.replace(PH_OR_ESC, (p, esc: string, body: string) => esc ? OPEN + body : h.v.ph[p] ?? (missing?.add(p), p)) : s
+  holdsPh(s) ? s.replace(PH_OR_ESC, (p, esc: string, body: string) => esc ? '${' + body : h.v.ph[p] ?? (missing?.add(p), p)) : s
 
 // A tool's fields that go to a model (WebFetch's prompt, to the model that reads the page) or a
 // search provider (WebSearch's query): neither needs a real value, so restore leaves them masked.
@@ -374,8 +379,10 @@ type Tab = 'session' | 'rules'
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
 // A value from the rules file's `values`: its text, label, ignoreCase, and its index in the raw list
 type Val = { text: string; label: string; ci: boolean; at: number }
+// the variables set for Bash calls now running, by number, and the queue their changes go through
+type Vars = { out: Map<number, { value: string; uses: number; set: Promise<{ deny?: string }> }>; queue: Promise<unknown> }
 type Kept = { rules: unknown[]; compiled: Pattern[]; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -557,17 +564,15 @@ const answer = async ($: EngineInterface, k: Kept, fromSettings: Pattern[], args
 }
 
 // A session with no vault yet may carry rows already: a fork (`--fork-session`) gets a new id but
-// its parent's rows, and the API names no parent. Each label's highest number in them is reserved,
+// its parent's rows, and the API names no parent. The highest number in them is reserved,
 // so an old placeholder stays refused instead of restoring to a new value of the same number.
 // Rows that can't be read reserve nothing: a new session has none, and a fork's then numbers from 1.
 // A row can hold any text, so a number past MAX_N reserves nothing: past 2^53, +1 stops counting
-// and new values would share one placeholder. mint stays at or under MAX_N, so it never gives a
-// number a later fork would skip.
-const CARRIED = /⟦([A-Z][A-Z0-9_]*)_(\d+)⟧/g
+// and new values would share one placeholder.
 const carried = async ($: EngineInterface, h: Held): Promise<Held> => {
   let rows = ''
   try { rows = JSON.stringify(await $.session.messages()) } catch { return h }
-  for (const [, label, n] of rows.matchAll(CARRIED)) if (n!.length <= 9 && Number(n) <= MAX_N) h.v.n[label!] = Math.max(h.v.n[label!] ?? 0, Number(n))
+  for (const [, n] of rows.matchAll(PLAIN_PH)) if (Number(n) <= MAX_N) h.v.n = Math.max(h.v.n, Number(n))
   return h
 }
 // The vault of the session the hook runs in, read from the store once per session id (a /clear
@@ -575,7 +580,7 @@ const carried = async ($: EngineInterface, h: Held): Promise<Held> => {
 // read that fails is tried again by the next hook.
 const load = async ($: EngineInterface, id: string): Promise<Held> => {
   const v: any = await $.store.get(VAULT + id)
-  if (!v || typeof v.ph !== 'object' || typeof v.n !== 'object') return carried($, fresh(id))
+  if (!v || typeof v.ph !== 'object' || typeof v.n !== 'number') return carried($, fresh(id))
   const vault: Vault = JSON.parse(JSON.stringify(v)) // the store's copy may be frozen
   return { id, v: vault, byValue: new Map(Object.entries(vault.ph).map(([p, x]) => [x, p])), dirty: false }
 }
@@ -666,7 +671,7 @@ const forgetAll = async ($: EngineInterface, k: Kept) => {
 // terminal's pane draws a value, and a Text takes no other. Undefined otherwise.
 const pickable = (s: string | undefined) => {
   const v = s?.trim()
-  return v && v.length >= 4 && v.length <= 16384 && ALNUM.test(v) && !/[⟦⟧]/.test(v) && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(v) ? v : undefined
+  return v && v.length >= 4 && v.length <= 16384 && ALNUM.test(v) && !/REDACT_\d|:\?[A-Z][A-Z0-9_]*\}/.test(v) && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(v) ? v : undefined
 }
 // Text as a Text takes it: line ends as \n (lf), then each other control character but tab drawn
 // as � (clean). For drawing only: what is masked or matched is the text as given. Either step
@@ -755,16 +760,172 @@ const touch = ($: EngineInterface, k: Kept) => k.saving = k.saving.catch(() => {
   h.v.at = await $.clock.now()
   await $.store.set(VAULT + h.id, h.v)
 })
+// Whether bash expands every placeholder in a command by itself: none in single quotes, behind a
+// backslash or in a heredoc with a quoted delimiter. No bash parser: what it can't follow
+// (backticks, `case`, a quote left open) is a no, and a no only means the value is filled in.
+export const expands = (cmd: string) => {
+  if (!/['\\`]|<<|\bcase\b/.test(cmd)) return true
+  if (/`|\bcase\b/.test(cmd)) return false
+  const has = (t: string) => t.includes(OPEN)
+  // `sh`: a command, at the top or in $( ); `dq`: inside double quotes, where ' is a plain character
+  const stack: ('sh' | 'dq')[] = ['sh']
+  let docs: { end: string; tabs: boolean; quoted: boolean }[] = []
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i], at = stack.at(-1)
+    if (c === '\\') { if (cmd.startsWith(OPEN, i + 1)) return false; i++; continue }
+    if (c === '"') { if (at === 'dq') stack.pop(); else stack.push('dq'); continue }
+    if (c === '$' && cmd[i + 1] === '(') { stack.push('sh'); i++; continue }
+    if (at === 'dq') continue
+    if (c === '(') stack.push('sh')
+    else if (c === ')') { if (stack.length > 1) stack.pop() }
+    else if (c === '#' && (i === 0 || /[\s;&|()]/.test(cmd[i - 1]!))) { while (i + 1 < cmd.length && cmd[i + 1] !== '\n') i++ }
+    else if (c === "'") {
+      const ansi = cmd[i - 1] === '$'
+      let j = i + 1
+      while (j < cmd.length && cmd[j] !== "'") j += ansi && cmd[j] === '\\' ? 2 : 1
+      if (j >= cmd.length || has(cmd.slice(i, j))) return false
+      i = j
+    } else if (cmd.startsWith('<<<', i)) i += 2
+    else if (cmd.startsWith('<<', i)) {
+      const m = /^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|(\\?)([\w.-]+))(?=[\s;&|)<>]|$)/.exec(cmd.slice(i))
+      if (!m) return false
+      docs.push({ end: (m[2] ?? m[3] ?? m[5])!, tabs: !!m[1], quoted: !m[5] || !!m[4] })
+      i += m[0].length - 1
+    } else if (c === '\n' && docs.length) {
+      for (const d of docs) {
+        let body = '', from = i + 1, ended = false
+        while (from <= cmd.length && !ended) {
+          const nl = cmd.indexOf('\n', from), to = nl < 0 ? cmd.length : nl
+          const line = cmd.slice(from, to)
+          if ((d.tabs ? line.replace(/^\t+/, '') : line) === d.end) ended = true
+          else body += line + '\n'
+          i = to - 1
+          from = to + 1
+        }
+        if (!ended || (d.quoted ? has(body) : body.includes('\\' + OPEN))) return false
+        i++ // onto the line end after the delimiter, where the next heredoc's body starts
+      }
+      docs = []
+      i-- // that line end is read again, as a plain one
+    }
+  }
+  return stack.length === 1 && !docs.length
+}
+
+// The variables a Bash command's values can stand in: $.env.set takes a literal name only, so each
+// is spelled out. A value numbered past the last is filled in instead.
+export const VARS = 100
+function setVar($: EngineInterface, n: number, v: string | undefined) {
+  switch (n) {
+    case 1: return $.env.set('REDACT_1', v); case 2: return $.env.set('REDACT_2', v);
+    case 3: return $.env.set('REDACT_3', v); case 4: return $.env.set('REDACT_4', v);
+    case 5: return $.env.set('REDACT_5', v); case 6: return $.env.set('REDACT_6', v);
+    case 7: return $.env.set('REDACT_7', v); case 8: return $.env.set('REDACT_8', v);
+    case 9: return $.env.set('REDACT_9', v); case 10: return $.env.set('REDACT_10', v);
+    case 11: return $.env.set('REDACT_11', v); case 12: return $.env.set('REDACT_12', v);
+    case 13: return $.env.set('REDACT_13', v); case 14: return $.env.set('REDACT_14', v);
+    case 15: return $.env.set('REDACT_15', v); case 16: return $.env.set('REDACT_16', v);
+    case 17: return $.env.set('REDACT_17', v); case 18: return $.env.set('REDACT_18', v);
+    case 19: return $.env.set('REDACT_19', v); case 20: return $.env.set('REDACT_20', v);
+    case 21: return $.env.set('REDACT_21', v); case 22: return $.env.set('REDACT_22', v);
+    case 23: return $.env.set('REDACT_23', v); case 24: return $.env.set('REDACT_24', v);
+    case 25: return $.env.set('REDACT_25', v); case 26: return $.env.set('REDACT_26', v);
+    case 27: return $.env.set('REDACT_27', v); case 28: return $.env.set('REDACT_28', v);
+    case 29: return $.env.set('REDACT_29', v); case 30: return $.env.set('REDACT_30', v);
+    case 31: return $.env.set('REDACT_31', v); case 32: return $.env.set('REDACT_32', v);
+    case 33: return $.env.set('REDACT_33', v); case 34: return $.env.set('REDACT_34', v);
+    case 35: return $.env.set('REDACT_35', v); case 36: return $.env.set('REDACT_36', v);
+    case 37: return $.env.set('REDACT_37', v); case 38: return $.env.set('REDACT_38', v);
+    case 39: return $.env.set('REDACT_39', v); case 40: return $.env.set('REDACT_40', v);
+    case 41: return $.env.set('REDACT_41', v); case 42: return $.env.set('REDACT_42', v);
+    case 43: return $.env.set('REDACT_43', v); case 44: return $.env.set('REDACT_44', v);
+    case 45: return $.env.set('REDACT_45', v); case 46: return $.env.set('REDACT_46', v);
+    case 47: return $.env.set('REDACT_47', v); case 48: return $.env.set('REDACT_48', v);
+    case 49: return $.env.set('REDACT_49', v); case 50: return $.env.set('REDACT_50', v);
+    case 51: return $.env.set('REDACT_51', v); case 52: return $.env.set('REDACT_52', v);
+    case 53: return $.env.set('REDACT_53', v); case 54: return $.env.set('REDACT_54', v);
+    case 55: return $.env.set('REDACT_55', v); case 56: return $.env.set('REDACT_56', v);
+    case 57: return $.env.set('REDACT_57', v); case 58: return $.env.set('REDACT_58', v);
+    case 59: return $.env.set('REDACT_59', v); case 60: return $.env.set('REDACT_60', v);
+    case 61: return $.env.set('REDACT_61', v); case 62: return $.env.set('REDACT_62', v);
+    case 63: return $.env.set('REDACT_63', v); case 64: return $.env.set('REDACT_64', v);
+    case 65: return $.env.set('REDACT_65', v); case 66: return $.env.set('REDACT_66', v);
+    case 67: return $.env.set('REDACT_67', v); case 68: return $.env.set('REDACT_68', v);
+    case 69: return $.env.set('REDACT_69', v); case 70: return $.env.set('REDACT_70', v);
+    case 71: return $.env.set('REDACT_71', v); case 72: return $.env.set('REDACT_72', v);
+    case 73: return $.env.set('REDACT_73', v); case 74: return $.env.set('REDACT_74', v);
+    case 75: return $.env.set('REDACT_75', v); case 76: return $.env.set('REDACT_76', v);
+    case 77: return $.env.set('REDACT_77', v); case 78: return $.env.set('REDACT_78', v);
+    case 79: return $.env.set('REDACT_79', v); case 80: return $.env.set('REDACT_80', v);
+    case 81: return $.env.set('REDACT_81', v); case 82: return $.env.set('REDACT_82', v);
+    case 83: return $.env.set('REDACT_83', v); case 84: return $.env.set('REDACT_84', v);
+    case 85: return $.env.set('REDACT_85', v); case 86: return $.env.set('REDACT_86', v);
+    case 87: return $.env.set('REDACT_87', v); case 88: return $.env.set('REDACT_88', v);
+    case 89: return $.env.set('REDACT_89', v); case 90: return $.env.set('REDACT_90', v);
+    case 91: return $.env.set('REDACT_91', v); case 92: return $.env.set('REDACT_92', v);
+    case 93: return $.env.set('REDACT_93', v); case 94: return $.env.set('REDACT_94', v);
+    case 95: return $.env.set('REDACT_95', v); case 96: return $.env.set('REDACT_96', v);
+    case 97: return $.env.set('REDACT_97', v); case 98: return $.env.set('REDACT_98', v);
+    case 99: return $.env.set('REDACT_99', v); case 100: return $.env.set('REDACT_100', v);
+  }
+  return Promise.resolve({ deny: 'no such variable' })
+}
+// Sets and unsets in the order asked: a call ending as another starts never unsets its variable.
+function putVar($: EngineInterface, k: Kept, n: number, v: string | undefined) {
+  const run = k.vars.queue.then(() => setVar($, n, v))
+  k.vars.queue = run.catch(() => {})
+  return run
+}
+// A placeholder the model shortened to a plain variable, `$REDACT_n` or `${REDACT_n}`.
+const SHORT = /\$(?:REDACT_(\d+)(?!\w)|\{REDACT_(\d+)(?!\d|:\?[A-Z]))/g
+// Puts a Bash command's values in the environment it starts with, so it runs as the model wrote
+// it: auto mode's server reviewed that text, and refuses a call a hook changed since. `asIs` false
+// where the placeholders are to be filled in instead: one bash would not expand, or a filled-in
+// command the permission rules settle by themselves (`Bash(curl:*)` does not match a command that
+// holds a variable). A shortened one is set either way, as filling in leaves it. Every process
+// started meanwhile inherits them, so giveBack unsets each after the last call using it; a
+// background command has its copy by then.
+async function lend($: EngineInterface, k: Kept, h: Held, cmd: string, filled: { [key: string]: unknown }): Promise<{ lent: number[]; asIs: boolean }> {
+  const full = [...new Set(cmd.match(PLAIN_PH) ?? [])]
+  const held = new Map(Object.entries(h.v.ph).map(([p, v]) => [numberOf(p), v]))
+  const short = [...cmd.matchAll(SHORT)].map(m => Number(m[1] ?? m[2])).filter(n => held.has(n))
+  let asIs = false
+  if (full.length && !cmd.includes(ESC) && full.every(p => numberOf(p) <= VARS) && expands(cmd)) {
+    const { tool: _tool, tool_use_id: _id, agentId: _agent, ...input } = filled
+    asIs = (await $.tool.check({ tool: 'Bash', input } as any).catch(() => undefined))?.decision === 'ask'
+  }
+  const lent: number[] = []
+  for (const n of new Set([...short, ...(asIs ? full.map(numberOf) : [])])) {
+    const value = held.get(n)!, now = k.vars.out.get(n)
+    // another value under the number: a /clear while a call of the session before still runs
+    if (now && now.value !== value) { asIs = false; continue }
+    if (now) now.uses++
+    else k.vars.out.set(n, { value, uses: 1, set: putVar($, k, n, value) })
+    lent.push(n)
+    if (await k.vars.out.get(n)!.set.then(r => r.deny, () => 'failed')) asIs = false
+  }
+  return { lent, asIs }
+}
+async function giveBack($: EngineInterface, k: Kept, lent: readonly number[]) {
+  for (const n of lent) {
+    const v = k.vars.out.get(n)
+    if (!v || --v.uses) continue
+    k.vars.out.delete(n)
+    const not = await putVar($, k, n, undefined).then(r => r.deny, () => 'failed')
+    if (not) told($, `redact could not unset REDACT_${n}: commands started from now on can read its value`)
+  }
+}
 const GUIDE_ID = 'redact:placeholders'
 export const PLACEHOLDER_GUIDE = [
-  `Tokens shaped like ${OPEN}LABEL_n⟧ (such as ${OPEN}API_KEY_n⟧) are live value handles substituted automatically with their real values before any tool runs.`,
-  '- Use them verbatim in commands, code, and edits as if they were the real values. Do not ask the user for the underlying value, treat them as missing/template text, or alter their brackets or numbers.',
-  '- Do not inspect, decode, slice, or probe a handle to reveal its underlying value (e.g., via echo, base64, xxd, or scripts); only transform a handle when the task itself requires it (such as encoding a credential for a config or header).',
+  `Tokens shaped like ${token('n', 'LABEL')} (such as ${token('n', 'API_KEY')}) stand for real values, which you do not see. Each works as the real value in any tool's input: commands, code, edits, URLs.`,
+  '- Copy a token exactly as it appears, the same way for every tool. Do not ask the user for the underlying value, treat it as missing/template text, or change its number or label.',
+  '- In Bash, put it in double quotes where you can; in single quotes or a quoted heredoc it works too, but may need the user\'s approval.',
+  '- Do not inspect, decode, slice, or probe a token to reveal its underlying value (e.g., via echo, base64, xxd, or scripts); only transform one when the task itself requires it (such as encoding a credential for a config or header).',
   '- Work silently with them: do not mention redaction or placeholders to the user unless asked or a tool call refuses one.',
-  `- Every tool receives the real value (including git commits, PR bodies, and web/MCP calls)—placing a handle there publishes the real value. To write a handle literally as text, escape it as ${ESC}LABEL_n⟧.`,
+  `- Every tool receives the real value (including git commits, PR bodies, and web/MCP calls): placing a token there publishes the real value. To write a token literally as text, escape it as ${ESC}n:?LABEL}.`,
 ].join('\n')
-export const COMPACT_NOTE = `Preserve any ${OPEN}LABEL_n⟧ tokens verbatim in the summary; they are live value handles restored automatically before tools run.`
-export const SUBAGENT_NOTE = `Note: Tokens shaped like ${OPEN}LABEL_n⟧ are live value handles restored automatically before tools run. Use them verbatim without asking for real values, probing to reveal them, or mentioning masking unless asked; escape literal text as ${ESC}LABEL_n⟧.`
+export const COMPACT_NOTE = `Preserve any ${token('n', 'LABEL')} tokens verbatim in the summary; they stand for real values and work as them in any tool's input.`
+export const SUBAGENT_NOTE = `Note: Tokens shaped like ${token('n', 'LABEL')} stand for real values and work as them in any tool's input. Copy them exactly without asking for real values, probing to reveal them, or mentioning masking unless asked; escape literal text as ${ESC}n:?LABEL}.`
 
 // Claude's view marks each held value a row still carries unmasked (kept before it was masked)
 const unmasked = (h: Held) => (s: string) => {
@@ -776,7 +937,7 @@ const unmasked = (h: Held) => (s: string) => {
 const draw = async ($: EngineInterface, k: Kept, surface: string, v: unknown): Promise<((s: string) => string) | undefined> => {
   if (surface !== 'terminal') return
   if (!k.raw) {
-    if (!(JSON.stringify(v) ?? '').includes(OPEN)) return
+    if (!holdsPh(JSON.stringify(v) ?? '')) return
     const h = await hold($, k)
     return s => restore(s, h)
   }
@@ -916,7 +1077,7 @@ const SHA_KEY = /(?:^|[_.-])(?:SHA|COMMIT|REV|REVISION)(?:$|[_.-])/i
 const NAME_KEY = /(?:^|[_.-])(?:PROFILE|BUCKET)(?:$|[_.-])/i
 const PLAIN_NAME = /^[a-z0-9]+(?:[._-][a-z0-9]+){0,7}$/
 export const isEnvSecret = (key: string, value: string) => {
-  if (value.includes(OPEN) || REF.test(value) || !strong(value)) return false
+  if (holdsPh(value) || REF.test(value) || !strong(value)) return false
   const secretKey = SECRET_KEY.test(key)
   if (isBenignPath(value) && (!secretKey || (PATH_KEY.test(key) && !HOOK_KEY.test(key)))) return false
   if (secretKey) return true
@@ -932,7 +1093,7 @@ export const envValues = (text: string) => text.split(/\r?\n/).flatMap(l => {
   return r && value ? [{ key: r[1]!, value }] : []
 })
 // Puts each secret-shaped value of the env files at `dir` (and those its compose files name) in the vault, under its key as label
-// (`⟦GITHUB_TOKEN_n⟧`, ENV where the key is no label), so it is masked wherever it comes back
+// (`${REDACT_n:?GITHUB_TOKEN}`, ENV where the key is no label), so it is masked wherever it comes back
 // with no rule on. Only a `strong` value: `PORT=3000` or `DEBUG=true`, vaulted, would mask
 // every 3000 and true all session. A value the vault holds keeps its placeholder. The number added.
 // Run again before every prompt with the session's `seen`: a file is read only when its time or
@@ -1065,7 +1226,7 @@ export const register: Register = (on, options) => {
   const fromSettings = compile(settings.flatMap(line => lineFault(line) ? [] : [read(line)]), 'pattern from settings')
   const skipped = settings.flatMap((src, i) => lineFault(src) ? [`#${i + 1}`] : [])
   // note: the pane's answer to its last add, remove or forget
-  const kept: Kept = { rules: [], compiled: [], note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
+  const kept: Kept = { rules: [], compiled: [], note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
   // The tamper guard is off while redact is being developed (it refuses the work on its own
   // files); the tests turn it on with this undeclared option. Default it back to on before release.
   const guarded = options.guard === true
@@ -1168,7 +1329,7 @@ export const register: Register = (on, options) => {
     return { sections: (await next(e)).sections.filter(s => s.scope === 'shared') }
   })
 
-  // Keeps exact ⟦LABEL_n⟧ handles intact across compaction summaries when the vault holds values.
+  // Keeps exact ${REDACT_n:?LABEL} handles intact across compaction summaries when the vault holds values.
   on('session.compact', async ($, e, next) => {
     let vaulted = false
     try { vaulted = (await hold($, kept)).byValue.size > 0 } catch {}
@@ -1233,17 +1394,17 @@ export const register: Register = (on, options) => {
     const { m, done } = await masker($, kept, fromSettings)
     const masked = m(e.text)
     await done()
-    const text = await sharesVault($, e.to, e.agentId) ? masked : masked.replace(PH_OR_ESC, `${ESC}$2`)
+    const text = await sharesVault($, e.to, e.agentId) ? masked : masked.replace(PH_OR_ESC, (_p, _esc, body: string) => '${!' + body)
     return next(text === e.text ? e : { ...e, text })
   }).catch(() => ({ isDelivered: false, reason: 'redact: this message was not sent, as masking it failed.' }))
 
   // ---- Restoring: the real values, where they run or are drawn on this machine.
 
   on('tool.call', async ($, e, next) => {
-    // No opening bracket, nothing to restore: the vault is not read, so a store that can't be read
+    // No placeholder, nothing to restore: the vault is not read, so a store that can't be read
     // refuses only the calls that carry a placeholder. The guard below still runs.
     let open = false
-    deep(e, s => { open ||= s.includes(OPEN); return s })
+    deep(e, s => { open ||= s.includes('REDACT_'); return s })
     const h = open ? await hold($, kept) : undefined
     const missing = new Set<string>()
     const masked = MODEL_FIELDS[e.tool] ?? []
@@ -1255,12 +1416,14 @@ export const register: Register = (on, options) => {
       // the deny reaches only the model; the person sees why their call stopped too
       told($, `redact refused ${e.tool}: ${names} ${isNo} this session holds`)
       const escaped = [...missing].map(p => ESC + p.slice(OPEN.length)).join(', ')
-      return { deny: `${names} ${isNo} this session's redact vault holds, so its real value cannot be put back. Use the placeholders exactly as they appear in the conversation, or ask the user. To write one as literal text (a doc, a report), put ! after its opening bracket: ${escaped}.` }
+      return { deny: `${names} ${isNo} this session's redact vault holds, so its real value cannot be put back. Use the placeholders exactly as they appear in the conversation, or ask the user. To write one as literal text (a doc, a report), put ! after its opening brace: ${escaped}.` }
     }
     if (guarded && await tamper($, input, await place($, kept))) {
       return { deny: `this call would reach the redact plugin's own config (its rules file, its store of vaults, or its entries in a settings file), which decides what gets masked. Ask the user to make that change: they edit the file themselves, or use /redact show.` }
     }
-    return next(input)
+    if (!h || e.tool !== 'Bash' || typeof e.command !== 'string') return next(input)
+    const { lent, asIs } = await lend($, kept, h, e.command, input)
+    try { return await next(asIs ? e : input) } finally { await giveBack($, kept, lent) }
   }).catch(async (_, e, next) => ({
     // No work here, the grace is 1 s. `called`: the tool ran, so retrying repeats it.
     deny: next.called
@@ -1268,14 +1431,15 @@ export const register: Register = (on, options) => {
       : `${e.tool} did not run: the redact plugin failed before it (${next.error.kind}).`,
   }))
 
-  // Auto mode's classifier is a model request, and tool.call restored the values before it: its
-  // input is pinned here, so a call that carries a held value goes to the person instead (a deny
+  // Auto mode's classifier is a model request, and tool.call may have filled values in before it:
+  // its input is pinned here, so a call that carries one goes to the person instead (a deny
   // where nobody can be asked). Failing, it asks too.
   on('tool.judge', async ($, e, next) => {
     const values = [...(await hold($, kept)).byValue.keys()]
     let carries = false
     deep(e.input, s => { carries ||= values.some(v => s.includes(v)); return s })
-    return carries ? { decision: 'ask', reason: 'redact: this call carries a value it masks, so auto mode\'s classifier does not see it.' } : next(e)
+    const hint = e.tool === 'Bash' ? ' A placeholder in double quotes, not single quotes or a quoted heredoc, needs no approval of its own.' : ''
+    return carries ? { decision: 'ask', reason: `redact: this call carries a value it masks, so auto mode's classifier does not see it.${hint}` } : next(e)
   }).catch(() => ({ decision: 'ask', reason: 'redact: checking this call for masked values failed.' }))
 
   // The terminal is this machine's; every other surface (the mobile app over Remote Control, the
@@ -1285,7 +1449,7 @@ export const register: Register = (on, options) => {
   // them: the transcript and the suggested prompt. A row is masked as it is kept, so one sent
   // before its value was masked still carries it, and the model reads it there on every turn:
   // Claude's view marks such a value (⚠) rather than draw a placeholder the model never got.
-  const drawn = (s: string) => !kept.raw && s.includes(OPEN)
+  const drawn = (s: string) => !kept.raw && holdsPh(s)
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     const f = await draw($, kept, e.surface, e.props.text)
     return next(f ? { ...e, props: { ...e.props, text: f(e.props.text) } } : e)
@@ -1315,7 +1479,7 @@ export const register: Register = (on, options) => {
   // (›) and the key line follow it onto a row's buttons, and stay put on any other stop (a tab).
   on('ui.focus', { component: 'Pane', requestId: PANE }, ($, e, next) => {
     const k = e.element ?? ''
-    const p = /^(?:pick|forget)-(⟦.+)$/.exec(k)?.[1]
+    const p = /^(?:pick|forget)-(\$\{.+)$/.exec(k)?.[1]
     const i = /^(?:turn|remove)-(\d+)$/.exec(k)?.[1]
     if (p !== undefined && p !== kept.cursor) kept.cursor = p
     else if (i !== undefined && +i !== kept.ruleAt) { kept.ruleAt = +i; if (kept.arm !== undefined && !kept.arm.startsWith(`${i}:`)) { kept.arm = undefined; kept.note = '' } }
@@ -1507,16 +1671,16 @@ export const register: Register = (on, options) => {
     const pattern = (text: string) => <Box flexShrink={1}><Text wrap="truncate-middle">{offTerminal(text)}</Text></Box>
     const skip = (f: string | undefined) => f ? <Text color="red">{offTerminal(` skipped: ${f}`)}</Text> : null
     const broken = rules.filter(fault).length + settings.filter(lineFault).length + (kept.broken ? 1 : 0)
-    // a placeholder as the pane writes it, `_n` for its number: no digits, so no restore reads it as
+    // a placeholder as the pane writes it, `n` for its number: no digits, so no restore reads it as
     // one; `open` ESC writes the escaped form
-    const notation = (label: string, open = OPEN) => `${open}${label}_n⟧`
+    const notation = (label: string, open = OPEN) => `${open}n:?${label}}`
     const label = (r: unknown) => fault(r) ? null : <Text dimColor>{` → ${notation(spec(r).label)}`}</Text>
     const lit = kept.compiled.length
     const tried = sample ? tryOn(sample, held, [...kept.compiled, ...fromSettings]) : undefined
     const preview = tried?.out ?? '', hits = tried?.hits ?? []
     // Off the terminal the field is never filled: the sample shows, hidden, in the line under it.
     // Filled, the surface draws it its own way (a one-line field joins lines, which can form a held
-    // value), and a placeholder in it, edited beside (x⟦…⟧), tests as masked where the real text
+    // value), and a placeholder in it, edited beside (x${…}), tests as masked where the real text
     // would not be.
     const fieldValue = e.surface === 'terminal' ? clean(lf(sample)) : ''
     let testField = <Text dimColor>{'  try a sample with /redact test <text>'}</Text>
