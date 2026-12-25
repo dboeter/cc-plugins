@@ -11,7 +11,7 @@ No milestones yet.
 
 Tickets that are part of no milestone.
 
-- [ ] T-343 redact: one shell-ready placeholder, so auto mode reviews a Bash call without the secret or a prompt (reviewing)
+- [x] T-343 redact: one shell-ready placeholder, so auto mode reviews a Bash call without the secret or a prompt (closed: implemented on 2026-12-25)
 - [x] T-135 Resolve PR #31 merge conflict with main (closed: implemented on 2026-12-06)
 - [x] T-109 Fix the desktop folder tail for ~ paths and tighten its tests (closed: implemented on 2026-12-05)
 
