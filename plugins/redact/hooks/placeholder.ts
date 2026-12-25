@@ -13,6 +13,7 @@ export const PH_SPLIT = /(\$\{!?REDACT_\d+:\?[A-Z][A-Z0-9_]*\})/
 // up, so text about placeholders (a doc, a report) can name one.
 export const ESC = '${!REDACT_'
 export const PH_OR_ESC = /\$\{(!?)(REDACT_\d+:\?[A-Z][A-Z0-9_]*\})/g
+export const PH_START = /^\$\{!?REDACT_\d+:\?[A-Z][A-Z0-9_]*\}/
 export const PLAIN_PH = /\$\{REDACT_(\d+):\?([A-Z][A-Z0-9_]*)\}/g
 // whether text may hold a placeholder, escaped or not
 export const holdsPh = (s: string) => s.includes(OPEN) || s.includes(ESC)

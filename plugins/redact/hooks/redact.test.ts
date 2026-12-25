@@ -1,6 +1,7 @@
 import { test, expect, mock } from 'claude-code/testing'
 import { COMPACT_NOTE, EXAMPLES, PLACEHOLDER_GUIDE, SUBAGENT_NOTE, composeEnvFiles, envValues, fresh, isEnvSecret, mask, migrate, restore } from './redact'
-import { expands } from './shell'
+import { expands, quoteEscaped } from './shell'
+import { VARS } from './vars'
 
 // Fixtures are split so no literal matches ~/dotagents/scripts/git-hooks/lib/secret-content.ere,
 // which dotagents' pre-push gate runs over every added line (this file came from there), and
@@ -382,15 +383,15 @@ test('where bash would not expand the placeholder, the value is filled in', asyn
   await $.tool.call({ tool: 'Bash', command: `echo '${ph('API_KEY')}' > .env` } as any)
   await $.tool.call({ tool: 'Bash', command: `echo "${ph('API_KEY')}" '${ph('API_KEY')}'` } as any)
   await $.tool.call({ tool: 'Bash', command: `echo "${ph('API_KEY')} ${esc('API_KEY', 5)}"` } as any)
-  expect(ran).toEqual([`echo '${GH}' > .env`, `echo "${GH}" '${GH}'`, `echo "${GH} ${ph('API_KEY', 5)}"`].map(command => ({ command, env: {} })))
+  expect(ran).toEqual([`echo '${GH}' > .env`, `echo "${GH}" '${GH}'`, `echo "${GH} \\${ph('API_KEY', 5)}"`].map(command => ({ command, env: {} })))
 })
 
 test('a value numbered past the last variable is filled in', async ($, on) => {
-  world(on, { 'vault:s1': { at: 39 * DAY, n: 101, ph: { [ph('API_KEY', 100)]: GH, [ph('API_KEY', 101)]: ANT } } })
+  world(on, { 'vault:s1': { at: 39 * DAY, n: VARS + 1, ph: { [ph('API_KEY', VARS)]: GH, [ph('API_KEY', VARS + 1)]: ANT } } })
   const { ran } = shell(on)
-  await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY', 100)}"` } as any)
-  await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY', 101)}"` } as any)
-  expect(ran).toEqual([{ command: `a "${ph('API_KEY', 100)}"`, env: { REDACT_100: GH } }, { command: `a "${ANT}"`, env: {} }])
+  await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY', VARS)}"` } as any)
+  await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY', VARS + 1)}"` } as any)
+  expect(ran).toEqual([{ command: `a "${ph('API_KEY', VARS)}"`, env: { ['REDACT_' + VARS]: GH } }, { command: `a "${ANT}"`, env: {} }])
 })
 
 test('a placeholder shortened to a plain variable has it set, whatever the permission rules say; one not held is left alone', async ($, on) => {
@@ -442,8 +443,38 @@ test('expands: whether bash expands every placeholder in a command by itself', (
   for (const s of [
     `a '${p}'`, `a "${p}" '${p}'`, `a \\${p}`, `a "\\${p}"`, `a $'${p}'`, `ssh h 'k=${p} b'`,
     `cat <<'EOF'\n${p}\nEOF`, `cat <<"EOF"\n${p}\nEOF`, `cat <<\\EOF\n${p}\nEOF`, `cat <<A <<'B'\nx\nA\n${p}\nB`, `cat <<'EOF'\n${p}`,
-    `a "$(b '${p}')"`, 'a `b` "' + p + '"', `a 'b "${p}"`, `case x in x) a '${p}';; esac`,
+    `a "$(b '${p}')"`, 'a `b` "' + p + '"', `a 'b "${p}"`,
+    `cat <<EOF\n$(b '${p}')\nEOF`, `cat <<EOF\n$(b "${p}")\nEOF`, 'cat <<EOF\n`b`' + p + '\nEOF', `a "\${x:-'${p}'}"`, `case x in x) a '${p}';; esac`,
   ]) expect([s, expands(s)]).toEqual([s, false])
+})
+
+test('every variable is set under its own number', async ($, on) => {
+  const ns = Array.from({ length: VARS }, (_, i) => i + 1)
+  world(on, { 'vault:s1': { at: 39 * DAY, n: VARS, ph: Object.fromEntries(ns.map(n => [ph('K', n), `v${n}x`])) } })
+  const { ran, env } = shell(on)
+  await $.tool.call({ tool: 'Bash', command: ns.map(n => ph('K', n)).join(' ') } as any)
+  expect(ran[0]!.env).toEqual(Object.fromEntries(ns.map(n => [`REDACT_${n}`, `v${n}x`])))
+  expect(env.size).toBe(0)
+})
+
+test('an escaped placeholder is quoted where bash would expand its literal text', () => {
+  const e = esc('K')
+  for (const [s, want] of [
+    [`a "x ${e}"`, `a "x \\${e}"`], [`a ${e} b`, `a '${e}' b`], [`a "$(b "${e}")"`, `a "$(b "\\${e}")"`],
+    [`cat <<EOF\nit's ${e}\nEOF`, `cat <<EOF\nit's \\${e}\nEOF`],
+    ...[`a '${e}'`, `a "\\${e}"`, `a \\${e}`, `a "$(cat <<'EOF'\nit's a case: ${e} \`b\`\nEOF\n)"`, `a # ${e}`, 'a `b`'].map(s => [s, s]),
+  ] as [string, string][]) expect([s, quoteEscaped(s)]).toEqual([s, want])
+  for (const s of ['a `b` "' + e + '"', `case x in x) a "${e}";; esac`, `cat <<EOF\n$(a "${e}")\nEOF`]) expect([s, quoteEscaped(s)]).toEqual([s, undefined])
+})
+
+test('a shell command with an escaped placeholder runs with it as text, or is refused where the quoting is unclear', async ($, on) => {
+  world(on, HOLDS_GH)
+  const { ran } = shell(on)
+  for (const tool of ['Bash', 'Monitor']) await $.tool.call({ tool, command: `gh pr create --body "${esc('API_KEY')}"` } as any)
+  expect(ran.map(r => r.command)).toEqual(Array(2).fill(`gh pr create --body "\\${ph('API_KEY')}"`))
+  const no: any = await $.tool.call({ tool: 'Bash', command: 'a `b` "' + esc('API_KEY') + '"' } as any)
+  expect(no.deny).toContain('single quotes')
+  expect(ran.length).toBe(2)
 })
 
 test("a field a tool hands to a model or a search provider keeps its placeholders: WebFetch's prompt, WebSearch's query", async ($, on) => {

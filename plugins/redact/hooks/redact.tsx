@@ -1,6 +1,6 @@
 import type { AgentInfo, EngineInterface, Register } from 'claude-code'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, holdsPh, labelOf, token } from './placeholder'
-import { giveBack, lend, type Vars } from './shell'
+import { giveBack, lend, quoteEscaped, type Vars } from './shell'
 
 // Swaps secret-shaped values for numbered placeholders (${REDACT_n:?API_KEY}) in what the model reads,
 // before it leaves the machine: the prompt and a command's arguments, the first request's
@@ -258,6 +258,8 @@ export const mask = (s: string, h: Held, patterns: readonly Pattern[]) => {
 export const restore = (s: string, h: Held, missing?: Set<string>) =>
   holdsPh(s) ? s.replace(PH_OR_ESC, (p, esc: string, body: string) => esc ? '${' + body : h.v.ph[p] ?? (missing?.add(p), p)) : s
 
+// the tools whose `command` a shell reads
+const SHELLS: readonly string[] = ['Bash', 'Monitor']
 // A tool's fields that go to a model (WebFetch's prompt, to the model that reads the page) or a
 // search provider (WebSearch's query): neither needs a real value, so restore leaves them masked.
 const MODEL_FIELDS: Record<string, readonly string[]> = { WebFetch: ['prompt'], WebSearch: ['query'] }
@@ -1235,7 +1237,13 @@ export const register: Register = (on, options) => {
     const h = open ? await hold($, kept) : undefined
     const missing = new Set<string>()
     const masked = MODEL_FIELDS[e.tool] ?? []
-    const input = !h ? e : Object.fromEntries(Object.entries(e).map(([k, x]) =>
+    // the literal text an escaped placeholder becomes is one the shell would expand, so it is quoted
+    const runs = h && SHELLS.includes(e.tool) && typeof (e as any).command === 'string' ? (e as any).command as string : undefined
+    const quoted = runs === undefined ? undefined : quoteEscaped(runs)
+    if (runs !== undefined && quoted === undefined) {
+      return { deny: `redact can't tell how the shell reads the escaped placeholder in this command, so it could print a real value instead of the text. Put the escaped placeholder in single quotes or a heredoc with a quoted delimiter, without backticks or \`case\` in the command, or write the text to a file with the Write tool.` }
+    }
+    const input = !h ? e : Object.fromEntries(Object.entries(quoted === undefined ? e : { ...e, command: quoted }).map(([k, x]) =>
       [k, masked.includes(k) ? x : deep(x, s => restore(s, h, missing))])) as typeof e
     if (missing.size) {
       const names = [...missing].join(', ')
