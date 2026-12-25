@@ -1,5 +1,5 @@
 import type { EngineInterface } from 'claude-code'
-import { ESC, PH_OR_ESC, PH_START, PLAIN_PH, numberOf } from './placeholder'
+import { ESC, PH_OR_ESC, PH_START, PLAIN_PH, baseOf, numberOf } from './placeholder'
 import { VARS, setVar } from './vars'
 
 // Runs a Bash command with its values in the environment, so the command itself stays as the model wrote it.
@@ -130,20 +130,21 @@ function putVar($: EngineInterface, vars: Vars, n: number, v: string | undefined
   return run
 }
 // A placeholder the model shortened to a plain variable, `$REDACT_n` or `${REDACT_n}`.
-const SHORT = /\$(?:REDACT_(\d+)(?!\w)|\{REDACT_(\d+)(?!\d|:\?[A-Z]))/g
+const SHORT = /\$(?:REDACT_(\d+)(?!\w)|\{REDACT_(\d+)(?!\w|:\?[A-Z]))/g
 // Puts a Bash command's values in the environment it starts with, so it runs as the model wrote
 // it: auto mode's server reviewed that text, and refuses a call a hook changed since. `asIs` false
-// where the placeholders are to be filled in instead: one bash would not expand, or a filled-in
+// where the placeholders are to be filled in instead: one bash would not expand, a variant
+// (only plain numbers have a variable), or a filled-in
 // command the permission rules settle by themselves (`Bash(curl:*)` does not match a command that
 // holds a variable). A shortened one is set either way, as filling in leaves it. Every process
 // started meanwhile inherits them, so giveBack unsets each after the last call using it; a
 // background command has its copy by then.
 export async function lend($: EngineInterface, vars: Vars, ph: Record<string, string>, cmd: string, filled: { [key: string]: unknown }): Promise<{ lent: number[]; asIs: boolean }> {
   const full = [...new Set(cmd.match(PLAIN_PH) ?? [])]
-  const held = new Map(Object.entries(ph).map(([p, v]) => [numberOf(p), v]))
+  const held = new Map(Object.entries(ph).filter(([p]) => baseOf(p) === p).map(([p, v]) => [numberOf(p), v]))
   const short = [...cmd.matchAll(SHORT)].map(m => Number(m[1] ?? m[2])).filter(n => held.has(n))
   let asIs = false
-  if (full.length && !cmd.includes(ESC) && full.every(p => numberOf(p) <= VARS) && expands(cmd)) {
+  if (full.length && !cmd.includes(ESC) && full.every(p => baseOf(p) === p && numberOf(p) <= VARS) && expands(cmd)) {
     const { tool: _tool, tool_use_id: _id, agentId: _agent, ...input } = filled
     asIs = (await $.tool.check({ tool: 'Bash', input } as any).catch(() => undefined))?.decision === 'ask'
   }

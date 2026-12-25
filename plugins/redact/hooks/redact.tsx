@@ -1,5 +1,5 @@
 import type { AgentInfo, EngineInterface, Register } from 'claude-code'
-import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, holdsPh, labelOf, token } from './placeholder'
+import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, baseOf, holdsPh, labelOf, numberOf, token } from './placeholder'
 import { giveBack, lend, quoteEscaped, type Vars } from './shell'
 
 // Swaps secret-shaped values for numbered placeholders (${REDACT_n:?API_KEY}) in what the model reads,
@@ -124,32 +124,50 @@ const fromDraft = (d: Draft): Rule => {
 // it, and which rule or pattern masked each (`by`, absent from a vault saved before it was
 // kept); `ci` marks the placeholders an ignoreCase rule masked, which match in any case (absent
 // from a vault saved before it was kept); `env` the env key a seeded one came from, for the
-// pane's forget to skip; `at` is when it last changed, for pruning. Held adds
+// pane's forget to skip; `vn` the last variant letter each number handed out (absent until one
+// is); `at` is when it last changed, for pruning. Held adds
 // the reverse index and the known-values pattern, both rebuilt from `ph`, and whether it changed
 // since it was saved. `known` is undefined until knownOf builds it, null when the vault is empty.
-type Vault = { at: number; n: number; ph: Record<string, string>; by?: Record<string, string>; ci?: Record<string, true>; env?: Record<string, string> }
-type Known = { re: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string }[]; enc: Map<string, { p: string; ci: boolean }> }
+type Vault = { at: number; n: number; ph: Record<string, string>; by?: Record<string, string>; ci?: Record<string, true>; env?: Record<string, string>; vn?: Record<string, number> }
+type Known = { re: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string; breaks: string[] }[]; enc: Map<string, { p: string; ci: boolean }> }
 type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: Known | null; dirty: boolean }
 export const fresh = (id = ''): Held => ({ id, v: { at: 0, n: 0, ph: {} }, byValue: new Map(), dirty: false })
 
 // An email address matches in any case, as a value an ignoreCase rule masked does: both come back
-// cased differently (a header, a login form) and are one value. No `/` or `:` before the `@`: a
+// cased differently (a header, a login form, a folder). Each spelling masks as a variant of the
+// first (mint), so restore writes back the text that stood there. No `/` or `:` before the `@`: a
 // credential URL (`scheme://user:password@host`) is no address, and its password is case-sensitive.
 const EMAIL_SHAPE = /^[^\s@\/:]+@[^\s@]+\.[A-Za-z]{2,}$/
 const caseless = (h: Held, value: string, p: string) => !!h.v.ci?.[p] || (value.includes('@') && EMAIL_SHAPE.test(value))
 // The highest number a fork reserves from its carried rows: far under where +1 stops counting, so
 // a vault that starts there still numbers its values apart.
 const MAX_N = 999_999_999_999
-// The placeholder of a value: the one it has (in any case, where both match in any case), or the
-// next number. `ci`: an ignoreCase rule masked it.
-const mint = (h: Held, value: string, label: string, by: string, ci = false) => {
+// A variant: another spelling of a held value, as another case of a caseless one or its
+// URL-encoded text comes back. It keeps the number and adds letters (`1b`, `1c`, after `1z`
+// `1aa`), so Claude reads one value, and restore writes back the text that stood there: one
+// placeholder for both spellings would turn a lowercase folder into the title-case one. Letters
+// are never handed out again, as numbers are not.
+const letters = (i: number) => { let s = ''; for (let n = i + 1; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(97 + (n - 1) % 26) + s; return s }
+// The placeholder of a value: the one it has, spelled exactly so; a variant of `of`, or of the
+// placeholder a caseless value has in another case; else the next number.
+// `ci`: an ignoreCase rule masked it.
+const mint = (h: Held, value: string, label: string, by: string, ci = false, of?: string) => {
   let p = h.byValue.get(value)
   if (p) return p
-  if (ci || (value.includes('@') && EMAIL_SHAPE.test(value))) {
+  if (!of && (ci || (value.includes('@') && EMAIL_SHAPE.test(value)))) {
     const lower = value.toLowerCase()
-    for (const [v, q] of h.byValue) if (v.toLowerCase() === lower && caseless(h, v, q)) return q
+    for (const [v, q] of h.byValue) if (v.toLowerCase() === lower && caseless(h, v, q)) { of = q; break }
   }
-  p = token(++h.v.n, label)
+  if (of) {
+    const base = baseOf(of)
+    // its number's source, so the pane lists it under its base
+    by = h.v.by?.[base] ?? by
+    const i = ((h.v.vn ??= {})[base] ?? 0) + 1
+    h.v.vn[base] = i
+    p = token(numberOf(base) + letters(i), labelOf(base))
+  } else {
+    p = token(++h.v.n, label)
+  }
   h.v.ph[p] = value
   ;(h.v.by ??= {})[p] = by
   if (ci) (h.v.ci ??= {})[p] = true
@@ -200,9 +218,10 @@ const strong = (s: string) => s.length >= 8 && [/[A-Za-z]/, /[0-9]/, /[^A-Za-z0-
 // (an address's `@` as `%40`); and, spanning lines, with its lines apart by `\r?\n` and a prefix
 // (Read's line number, grep -n's `path:12:` or `12-`, an indent). The prefix is at most 80
 // characters and ends on a non-word one, so a line run into a word is not the value's line.
-// Base64 and a `_` beside the value are not matched (ROADMAP). `alt` and `multi` map a match
-// back to its placeholder; `enc` maps an encoded match to its value's placeholder, from which mask
-// mints the encoded text its own, so restore gives back the encoded text, not the raw value.
+// Base64 and a `_` beside the value are not matched (ROADMAP). `multi` maps a match spanning
+// lines to its value's placeholder, or to a variant of its lines in another case, the prefixes
+// left out; `alt` (another case) and `enc` (encoded) map a match to its value's placeholder,
+// from which mask mints the match a variant, so restore gives back the text as it stood.
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')
 const anyCase = (src: string) => src.replace(/[A-Za-z]/g, c => `[${c.toLowerCase()}${c.toUpperCase()}]`)
 const LINE_GAP = '\\r?\\n(?:[^\\n]{0,79}?[^\\w\\n])?'
@@ -215,9 +234,10 @@ const knownOf = (h: Held) => {
     const ci = caseless(h, v, p)
     const src = (t: string) => ci ? anyCase(escape(t)) : escape(t)
     if (v.includes('\n')) {
-      const s = v.split(/\r?\n/).map(src).join(LINE_GAP)
-      forms.push({ text: v, src: s })
-      multi.push({ re: new RegExp(`^${s}$`), p })
+      const lines = v.split(/\r?\n/)
+      forms.push({ text: v, src: lines.map(src).join(LINE_GAP) })
+      // each line captured, so knownPh can read the match's spelling without its prefixes
+      multi.push({ re: new RegExp(`^${lines.map(l => `(${src(l)})`).join(LINE_GAP)}$`), p, breaks: v.match(/\r?\n/g)! })
     } else forms.push({ text: v, src: src(v) })
     if (ci) alt.set(v.toLowerCase(), p)
     const e = encoded(v)
@@ -226,13 +246,25 @@ const knownOf = (h: Held) => {
   forms.sort((a, b) => b.text.length - a.text.length)
   return h.known = { re: new RegExp('(?<!\\w)(?:' + forms.map(f => f.src).join('|') + ')(?!\\w)', 'g'), alt, multi, enc }
 }
-// the placeholder a known-values match stands for; an encoded match gets one of its own, under its
-// value's label and `by`
+// the placeholder a known-values match stands for; another case of a caseless value, or an
+// encoded match, gets a variant of its value's placeholder, under its `by`
+// A match spanning lines restores to its lines alone, rejoined with the value's own line breaks:
+// the prefixes (a line number, an indent) are how a tool showed it, not part of it.
+const spanned = (h: Held, k: Known, m: string) => {
+  for (const x of k.multi) {
+    const r = x.re.exec(m)
+    if (!r) continue
+    const text = r.slice(1).map((line, i) => (i ? x.breaks[i - 1] : '') + line).join('')
+    return text === h.v.ph[x.p] ? x.p : mint(h, text, labelOf(x.p), h.v.by?.[x.p] ?? 'rule unknown', !!h.v.ci?.[x.p], x.p)
+  }
+}
 const knownPh = (h: Held, k: Known, m: string) => {
-  const p = h.byValue.get(m) ?? k.alt.get(m) ?? k.alt.get(m.toLowerCase()) ?? k.multi.find(x => x.re.test(m))?.p
+  const p = h.byValue.get(m) ?? spanned(h, k, m)
   if (p) return p
+  const q = k.alt.get(m.toLowerCase())
+  if (q) return mint(h, m, labelOf(q), h.v.by?.[q] ?? 'rule unknown', !!h.v.ci?.[q], q)
   const e = k.enc.get(m) ?? k.enc.get(m.toLowerCase())
-  return e && mint(h, m, labelOf(e.p), h.v.by?.[e.p] ?? 'rule unknown', e.ci)
+  return e && mint(h, m, labelOf(e.p), h.v.by?.[e.p] ?? 'rule unknown', e.ci, e.p)
 }
 
 // `f` over the text between placeholders, the placeholders left as they are
@@ -624,20 +656,25 @@ const drop = (h: Held, p: string) => {
   h.dirty = true
   return true
 }
-// A seeded value's key goes in `envSkip`, so the value stays out when its file changes; a
-// value seeded before the vault kept its key is only forgotten.
+// A placeholder goes with its variants, one value in all its spellings. The keys they were
+// seeded from go in `envSkip`, so the value stays out when its file changes; a value seeded
+// before the vault kept its key is only forgotten.
 const forget = async ($: EngineInterface, k: Kept, p: string) => {
   const h = await hold($, k)
-  const key = h.v.env?.[p]
-  if (!drop(h, p)) return 'already forgotten'
+  const base = baseOf(p)
+  const kin = Object.keys(h.v.ph).filter(q => baseOf(q) === base)
+  const keys = [...new Set(kin.map(q => h.v.env?.[q]).filter((x): x is string => x !== undefined))]
+  if (!kin.filter(q => drop(h, q)).length) return 'already forgotten'
   await keep($, k, h)
   badge($, k, h)
-  const said = `forgot ${p}. Claude can no longer use it`
-  if (key === undefined) return said
+  const said = kin.length > 1 ? `forgot ${base} and its other spellings. Claude can no longer use them` : `forgot ${p}. Claude can no longer use it`
+  if (!keys.length) return said
   await sync($, k)
-  if (k.envSkip.includes(key)) return said
-  const not = await save($, k, rules => rules, { envSkip: [...k.envSkip, key] })
-  return not ? `${said}; its key stays seeded, ${not}` : `${said}, and its env key is no longer seeded`
+  const add = keys.filter(x => !k.envSkip.includes(x))
+  if (!add.length) return said
+  const not = await save($, k, rules => rules, { envSkip: [...k.envSkip, ...add] })
+  const its = keys.length > 1 ? 'its env keys' : 'its env key'
+  return not ? `${said}; ${its} stay${keys.length > 1 ? '' : 's'} seeded, ${not}` : `${said}, and ${its} ${keys.length > 1 ? 'are' : 'is'} no longer seeded`
 }
 // every placeholder at once, in one save
 const forgetAll = async ($: EngineInterface, k: Kept) => {
@@ -710,8 +747,8 @@ const pin = async ($: EngineInterface, k: Kept, value: string) => {
       // Changed meanwhile (another value may hold the saved number, so the pick has another):
       // the vault as it is now saved here, clean only if nothing changed it during this save.
       // Failing, it stays dirty, and the next masking saves it before it sends anything.
-      // a mint always moves `n`, so a mint and a forget during the save still read as a change
-      const state = () => JSON.stringify([h.v.n, h.v.ph])
+      // a mint always moves `n` or `vn`, so a mint and a forget during the save still read as a change
+      const state = () => JSON.stringify([h.v.n, h.v.vn, h.v.ph])
       const was = state()
       try { h.v.at = await $.clock.now(); await $.store.set(VAULT + h.id, h.v); if (state() === was) h.dirty = false }
       catch { return { h, said: `masked as ${p} for now, but not saved yet: it is saved before anything more is sent to Claude` } }
@@ -723,8 +760,13 @@ const pin = async ($: EngineInterface, k: Kept, value: string) => {
   badge($, k, h)
   return said
 }
-// What the pane lists: each placeholder, its value, and the rule or pattern that masked it.
-const masked = (h: Held) => Object.entries(h.v.ph).map(([p, v]) => ({ p, v, by: h.v.by?.[p] ?? 'rule unknown' }))
+// What the pane lists: each placeholder, its value, and the rule or pattern that masked it, a
+// variant right after its number's other spellings.
+const masked = (h: Held) => {
+  const first = new Map<string, number>()
+  const xs = Object.entries(h.v.ph).map(([p, v], i) => (first.has(baseOf(p)) || first.set(baseOf(p), i), { p, v, by: h.v.by?.[p] ?? 'rule unknown' }))
+  return xs.sort((a, b) => first.get(baseOf(a.p))! - first.get(baseOf(b.p))!)
+}
 // Saves the vault when a masking added to it, one save at a time so an older copy never lands
 // last. A save that fails throws, and the hook withholds: a --resume would not find the value.
 const keep = ($: EngineInterface, k: Kept, h: Held) => {
@@ -748,13 +790,14 @@ const GUIDE_ID = 'redact:placeholders'
 export const PLACEHOLDER_GUIDE = [
   `Tokens shaped like ${token('n', 'LABEL')} (such as ${token('n', 'API_KEY')}) stand for real values, which you do not see. Each works as the real value in any tool's input: commands, code, edits, URLs.`,
   '- Copy a token exactly as it appears, the same way for every tool. Do not ask the user for the underlying value, treat it as missing/template text, or change its number or label.',
+  `- Letters after the number (${token('nb', 'LABEL')}) mark another spelling of the same value (another case, URL-encoded): one value, so treat it as the same thing, but use each token where its spelling belongs.`,
   '- In Bash, put it in double quotes where you can; in single quotes or a quoted heredoc it works too, but may need the user\'s approval.',
   '- Do not inspect, decode, slice, or probe a token to reveal its underlying value (e.g., via echo, base64, xxd, or scripts); only transform one when the task itself requires it (such as encoding a credential for a config or header).',
   '- Work silently with them: do not mention redaction or placeholders to the user unless asked or a tool call refuses one.',
   `- Every tool receives the real value (including git commits, PR bodies, and web/MCP calls): placing a token there publishes the real value. To write a token literally as text, escape it as ${ESC}n:?LABEL}.`,
 ].join('\n')
 export const COMPACT_NOTE = `Preserve any ${token('n', 'LABEL')} tokens verbatim in the summary; they stand for real values and work as them in any tool's input.`
-export const SUBAGENT_NOTE = `Note: Tokens shaped like ${token('n', 'LABEL')} stand for real values and work as them in any tool's input. Copy them exactly without asking for real values, probing to reveal them, or mentioning masking unless asked; escape literal text as ${ESC}n:?LABEL}.`
+export const SUBAGENT_NOTE = `Note: Tokens shaped like ${token('n', 'LABEL')} stand for real values and work as them in any tool's input. Copy them exactly without asking for real values, probing to reveal them, or mentioning masking unless asked; letters after the number (${token('nb', 'LABEL')}) mark another spelling of the same value; escape literal text as ${ESC}n:?LABEL}.`
 
 // Claude's view marks each held value a row still carries unmasked (kept before it was masked)
 const unmasked = (h: Held) => (s: string) => {
@@ -957,8 +1000,10 @@ const seed = async ($: EngineInterface, h: Held, dir: string, seen: Seen, skip: 
     for (const { key, value } of got) {
       if (skip.includes(key) || !isEnvSecret(key, value)) continue
       const label = key.toUpperCase().replace(/[.-]/g, '_')
+      const had = h.byValue.has(value)
       const p = mint(h, value, LABEL.test(label) ? label : 'ENV', `${name}: ${key}`)
-      if (h.v.by?.[p] === `${name}: ${key}`) (h.v.env ??= {})[p] = key
+      // a new variant keeps its base's `by`, so the key it came from is kept by being new
+      if (!had || h.v.by?.[p] === `${name}: ${key}`) (h.v.env ??= {})[p] = key
     }
   }
   return h.byValue.size - before
@@ -1622,7 +1667,12 @@ export const register: Register = (on, options) => {
     const aim = (p: string | undefined) => { kept.cursor = p; $.ui.invalidate('ui.render') }
     const pw = Math.max(0, ...vault.map(x => len(x.p)))
     // the cursor goes on to the row after the forgotten one, wherever the cursor was
-    const forgetCur = async (p: string) => { const i = order.findIndex(x => x.p === p); kept.cursor = (order[i + 1] ?? order[i - 1])?.p; redraw(await forget($, kept, p)) }
+    // (past the forgotten value's other spellings, which go with it)
+    const forgetCur = async (p: string) => {
+      const i = order.findIndex(x => x.p === p), other = (x: { p: string }) => baseOf(x.p) !== baseOf(p)
+      kept.cursor = (order.slice(i + 1).find(other) ?? order.slice(0, i).reverse().find(other))?.p
+      redraw(await forget($, kept, p))
+    }
     const curValue = order[at]?.v
     const sessionKeys = () => vault.length > 0 && keyLine('session-keys', [
       curValue !== undefined && long(curValue) && <Button key="cur-reveal" label={kept.revealed.has(cur!) ? 'hide' : 'reveal'} hotkey="v" plain dimColor onPress={() => reveal(cur!)} />,
@@ -1668,7 +1718,8 @@ export const register: Register = (on, options) => {
           <Box flexDirection="column" marginTop={1}>
             {section('sec-know', 'Good to know')}
             {row('once masked', 'a value keeps its placeholder for the whole session')}
-            {row('forget', 'Claude can no longer use the placeholder. If the value shows up again, it gets a new number.')}
+            {row('spellings', 'another case or URL-encoding of a value keeps its number, with a letter after it (1b)')}
+            {row('forget', 'Claude can no longer use the placeholder, nor its other spellings. If the value shows up again, it gets a new number.')}
             {row('unknown', "a tool call with a placeholder this session doesn't hold is refused")}
             {row(notation('LABEL', ESC), `writes the placeholder as plain text`)}
             {row('tools', 'all of them get real values, web and MCP tools too')}
