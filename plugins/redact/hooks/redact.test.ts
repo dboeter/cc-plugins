@@ -1,5 +1,6 @@
 import { test, expect, mock } from 'claude-code/testing'
-import { COMPACT_NOTE, EXAMPLES, PLACEHOLDER_GUIDE, SUBAGENT_NOTE, composeEnvFiles, envValues, expands, fresh, isEnvSecret, mask, migrate, restore } from './redact'
+import { COMPACT_NOTE, EXAMPLES, PLACEHOLDER_GUIDE, SUBAGENT_NOTE, composeEnvFiles, envValues, fresh, isEnvSecret, mask, migrate, restore } from './redact'
+import { expands } from './shell'
 
 // Fixtures are split so no literal matches ~/dotagents/scripts/git-hooks/lib/secret-content.ere,
 // which dotagents' pre-push gate runs over every added line (this file came from there), and
