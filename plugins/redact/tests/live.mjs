@@ -122,9 +122,9 @@ const scenarios = {
     } })
     check('the app is asked about both commands and the Edit', ['double quotes', 'single quotes', 'Edit'].filter(n => !asked[n]))
     check('a request holds no value with the placeholder in double quotes', !holds(asked['double quotes']))
-    check("a request holds no value for single quotes or an Edit, or the README's Limits say so", /permission/.test(limits()) ? [] : ['single quotes', 'Edit'].filter(n => holds(asked[n])), 'T-440')
+    check("a request holds no value for single quotes or an Edit, or the README's Limits say so", /permission request/i.test(limits()) ? [] : ['single quotes', 'Edit'].filter(n => holds(asked[n])), 'T-440')
     check("Claude's text and the results it reads hold no value", !holds(run.out.filter(d => d.message).map(d => d.message)))
-    check('"always allow" saves no value, or the README\'s Limits say so', !holds(w.text('.claude/settings.local.json') ?? '') || /always allow/.test(limits()), 'T-439')
+    check('"always allow" saves no value, or the README\'s Limits say so', !holds(w.text('.claude/settings.local.json') ?? '') || /always allow/i.test(limits()), 'T-439')
     check('the Edit runs', w.text('c.yml') === `password: ${PW}\nx: 1\n`)
     run.result('escaped, behind a dollar') // both commands had their turn
     check('a value right behind a $ arrives', w.text('price') === 'US$' + PW, 'T-459')
@@ -153,7 +153,7 @@ const scenarios = {
       sub: [say('sub done')], env: { ENABLE_TOOL_SEARCH: 'false' },
       args: [...BYPASS, ...mcp(of("an MCP server's instructions"), of("an MCP tool's description"), of("an MCP tool's schema")), '--append-system-prompt', `ops key ${of('--append-system-prompt')}`],
     })
-    const open = { "an MCP tool's schema": /schema/, '--append-system-prompt': /--append-system-prompt/, "an agent's prompt": /\bagent/ }
+    const open = { "an MCP tool's schema": /schema/i, '--append-system-prompt': /--append-system-prompt/, "an agent's prompt": /custom agent|agents?['’]s? prompt/i }
     const reached = name => run.sent(of(name)).length || run.sent(`:?${v[name].key}}`).length
     check('Claude Code put all of them in a request', Object.keys(v).filter(n => !reached(n)))
     check('a value is masked in each', Object.keys(v).filter(n => !open[n] && run.sent(of(n)).length))

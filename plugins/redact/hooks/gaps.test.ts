@@ -156,5 +156,5 @@ gap('T-446', 'redact warns that such a rule can miss, in a toast or in the pane'
   const pane = await mount($)
   await pane.press({ key: 'tab-rules' })
   said.push(JSON.stringify(await pane.drawn()))
-  expect(said.join('\n')).toMatch(/\bmiss/)
+  expect(said.join('\n')).toMatch(/\bmiss(es)?\b/i)
 })
