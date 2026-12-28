@@ -165,3 +165,16 @@ Permission rules and a managed-settings entry hold where the plugin's own guard 
 - **Storage**: your rules in `~/.claude/redact-rules.json`; in the plugin's store, `~/.claude/plugins/store/redact_*.json`, a vault per session, holding that session's real values in plain text. A vault not used for 30 days (its session neither started nor masked a new value) is dropped when a session starts; a `--resume` of that session then refuses its placeholders.
 - **Files**: it reads a settings file that a Write or Edit is about to change, to compare its own entries before and after. It writes nothing but its store and your rules file, reads `~/.claude/redact-patterns.txt` once, to move an older version's patterns, and at each session start and before each prompt lists the folder it starts in, and reads its env files, its compose files and the env files those name when they changed. The transcript file keeps a tool's own record (what the terminal draws, a Read's file content say) as the tool made it; what the model is sent is masked.
 - **Network**: nothing.
+
+## Develop
+
+```
+claude --plugin-dir plugins/redact   # loads it from source
+tsc -p plugins                       # type-checks every plugin against plugins/types/
+claude plugin test plugins/redact    # tests
+node plugins/redact/tests/live.mjs   # tests in a real Claude Code
+```
+
+`tests/live.mjs` starts Claude Code in throwaway homes and projects, with a stand-in for the Claude API on your machine. It spends no tokens and needs no network. It looks for made-up secrets in every request, on disk and in what other apps get. You need Node 22.18 or later, git, and tmux for the `terminal` scenario. It has run on Linux only. Name one or more scenarios to run just those, as in `node plugins/redact/tests/live.mjs tools prompt`.
+
+Both test sets also hold the known gaps. A check for an open gap states what should hold and names the ticket or file that describes it. It passes while the gap is open and fails once it is closed, so the fix has to make it a plain check.

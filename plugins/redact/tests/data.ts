@@ -1,0 +1,40 @@
+// An env file and the ways its values come back in ordinary output, for ../hooks/gaps.test.ts and live.mjs. The values are
+// made up. They are split where a secret scanner, or redact itself, would take them for real ones (see redact.test.ts).
+export const PW = 'Zx9Qw3Lm7Kp2Vb5N'
+const URL_PW = 'Hq7Rt2Wn9Yc4'
+const DB_URL = 'postgres://app:' + URL_PW + '@db.internal:5432/app?sslmode=require&pool=5'
+const BODY = ['MIIabcd1234efgh5678ijkl', 'QRSTuvwx9012yzab3456cdef']
+const PEM = ['-----BEGIN PRIVATE' + ' KEY-----', ...BODY, '-----END PRIVATE' + ' KEY-----']
+const SLASHED = 'kJ8/sTq2+Lm9/Xw3Rt=='
+const QUOTED = 'Pa$$w0rd`x`"q7'
+
+export const ENV = `DB_PASSWORD=${PW}
+DATABASE_URL=${DB_URL}
+SIGNING_KEY="${PEM.join('\\n')}\\n"
+QUOTED_PASSWORD='${QUOTED}'
+APP_KEY=base64:${SLASHED}
+`
+
+// `raw` must not reach Claude. Where it does today, `gap` names what describes that: a Roadbook ticket or a file here.
+export type Shape = { name: string; raw: string; text: string; gap?: string }
+export const SHAPES: Shape[] = [
+  { name: 'on its own', raw: PW, text: `password is ${PW}` },
+  { name: 'in the whole URL', raw: URL_PW, text: `url=${DB_URL}` },
+  { name: 'as a private key on one line', raw: BODY[0]!, text: `key="${PEM.join('\\n')}\\n"` },
+  { name: 'after a colour code', raw: PW, text: `\u001b[32m${PW}\u001b[0m`, gap: 'T-433' },
+  { name: 'after \\n in JSON', raw: PW, text: JSON.stringify({ log: `connecting\n${PW}\nok` }), gap: 'T-433' },
+  { name: 'after \\t in JSON', raw: PW, text: JSON.stringify({ log: `pw\t${PW}` }), gap: 'T-433' },
+  { name: 'as mysql takes it, -pVALUE', raw: PW, text: `mysql -u root -p${PW} -h db`, gap: 'T-433' },
+  { name: 'after %3D', raw: PW, text: `GET /login?next=x%26password%3D${PW}`, gap: 'T-433' },
+  { name: 'after tok_', raw: PW, text: `tok_${PW}`, gap: 'T-433' },
+  { name: 'after a word', raw: PW, text: `config${PW}`, gap: 'T-433' },
+  { name: 'before a letter', raw: PW, text: `${PW}x`, gap: 'T-433' },
+  { name: 'with & as \\u0026, as Go writes JSON', raw: URL_PW, text: JSON.stringify({ Env: [`DATABASE_URL=${DB_URL}`] }).replace('&', '\\u0026'), gap: 'T-441' },
+  { name: 'with / as \\/, as PHP writes JSON', raw: 'sTq2+Lm9', text: JSON.stringify({ key: SLASHED }).replaceAll('/', '\\/'), gap: 'T-441' },
+  { name: 'with " as \\" in JSON', raw: QUOTED.split('"')[0]!, text: JSON.stringify({ pw: QUOTED }), gap: 'T-441' },
+  { name: 'as a private key over several lines', raw: BODY[0]!, text: PEM.join('\n'), gap: 'T-441' },
+  { name: 'as the password of its URL alone', raw: URL_PW, text: `FATAL: password authentication failed, tried "${URL_PW}"`, gap: 'T-441' },
+  { name: 'in the URL without its query', raw: URL_PW, text: `connecting to ${DB_URL.split('?')[0]}`, gap: 'T-441' },
+  // app:PW in base64
+  { name: 'in a Basic auth header', raw: 'YXBwOlp4OVF3M0xtN0twMlZiNU4', text: '> Authorization: Basic YXBwOlp4OVF3M0xtN0twMlZiNU4=', gap: 'ROADMAP.md' },
+]

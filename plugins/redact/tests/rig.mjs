@@ -1,0 +1,185 @@
+// What live.mjs runs on: the real `claude` in a throwaway home and project, a stand-in for the Claude API that answers from
+// a script, and lookups in what was sent, shown and left on disk.
+import { execFileSync, spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import readline from 'node:readline'
+
+const LOGIN = 'made-up-for-the-stand-in'
+// realpath: Claude Code knows a project by it, and a temp folder can be a link
+export const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'redact-live-')))
+export const plugin = { dir: path.join(import.meta.dirname, '..') }
+export const claudeVersion = () => execFileSync('claude', ['--version'], { encoding: 'utf8' }).trim()
+
+// built, so no file here holds a placeholder that redact would fill in
+export const ph = (n, label) => '${REDACT_' + n + ':?' + label + '}'
+// a turn of the stand-in: a tool call, whose result `run.result(name)` finds again, or text
+export const use = (tool, input, name) => ({ tool, input, name })
+export const bash = (command, name = command, more = {}) => use('Bash', { command, description: name, ...more }, name)
+export const say = text => ({ text })
+// a prompt that holds this is a subagent's, and gets the `sub` script
+export const MARK = 'PROBE-SUBAGENT'
+
+const strings = function* (v, at = '') {
+  if (typeof v === 'string') yield [at, v]
+  else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) yield* strings(x, `${at}.${k}`)
+}
+
+// The Messages API: keeps each request and answers with the script's next step, counted by the turns the request holds, so
+// a retry gets the same answer. A resumed session starts counting at its own.
+const standIn = (steps, sub) => new Promise(ready => {
+  const requests = [], ids = new Map(), first = {}
+  const server = http.createServer(async (req, res) => {
+    req.setEncoding('utf8')
+    let text = ''
+    for await (const d of req) text += d
+    const json = o => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)) }
+    if (!req.url.startsWith('/v1/messages')) return json({})
+    if (req.url.includes('count_tokens')) return json({ input_tokens: 1000 })
+    const b = JSON.parse(text)
+    requests.push(b)
+    const who = JSON.stringify([b.system, b.messages[0]]).includes(MARK) ? 'sub' : 'main'
+    const turns = b.messages.filter(m => m.role === 'assistant').length
+    const script = who === 'sub' ? sub : steps
+    // one without Bash is Claude Code's own, for a title or a summary
+    const own = !b.tools?.some(t => t.name === 'Bash')
+    if (!own) first[who] ??= turns
+    const s = own ? say('ok') : script[Math.min(turns - first[who], script.length - 1)]
+    const id = `toolu_${randomUUID().slice(0, 8)}`
+    if (s.tool) ids.set(s.name, id)
+    const block = s.tool ? { type: 'tool_use', id, name: s.tool, input: s.input } : { type: 'text', text: s.text }
+    const usage = { input_tokens: 1000, output_tokens: 20, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+    const stop = { stop_reason: s.tool ? 'tool_use' : 'end_turn', stop_sequence: null }
+    const message = { id: `msg_${requests.length}`, type: 'message', role: 'assistant', model: b.model, content: [], stop_reason: null, stop_sequence: null, usage }
+    if (!b.stream) return json({ ...message, content: [block], ...stop })
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    const send = (type, d) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...d })}\n\n`)
+    send('message_start', { message })
+    send('content_block_start', { index: 0, content_block: s.tool ? { ...block, input: {} } : { type: 'text', text: '' } })
+    send('content_block_delta', { index: 0, delta: s.tool ? { type: 'input_json_delta', partial_json: JSON.stringify(s.input) } : { type: 'text_delta', text: s.text } })
+    send('content_block_stop', { index: 0 })
+    send('message_delta', { delta: stop, usage })
+    send('message_stop', {})
+    res.end()
+  }).listen(0, '127.0.0.1', () => ready({
+    url: `http://127.0.0.1:${server.address().port}`,
+    requests,
+    // where in the requests a value stands: [] when it never left
+    sent: value => [...new Set(requests.flatMap((b, i) => [...strings(b)].filter(([, s]) => s.includes(value)).map(([at]) => `request ${i + 1}${at}`)))],
+    // what a step's tool gave back, as Claude reads it; throws when that never came, so a check on it can't pass on nothing
+    result(name) {
+      const id = ids.get(name)
+      for (const b of requests) for (const m of b.messages) for (const c of Array.isArray(m.content) ? m.content : [])
+        if (id && c.type === 'tool_result' && c.tool_use_id === id) return typeof c.content === 'string' ? c.content : (c.content ?? []).map(x => x.text ?? '').join('\n')
+      throw new Error(`no result came back for the step "${name}"`)
+    },
+    close() { server.close(); server.closeAllConnections() },
+  }))
+})
+
+// at most this many sessions at once
+let free = Math.max(2, os.availableParallelism())
+const waiting = []
+const take = () => free > 0 ? void free-- : new Promise(go => waiting.push(go))
+const give = () => { const next = waiting.shift(); if (next) next(); else free++ }
+
+const put = (dir, files) => {
+  for (const [name, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true })
+    fs.writeFileSync(path.join(dir, name), text)
+  }
+}
+const under = dir => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter(f => f.isFile()).map(f => path.join(f.parentPath, f.name))
+
+let made = 0
+// A project of these files, by path, and a home of its own, or the home of another world.
+export function world(files = {}, home = {}) {
+  const dir = path.join(root, String(++made)), proj = path.join(dir, 'proj'), tmp = path.join(dir, 'tmp')
+  const own = typeof home.home === 'string' ? home.home : path.join(dir, 'home')
+  for (const d of [proj, tmp, own]) fs.mkdirSync(d, { recursive: true })
+  put(proj, files)
+  if (typeof home.home !== 'string') put(own, home)
+  // nothing of the person's own environment but the PATH
+  const envOf = (url, more) => ({
+    PATH: process.env.PATH, HOME: own, LANG: 'C.UTF-8', SHELL: '/bin/bash', TERM: 'xterm-256color', CLAUDE_CODE_TMPDIR: tmp, ANTHROPIC_BASE_URL: url, ANTHROPIC_API_KEY: LOGIN,
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: '1', ...more,
+  })
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: proj, env: envOf('', {}), stdio: 'pipe' })
+  git('init', '-q')
+
+  return {
+    home: own,
+    git,
+    at: name => path.join(proj, name),
+    text: name => fs.existsSync(path.join(proj, name)) ? fs.readFileSync(path.join(proj, name), 'utf8') : undefined,
+    // the plugin's store, every session's vault in it
+    store: () => {
+      const files = under(path.join(own, '.claude/plugins/store')).filter(f => path.basename(f).startsWith('redact_'))
+      if (files.length !== 1) throw new Error(`expected one store file, found ${files.length}`)
+      return files[0]
+    },
+    // the files under the home and the temp folder that hold a value, as it is or as JSON writes it
+    left: value => [own, tmp].flatMap(under).filter(f => {
+      const t = fs.readFileSync(f, 'utf8')
+      return t.includes(value) || t.includes(JSON.stringify(value).slice(1, -1))
+    }).map(f => path.relative(dir, f)),
+
+    // One `claude -p`. `host` answers its permission requests, as the desktop app, VS Code or an SDK app does.
+    async run(prompt, steps, { args = [], env = {}, sub = [], host } = {}) {
+      await take()
+      const api = await standIn(steps, sub)
+      const debug = path.join(dir, `debug-${randomUUID().slice(0, 8)}.log`)
+      const how = host ? ['--input-format', 'stream-json', '--permission-prompt-tool', 'stdio'] : [prompt]
+      const child = spawn('claude', ['-p', ...how, '--plugin-dir', plugin.dir, '--output-format', 'stream-json', '--verbose', '--debug-file', debug, ...args], { cwd: proj, env: envOf(api.url, env), timeout: 60_000 })
+      const out = []
+      let err = ''
+      child.stderr.on('data', d => { err += d })
+      const tell = o => child.stdin.write(JSON.stringify(o) + '\n')
+      if (host) tell({ type: 'user', message: { role: 'user', content: prompt } })
+      else child.stdin.end()
+      readline.createInterface({ input: child.stdout }).on('line', line => {
+        const d = JSON.parse(line)
+        out.push(d)
+        if (d.type === 'control_request') tell({ type: 'control_response', response: { subtype: 'success', request_id: d.request_id, response: host(d.request) } })
+        if (d.type === 'result' && host) child.stdin.end()
+      })
+      const code = await new Promise((done, fail) => child.on('close', done).on('error', fail)).finally(() => { api.close(); give() })
+      const end = out.findLast(d => d.type === 'result')
+      if (code !== 0 || !end) throw new Error(`claude ended with ${code ?? 'a timeout'}: ${err.trim().slice(-300)}`)
+      return { ...api, out, id: end.session_id, debug: fs.readFileSync(debug, 'utf8') }
+    },
+
+    // The interactive app in tmux, typed into and read off the screen.
+    async terminal(steps) {
+      await take()
+      const api = await standIn(steps, [])
+      put(own, { '.claude.json': JSON.stringify({
+        hasCompletedOnboarding: true, theme: 'dark', customApiKeyResponses: { approved: [LOGIN.slice(-20)], rejected: [] },
+        projects: { [proj]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+      }) })
+      const tmux = (...args) => execFileSync('tmux', ['-S', path.join(dir, 'tmux'), '-f', '/dev/null', ...args], { encoding: 'utf8', stdio: 'pipe' })
+      const env = Object.entries(envOf(api.url, {})).map(([k, v]) => `${k}=${v}`)
+      // default mode asks the person, where auto mode would ask a model
+      tmux('new-session', '-d', '-x', '150', '-y', '60', '-c', proj, 'env', '-i', ...env, 'claude', '--plugin-dir', plugin.dir, '--permission-mode', 'default')
+      const t = {
+        ...api,
+        // a dialog takes a press in its first moments for a slip, and moves to No
+        async press(k) { await sleep(1000); tmux('send-keys', k) },
+        async type(text) { tmux('send-keys', '-l', text); await sleep(300); tmux('send-keys', 'Enter') },
+        async paste(text) { fs.writeFileSync(path.join(dir, 'paste.txt'), text); tmux('load-buffer', path.join(dir, 'paste.txt')); tmux('paste-buffer', '-p'); await sleep(500); tmux('send-keys', 'Enter') },
+        // the screen once it shows this
+        async until(text) {
+          for (let i = 0; i < 150; i++, await sleep(100)) { const s = tmux('capture-pane', '-p'); if (s.includes(text)) return s }
+          throw new Error(`the terminal never showed "${text}":\n${tmux('capture-pane', '-p').replace(/\n\s*\n+/g, '\n')}`)
+        },
+        close() { try { tmux('kill-server') } catch {} api.close(); give() },
+      }
+      return t
+    },
+  }
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+export const hasTmux = () => { try { execFileSync('tmux', ['-V'], { stdio: 'pipe' }); return true } catch { return false } }
