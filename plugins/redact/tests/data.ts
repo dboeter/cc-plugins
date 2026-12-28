@@ -30,7 +30,7 @@ export const SHAPES: Shape[] = [
   { name: 'after a word', raw: PW, text: `config${PW}`, gap: 'T-433' },
   { name: 'before a letter', raw: PW, text: `${PW}x`, gap: 'T-433' },
   { name: 'with & as \\u0026, as Go writes JSON', raw: URL_PW, text: JSON.stringify({ Env: [`DATABASE_URL=${DB_URL}`] }).replace('&', '\\u0026'), gap: 'T-441' },
-  { name: 'with / as \\/, as PHP writes JSON', raw: 'sTq2+Lm9', text: JSON.stringify({ key: SLASHED }).replaceAll('/', '\\/'), gap: 'T-441' },
+  { name: 'with / as \\/, as PHP writes JSON', raw: 'sTq2+Lm9', text: JSON.stringify({ key: 'base64:' + SLASHED }).replaceAll('/', '\\/'), gap: 'T-441' },
   { name: 'with " as \\" in JSON', raw: QUOTED.split('"')[0]!, text: JSON.stringify({ pw: QUOTED }), gap: 'T-441' },
   { name: 'as a private key over several lines', raw: BODY[0]!, text: PEM.join('\n'), gap: 'T-441' },
   { name: 'as the password of its URL alone', raw: URL_PW, text: `FATAL: password authentication failed, tried "${URL_PW}"`, gap: 'T-441' },

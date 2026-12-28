@@ -17,14 +17,26 @@ const gap = (ticket: string, name: string, body: TestBody, options: TestOptions 
 const pat = (src: string, label = 'SECRET') => ({ re: new RegExp(src, 'gd'), label })
 const ph = (label: string) => '${REDACT_' + `1:?${label}}`
 
-// a vault that holds every value of the env file
-const held = () => {
-  const h = fresh()
-  for (const { key, value } of envValues(ENV)) mask(value, h, [pat('^[\\s\\S]*$', key)])
-  return h
+// gives what Claude reads of a tool's output; made before the first use of `$`, as the kit wants its mocks
+const reader = (on: any) => {
+  const session = mock.session(on)
+  return async ($: any, text: string, tool = 'Bash'): Promise<string> => {
+    await $.session.append({ door: 'tool-result', origin: { kind: 'tool', tool }, uuid: 'u1',
+      message: { type: 'user', role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: [{ type: 'text', text }] }] } })
+    return (session.appended() as any[]).at(-1).message.content[0].content[0].text
+  }
 }
+
+// the env file's values, held as a session holds them that starts beside it
 for (const { name, raw, text, gap: ticket } of SHAPES) {
-  const body = () => { expect(mask(text, held(), [])).not.toContain(raw) }
+  const body: TestBody = async ($: any, on) => {
+    world(on, {}, { '/p/.env': ENV })
+    const read = reader(on)
+    on('fs.list', () => ({ value: [{ name: '.env', kind: 'file', size: 0, mtimeMs: 0, isLink: false }] }) as any)
+    on('session.start', (_: any, e: any) => ({ cwd: e.cwd }) as any)
+    await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
+    expect(await read($, text)).not.toContain(raw)
+  }
   if (ticket) gap(ticket, `a held value is masked ${name}`, body)
   else test(`a held value is masked ${name}`, body)
 }
@@ -99,21 +111,17 @@ for (const [name, line] of Object.entries({
 
 // whether redact refuses the call or masks what comes back
 gap('T-436', "with the guard on, another session's value stays out of every way to read the store", async ($: any, on) => {
-  world(on)
-  const session = mock.session(on)
+  const entries = { 'vault:other': { at: 39 * DAY, n: 1, ph: { [ph('OTHER_KEY')]: PW } } }
+  world(on, entries)
+  const read = reader(on)
   on('tool.call', async () => ({ result: {} }) as any)
-  const store = '/h/.claude/plugins/store/redact_dboeter-1.json', text = JSON.stringify({ 'vault:other': { at: DAY, n: 1, ph: { [ph('OTHER_KEY')]: PW } } })
+  const store = '/h/.claude/plugins/store/redact_dboeter-1.json'
   const reads = [
     { tool: 'Read', file_path: store }, { tool: 'Grep', pattern: 'KEY', path: '/h/.claude/plugins/store' }, { tool: 'Grep', pattern: 'KEY', path: '/h/.claude' },
     { tool: 'Bash', command: `cat ${store}` }, { tool: 'Bash', command: 'grep -rni api_key ~/.claude/plugins' }, { tool: 'Bash', command: 'grep -rni api_key ~/.claude' },
   ]
   const raw: unknown[] = []
-  for (const [i, r] of reads.entries()) {
-    if (typeof (await $.tool.call(r)).deny === 'string') continue
-    await $.session.append({ door: 'tool-result', origin: { kind: 'tool', tool: r.tool }, uuid: `u${i}`,
-      message: { type: 'user', role: 'user', content: [{ type: 'tool_result', tool_use_id: `t${i}`, content: [{ type: 'text', text }] }] } })
-    if (JSON.stringify(session.appended().at(-1)).includes(PW)) raw.push(r)
-  }
+  for (const r of reads) if (typeof (await $.tool.call(r)).deny !== 'string' && (await read($, JSON.stringify(entries), r.tool)).includes(PW)) raw.push(r)
   expect(raw).toEqual([])
 }, { options: { guard: true } })
 
