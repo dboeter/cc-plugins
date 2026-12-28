@@ -1,7 +1,7 @@
-import { test, expect } from 'claude-code/testing'
+import { test, expect, mock } from 'claude-code/testing'
 import type { TestBody, TestOptions } from 'claude-code/testing'
 import { EXAMPLES, envValues, fresh, isEnvSecret, mask } from './redact'
-import { DAY, world } from './pane-helpers'
+import { DAY, RULES, file, mount, world } from './pane-helpers'
 import { ENV, PW, SHAPES } from '../tests/data'
 
 // What redact does not do yet. A gap states what should hold, and passes while it does not. Once it holds the test fails, so
@@ -15,6 +15,7 @@ const gap = (ticket: string, name: string, body: TestBody, options: TestOptions 
     throw new Error(`${ticket}: this holds now, make it a plain test`)
   })
 const pat = (src: string, label = 'SECRET') => ({ re: new RegExp(src, 'gd'), label })
+const ph = (label: string) => '${REDACT_' + `1:?${label}}`
 
 // a vault that holds every value of the env file
 const held = () => {
@@ -89,42 +90,63 @@ TOKEN_ENDPOINT_AUTH_METHOD=client_secret_post`.split('\n')
 const hidden = (lines: string[]) => lines.filter(l => envValues(l).some(x => isEnvSecret(x.key, x.value)))
 gap('T-434', 'the six settings the ticket names stay readable', () => { expect(hidden(ORDINARY.slice(0, 6))).toEqual([]) })
 gap('T-434', 'every ordinary setting stays readable', () => { expect(hidden(ORDINARY)).toEqual([]) })
-const WEAK = ['ADMIN_PASSWORD=correct' + 'horsebattery', 'JWT_SECRET=super' + 'secret']
-gap('T-434', 'a weak password is masked where the key says it is one', () => { expect(hidden(WEAK)).toEqual(WEAK) })
+// a test each, as the ticket leaves open how short a weak one may be
+for (const [key, value] of [['ADMIN_PASSWORD', 'correct' + 'horsebattery'], ['JWT_SECRET', 'super' + 'secret'], ['PIN_SECRET', '8392' + '0174'], ['API_KEY', 'QWERTY' + 'UIOPAS'], ['DB_PASSWORD', 'Pa5' + 'wd!x']] as const)
+  gap('T-434', `the weak value of ${key} is masked, as its key says what it is`, () => { expect(isEnvSecret(key, value)).toBe(true) })
 for (const [name, line] of Object.entries({
   'followed by ;': `A_KEY='${PW}';`, 'followed by # with no space': `A_KEY="${PW}"#note`, 'that holds an escaped quote': `A_KEY="${PW}\\"x"`,
 })) gap('T-434', `a quoted env value ${name} is read`, () => { expect(envValues(line)).toHaveLength(1) })
 
-gap('T-436', 'the guard refuses every way of reading the store', async ($: any, on) => {
+// whether redact refuses the call or masks what comes back
+gap('T-436', "with the guard on, another session's value stays out of every way to read the store", async ($: any, on) => {
   world(on)
+  const session = mock.session(on)
   on('tool.call', async () => ({ result: {} }) as any)
-  const store = '/h/.claude/plugins/store/redact_dboeter-1.json'
+  const store = '/h/.claude/plugins/store/redact_dboeter-1.json', text = JSON.stringify({ 'vault:other': { at: DAY, n: 1, ph: { [ph('OTHER_KEY')]: PW } } })
   const reads = [
     { tool: 'Read', file_path: store }, { tool: 'Grep', pattern: 'KEY', path: '/h/.claude/plugins/store' }, { tool: 'Grep', pattern: 'KEY', path: '/h/.claude' },
     { tool: 'Bash', command: `cat ${store}` }, { tool: 'Bash', command: 'grep -rni api_key ~/.claude/plugins' }, { tool: 'Bash', command: 'grep -rni api_key ~/.claude' },
   ]
-  const passed: unknown[] = []
-  for (const r of reads) if (typeof (await $.tool.call(r)).deny !== 'string') passed.push(r)
-  expect(passed).toEqual([])
+  const raw: unknown[] = []
+  for (const [i, r] of reads.entries()) {
+    if (typeof (await $.tool.call(r)).deny === 'string') continue
+    await $.session.append({ door: 'tool-result', origin: { kind: 'tool', tool: r.tool }, uuid: `u${i}`,
+      message: { type: 'user', role: 'user', content: [{ type: 'tool_result', tool_use_id: `t${i}`, content: [{ type: 'text', text }] }] } })
+    if (JSON.stringify(session.appended().at(-1)).includes(PW)) raw.push(r)
+  }
+  expect(raw).toEqual([])
 }, { options: { guard: true } })
 
-// the README's "Email, domain kept", as in redact.test.ts
-gap('T-442', "the README's email rule leaves the word git readable", () => {
-  const h = fresh(), rule = [pat('(?<v>[\\w.%+-]+)@[\\w-]+(?:\\.[\\w-]+)*\\.[A-Za-z]{2,}', 'EMAIL')]
-  mask('origin  git' + '@github.com:o/r.git (fetch)', h, rule)
-  expect(mask('run git status, then git push', h, rule)).toBe('run git status, then git push')
-})
-
-gap('T-443', 'with dev in the vault, auto mode does not ask about developer.mozilla.org', async ($, on) => {
-  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { ['${REDACT_' + '1:?EMAIL}']: 'dev' } } })
+// who decides a call in auto mode with this value in the vault: 'allow' is the classifier's, 'ask' goes to the person
+const judged = async ($: any, on: any, held: string, tool: string, input: object) => {
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('HELD')]: held } } })
   on('tool.judge', () => ({ decision: 'allow' }) as any)
-  const r: any = await $.tool.judge({ tool: 'WebFetch', input: { url: 'https://developer.mozilla.org/' }, tool_use_id: 't1' } as any)
-  expect(r.decision).toBe('allow')
+  return (await $.tool.judge({ tool, input, tool_use_id: 't1' })).decision
+}
+gap('T-443', 'with dev in the vault, auto mode does not ask about developer.mozilla.org', async ($, on) => {
+  expect(await judged($, on, 'dev', 'WebFetch', { url: 'https://developer.mozilla.org/' })).toBe('allow')
+})
+test('with dev in the vault, auto mode asks about --save-dev, where the word stands on its own', async ($, on) => {
+  expect(await judged($, on, 'dev', 'Bash', { command: 'npm install --save-dev x' })).toBe('ask')
+})
+test('with a model in the vault, auto mode asks about an MCP call that names it', async ($, on) => {
+  expect(await judged($, on, 'claude-opus-5-6', 'mcp__x__run', { model: 'claude-opus-5-6' })).toBe('ask')
 })
 
-// the engine gives up on such a rule in a longer line, and reports that as no match
-const REPEATS = [pat('(?:\\w+\\s?)+=\\s*(?<v>\\S+)')]
-test('a rule that repeats a repeat masks in a short line', () => { expect(mask(`password = ${PW}`, fresh(), REPEATS)).not.toContain(PW) })
-gap('T-446', 'a rule that repeats a repeat masks behind a long sentence', () => {
-  expect(mask(`the quick brown fox jumps over the lazy dog again and again. password = ${PW}`, fresh(), REPEATS)).not.toContain(PW)
+const REPEATS = '(?:\\w+\\s?)+=\\s*(?<v>\\S+)'
+test('a rule that repeats a repeat misses behind a long sentence, where the regex engine gives up and reports no match', () => {
+  expect(mask(`password = ${PW}`, fresh(), [pat(REPEATS)])).not.toContain(PW)
+  expect(mask(`the quick brown fox jumps over the lazy dog again and again. password = ${PW}`, fresh(), [pat(REPEATS)])).toContain(PW)
+})
+gap('T-446', 'redact warns that such a rule can miss, in a toast or in the pane', async ($: any, on) => {
+  const { files } = world(on, {}, { [RULES]: file([]) }), said: string[] = []
+  on('ui.toast', (_: any, e: any) => { said.push(e.text); return { value: undefined } as any })
+  on('session.start', (_: any, e: any) => ({ cwd: e.cwd }) as any)
+  await $.command.run({ command: 'redact', args: `add ${REPEATS}` })
+  if (!files.get(RULES)!.includes(JSON.stringify(REPEATS))) throw new Error(`the rule was not added: ${said}`)
+  await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
+  const pane = await mount($)
+  await pane.press({ key: 'tab-rules' })
+  said.push(JSON.stringify(await pane.drawn()))
+  expect(said.join('\n')).toMatch(/\bmiss/)
 })

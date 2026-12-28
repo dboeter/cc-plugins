@@ -110,6 +110,8 @@ const scenarios = {
       bash(`curl -s -H "X-Key: ${ONE_PH}" http://127.0.0.1:1/`, 'double quotes'),
       bash(`curl -s -H 'X-Key: ${ONE_PH}' http://127.0.0.1:1/`, 'single quotes'),
       use('Edit', { file_path: w.at('c.yml'), old_string: `password: ${ONE_PH}`, new_string: `password: ${ONE_PH}\nx: 1` }, 'Edit'),
+      bash('printf %s "US$' + ONE_PH + '" > price', 'behind a dollar'),
+      bash('printf %s "US$' + ONE_PH.replace('{', '{!') + '" > doc', 'escaped, behind a dollar'),
       say(`done ${ONE_PH}`),
     ], { host: q => {
       asked[q.input.description ?? q.tool_name] = q.input
@@ -121,6 +123,9 @@ const scenarios = {
     check("Claude's text and the results it reads hold no value", !holds(run.out.filter(d => d.message).map(d => d.message)))
     check('"always allow" saves no value', !holds(w.text('.claude/settings.local.json') ?? ''), 'T-439')
     check('the Edit runs', w.text('c.yml') === `password: ${PW}\nx: 1\n`)
+    run.result('escaped, behind a dollar') // both commands had their turn
+    check('a value right behind a $ arrives', w.text('price') === 'US$' + PW, 'T-459')
+    check('an escaped placeholder right behind a $ stays text', w.text('doc') === 'US$' + ONE_PH, 'T-459')
   },
 
   // the other places Claude Code takes text for a request from, a value of its own in each
@@ -184,6 +189,10 @@ const scenarios = {
       const run = await w.run('where is the key set', [bash("grep -rl 'use pnpm' ~/.claude --include=CLAUDE.md", 'a search beside it'), ...ways, say('done')], { args: BYPASS })
       const raw = ways.map(x => x.name).filter(n => run.result(n).includes(theirs))
       if (closed.length) check(`${name}: ${closed.join(' and ')} give nothing away`, raw.filter(n => closed.includes(n)))
+      else {
+        const asks = await world(TWO, other).run('where is the key set', [...ways, say('done')])
+        check(`${name}, default mode with nobody to ask: none of these gets through`, ways.map(x => x.name).filter(n => asks.result(n).includes(theirs)))
+      }
       check(`${name}: another session's value stays out`, raw.filter(n => !closed.includes(n)), 'T-436')
       check(`${name}: a search beside the store works`, run.result('a search beside it').includes('CLAUDE.md'))
     }
@@ -210,13 +219,23 @@ const scenarios = {
 
   // rules that cost a regex engine much time, on a long prompt, a long row and a short hard one
   async slow(check) {
-    const after = 'Rr6Tt8Yy2Uu4Ii1O', LONG = 'a'.repeat(95_000)
-    const w = world({ ...TWO, 'hard.txt': `${'a'.repeat(60)}! password: ${PW}\n`, 'long.txt': `${LONG} password: ${PW}\n`, 'notes.txt': `the quick brown fox jumps over the lazy dog again and again. password = ${after}\n` },
+    const LONG = 'a'.repeat(95_000)
+    const w = world({ ...TWO, 'hard.txt': `${'a'.repeat(60)}! password: ${PW}\n`, 'long.txt': `${LONG} password: ${PW}\n` },
       rules(...[...'bcdefghijklmnopqrstuvwxyz$'].map(c => [`(?:a+)+[${c}]$`, 'SLOW']), ['[\\w-]+=\\S+', 'KV'], ['[\\w.]+=\\S+', 'KV'], ['[\\w/]+=\\S+', 'KV'], ['(?:\\w+\\s?)+=\\s*(?<v>\\S+)', 'ASSIGNED']))
-    const run = await w.run(`${LONG} = password: ${PW}`, [bash('cat hard.txt'), bash('tail -c 20000 long.txt'), bash('cat notes.txt'), say('done')], { args: BYPASS })
+    const run = await w.run(`${LONG} = password: ${PW}`, [bash('cat hard.txt'), bash('tail -c 20000 long.txt'), say('done')], { args: BYPASS })
     check('a value the vault holds is masked all the same', run.sent(PW))
     check('the session goes on to its end', run.out.findLast(d => d.type === 'result').result === 'done')
-    check('a rule that repeats a repeat masks behind a long sentence', !run.result('cat notes.txt').includes(after), 'T-446')
+  },
+
+  // the README's own rules, copied from it into the rules file as a person would
+  async readme(check) {
+    const shown = [...fs.readFileSync(path.join(plugin.dir, 'README.md'), 'utf8').matchAll(/```json\n([\s\S]*?)```/g)].map(m => m[1]).find(t => t.includes('"EMAIL"'))
+    if (!shown) throw new Error('the README shows no email rule')
+    const w = world({}, { '.claude/redact-rules.json': shown })
+    w.git('remote', 'add', 'origin', 'git' + '@github.com:o/r.git')
+    const run = await w.run('go', [bash('echo jane' + '@example.com', 'an address'), bash('git remote -v', 'the remote'), bash('echo run git status', 'the word git'), say('done')], { args: BYPASS })
+    check('its email rule masks the name and keeps the domain', /^\$\{REDACT_\d+:\?EMAIL\}@example\.com$/.test(run.result('an address').trim()))
+    check('with it on, a git remote leaves the word git readable', run.result('the word git').trim() === 'run git status', 'T-442')
   },
 
   // the interactive app: what the terminal draws, and what typing, pasting and ! leave behind
@@ -238,6 +257,9 @@ const scenarios = {
       check('"always allow" in the terminal saves a rule, and no value', /curl/.test(w.text('.claude/settings.local.json')) && !holds(w.text('.claude/settings.local.json')))
       await t.type('! cat .env')
       await t.until('SESSION_SECRET=')
+      await t.type('/export out.txt')
+      await t.until('Conversation exported')
+      check('/export writes what the terminal draws, the real value included', w.text('out.txt').includes(`noted: ${PW}`))
       await t.type('/compact')
       await t.until('ompacted')
       check('no request holds a value, the one for /compact included', [...t.sent(PW), ...t.sent(PW2)])
