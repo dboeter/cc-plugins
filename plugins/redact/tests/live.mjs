@@ -472,11 +472,12 @@ const scenarios = {
     for (const [n, named] of Object.entries(open)) check(`a value is masked in ${n}, or the README's Limits name it`, !run.sent(of(n)).length || named.test(limits()))
   },
 
-  // a SessionStart hook that prints an env value, which redact reads the env file for at that very moment
+  // a SessionStart hook that prints an env value, which redact reads the env file for at that very moment, and what the hooks
+  // after it print
   async start(check) {
-    const value = 'Cc3Zx9Qw3Lm7Kp2V'
+    const value = 'Cc3Zx9Qw3Lm7Kp2V', hook = command => [{ hooks: [{ type: 'command', command }] }]
     const once = async (more = {}) => {
-      const w = world({ '.env': `V_HOOK=${value}\n` }, { '.claude/settings.json': JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: `echo the hook says ${value}` }] }] } }), ...more })
+      const w = world({ '.env': `V_HOOK=${value}\n` }, { '.claude/settings.json': JSON.stringify({ hooks: { SessionStart: hook(`echo the hook says ${value}`) } }), ...more })
       const run = await w.run('go', [say('done')])
       if (!run.sent('the hook says').length) throw new Error("the hook's text is in no request")
       return !run.sent(value).length
@@ -484,6 +485,25 @@ const scenarios = {
     const tries = await Promise.all(Array.from({ length: 10 }, () => once()))
     check('an env value a SessionStart hook prints is masked, 10 times out of 10', tries.flatMap((ok, i) => ok ? [] : [`time ${i + 1}`]))
     check('a rule masks it there', await once(rules(['Cc3\\w+', 'RULED'])))
+
+    // a .env that is a named pipe, as those of 1Password are: its text comes a moment after redact asks for it
+    const app = { host: q => ({ behavior: 'allow', updatedInput: q.input }) }, piped = await Promise.all(Array.from({ length: 10 }, async () => {
+      const w = world({}, { '.claude/settings.json': JSON.stringify({ hooks: { SessionStart: hook(`echo the hook says ${value}`) } }) }), stop = w.pipe('.env', `V_HOOK=${value}\n`)
+      try { const run = await w.run(`first ${value}`, [say('done')], { ...app, next: [`second ${value}`, `third ${value}`] }); return ['the hook says', 'first', 'second', 'third'].filter(t => !run.sent(`${t} ${ph(1, 'V_HOOK')}`).length).concat(run.sent(value)) } finally { stop() }
+    }))
+    check('where .env is a named pipe, the hook and three prompts are masked too, 10 times out of 10', piped.flatMap((wrong, i) => wrong.length ? [`time ${i + 1}: ${wrong}`] : []))
+    const mute = world({ '.env.local': `V_HOOK=${value}\n` }), stop = mute.pipe('.env'), waits = await mute.run(`use ${value}`, [say('done')]).finally(stop)
+    check('one that gives no answer is told of, and the other env files are read all the same', waits.out.filter(d => d.subtype === 'ui_toast' && /can't read \S+\/\.env \(a pipe with no answer\)/.test(d.text)).length === 1 ? waits.sent(value) : waits.out.filter(d => d.subtype === 'ui_toast').map(d => d.text))
+
+    // hooks that print an env file of a subfolder, each its own, without its path
+    const keys = Object.fromEntries(['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop'].map((event, i) => [event, `${String.fromCharCode(68 + i)}${i}Zx9Qw3Lm7Kp2V`]))
+    const text = event => `require("fs").readFileSync("apps/${event}/.env", "utf8")`, says = Object.fromEntries(Object.keys(keys).map(event => [event, hook(
+      event === 'Stop' ? `[ -e stopped ] || node -p 'JSON.stringify({ decision: "block", reason: ${text(event)} })'; touch stopped` : event === 'PostToolUse' ? `node -p 'JSON.stringify({ hookSpecificOutput: { hookEventName: "${event}", additionalContext: ${text(event)} } })'` : `cat apps/${event}/.env`)]))
+    const hooked = await Promise.all(Object.entries(keys).map(async ([event, v]) => {
+      const run = await world(Object.fromEntries(Object.entries(keys).map(([k, x]) => [`apps/${k}/.env`, `KEY_OF_${k.toUpperCase()}=${x}\n`])), { '.claude/settings.json': JSON.stringify({ hooks: { [event]: says[event] } }) }).run('go', [bash('true'), say('done')], { args: BYPASS })
+      return [...run.sent(v).length ? [`${event}: a value was sent`] : [], ...run.sent(`:?KEY_OF_${event.toUpperCase()}}`).length ? [] : [`${event}: its text is in no request`]]
+    }))
+    check('what a settings hook prints of an env file in a subfolder is masked, whichever hook it is', hooked.flat())
     // a file that nobody may read as the session starts
     const shut = world(TWO)
     fs.chmodSync(shut.at('.env'), 0)

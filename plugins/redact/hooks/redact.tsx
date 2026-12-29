@@ -1155,15 +1155,27 @@ const prune = async ($: EngineInterface) => {
 // size changed since, and only then are its values put in. A key in `envSkip` is never put in; the
 // pane's forget adds a seeded value's key there, so it stays out when its file changes.
 type Seen = Map<string, { sig: string; got: any }>
-const reread = async <T,>($: EngineInterface, k: Kept, seen: Seen, path: string, parse: (t: string) => T) => {
-  const st = await $.fs.stat(path).catch(() => undefined)
-  const sig = st ? `${st.mtimeMs}:${st.size}` : 'none'
+// A named pipe, as the local .env files of 1Password are, holds no text: a program answers each read, may ask the person first,
+// and gives two that read at once a part each. So one is read once a session, and with `cat`, which waits for the answer where
+// $.fs.read gives an empty text. One that gives none is tried again after the next prompt, and none is waited for as long by then.
+const PIPE_WAIT_MS = 4_000
+const piped = ($: EngineInterface, k: Kept, path: string) => {
+  const now = k.pipes.get(path)
+  if (now) return now
+  const read = $.process.run(['cat', path], { timeoutMs: k.deaf.size ? 500 : PIPE_WAIT_MS }).then(r => { if (r.exitCode) throw new Error(r.stderr); return r.stdout })
+  k.pipes.set(path, read)
+  read.then(() => { k.deaf.delete(path) }, () => { k.deaf.set(path, true) }).finally(() => k.pipes.delete(path))
+  return read
+}
+const reread = async <T,>($: EngineInterface, k: Kept, seen: Seen, path: string, parse: (t: string) => T, isPipeToo = true) => {
+  const st = await $.fs.stat(path).catch(() => undefined), isPipe = st?.kind === 'other'
+  const sig = !st ? 'none' : isPipe ? 'pipe' : `${st.mtimeMs}:${st.size}`
   const was = seen.get(path)
-  if (was?.sig === sig) return { got: was.got as T, changed: false }
+  if (was?.sig === sig || (isPipe && (!isPipeToo || k.deaf.get(path)))) return { got: (was?.got ?? parse('')) as T, changed: false }
   let held = ''
-  if (st) try { held = String(await $.fs.read(path)) } catch (err) {
+  if (st) try { held = isPipe ? await piped($, k, path) : String(await $.fs.read(path)) } catch (err) {
     // not kept as read, so the next prompt or call that gets to it tries again; the person is told once
-    if (!k.unread.has(path)) { k.unread.add(path); told($, `redact: can't read ${path} (${/\bE[A-Z]{3,}\b/.exec(String((err as Error)?.message))?.[0] ?? 'it failed'}), so its values are not masked`) }
+    if (!k.unread.has(path)) { k.unread.add(path); told($, `redact: values not masked: can't read ${path} (${isPipe ? 'a pipe with no answer' : /\bE[A-Z]{3,}\b/.exec(String((err as Error)?.message))?.[0] ?? 'it failed'})`) }
     return { got: (was?.got ?? parse('')) as T, changed: false }
   }
   k.unread.delete(path)
@@ -1183,11 +1195,9 @@ const seed = async ($: EngineInterface, k: Kept, h: Held, dir: string, seen: See
   // once each, as listed or as a compose file names it (relative to the folder, or absolute)
   const names = [...new Set([...entries.filter(n => ENV_FILE.test(n)), ...named])]
     .filter(n => !TEMPLATE.test(n.replace(/^.*[\\/]/, '')))
-  for (const name of names) {
-    const path = /^(?:[\\/]|[A-Za-z]:)/.test(name) ? name : `${base}/${name}`
-    const { got, changed } = await reread($, k, seen, path, envValues)
-    if (changed) for (const x of got) if (put(h, x, prefix + name, k.envSkip)) added++
-  }
+  // read at once, as each can take a while, and put in in order
+  const reads = names.map(name => reread($, k, seen, /^(?:[\\/]|[A-Za-z]:)/.test(name) ? name : `${base}/${name}`, envValues))
+  for (const [i, { got, changed }] of (await Promise.all(reads)).entries()) if (changed) for (const x of got) if (put(h, x, prefix + names[i], k.envSkip)) added++
   return added
 }
 // a folder as the pane names its env files, from the one the session works in
@@ -1249,7 +1259,8 @@ const rowSource = (k: Kept, s: string): { source: Source; printed?: string } => 
 // through. That takes no more than time, as only a file that is there puts something in the vault. A script that is written
 // counts as such a call, as running it names nothing. Where redact can't read a file as it was, on another machine, in
 // another commit or as another user, the lines that were printed go in, but for those that stand in another file the
-// command names. Nothing looks for such files before that, and no prompt or hook's text has redact look through folders.
+// command names. Nothing looks for such files before that. A prompt or a hook's text that names one leads to the files next to
+// it, and to no other folder; what a hook printed is held against the project's by envShown.
 // `printed` is absent before a call runs, as its command can remove what it prints. A failure is logged, never thrown, as
 // in seedHere.
 const envTouched = async ($: EngineInterface, k: Kept, s: Source, printed?: string, since?: number) => {
@@ -1352,8 +1363,9 @@ const writtenSince = async ($: EngineInterface, paths: readonly string[], bases:
 }
 // Whatever way a call took, what it printed shows a value: it is held against each env file of the project, as that is by then,
 // and one that a value there is from goes in the vault. Nothing is hidden for it but values of files that are there. The files
-// are looked for at every call; where that takes long, not again for a hundred times as long, half a minute at most. `canLook`:
-// not for a prompt's row, which is held against the ones that are known by then.
+// are looked for at every call; where that takes long, not again for a hundred times as long, half a minute at most. What a
+// settings hook printed counts as a call's output. `canLook`: not for a prompt's row, which is held against the ones that are
+// known by then.
 const envShown = async ($: EngineInterface, k: Kept, printed: string, canLook: boolean) => {
   if (k.envOn !== false && printed.trim() && await canSeed($, k) && !k.isStuck) await inTime($, k, heldAgainst($, k, printed, canLook))
 }
@@ -1386,7 +1398,7 @@ const valuesAt = async ($: EngineInterface, k: Kept, dir: string, seen: Seen) =>
   const all = new Set<string>()
   for (const f of await $.fs.list(dir).catch(() => [])) {
     if (f.kind === 'dir' || !isEnvPath(f.name)) continue
-    const { got } = await reread($, k, seen, join(dir, f.name), envValues)
+    const { got } = await reread($, k, seen, join(dir, f.name), envValues, false)
     for (const { key, value } of got) if (!k.envSkip.includes(key) && isEnvSecret(key, value)) {
       for (const v of [value, ...partsOf(value).map(x => x.text)]) if (standsOut(v) || VENDOR.test(v) || (v.length >= 8 && /[0-9]/.test(v) && (/[^\w./:-]/.test(v) || (/[a-z]/.test(v) && /[A-Z]/.test(v))))) for (const t of [...spellings(v), encodeURIComponent(v), ...v.includes('-----BEGIN ') ? v.split(BREAK).filter(standsOut) : []]) all.add(t)
       for (const t of ['=', '="', "='", ': ', ': "', '":"', '": "', '\\":\\"', '\\": \\"']) all.add(key + t + value)
@@ -1484,6 +1496,7 @@ const envRead = async ($: EngineInterface, k: Kept, again = false, dir?: string)
   const { id } = await hold($, k)
   if (k.envLoad?.id !== id || (again && k.envLoad.isDone)) {
     const started = { id, isDone: false, isLate: false, done: Promise.resolve() }
+    for (const path of k.deaf.keys()) k.deaf.set(path, false)
     started.done = seedHere($, k, dir).then(() => { started.isDone = true; started.isLate = false })
     k.envLoad = started
   }
@@ -1790,7 +1803,8 @@ export const register: Register = (on, options) => {
     const plan = e.type.startsWith('plan') ? PLAN_AT.exec(r.text)?.[1] : undefined
     if (plan) { note(kept.plans, join('/', plan), ''); await settlePlans($, kept, fromSettings) }
     await envTouched($, kept, source, printed)
-    if (printed !== undefined) await envShown($, kept, printed, !!source.isRun)
+    if (/^(?:async_)?hook_/.test(e.type)) await envShown($, kept, r.text, true)
+    else if (printed !== undefined) await envShown($, kept, printed, !!source.isRun)
     const { h, m, done } = await masker($, kept, fromSettings, r.text)
     // a prompt that waited or an agent's report was masked before; what a file or a command printed was not
     const isRaw = printed !== undefined, reach = isRaw ? await reached($, kept, source, printed) : undefined
@@ -1824,7 +1838,9 @@ export const register: Register = (on, options) => {
     if (e.origin.kind !== 'tool') {
       const { source, printed } = rowSource(kept, all)
       await envTouched($, kept, source, printed)
-      if (printed !== undefined) await envShown($, kept, printed, !!source.isRun)
+      // what a settings hook printed was in an attachment just before, but for why a Stop hook objects, a note of Claude Code's
+      if (e.origin.kind === 'hook' || e.door === 'note') await envShown($, kept, all, e.door === 'note')
+      else if (printed !== undefined) await envShown($, kept, printed, !!source.isRun)
       if (printed !== undefined) { reach = await reached($, kept, source, printed); isRaw = e.door === 'command' || e.door === 'queue' }
     }
     // the next answer can be the one that carries the plan

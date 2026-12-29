@@ -416,13 +416,13 @@ const world = (on: any, entries: Record<string, unknown> = {}, given: Record<str
   on('env.get', (_$: any, e: any) => ({ value: e.name === 'HOME' ? '/h' : undefined }))
   on('fs.exists', (_$: any, e: any) => ({ value: files.has(e.path) }))
   // mtimes: a file's time, 0 (no time) unless a test sets one; reads: how often each path was read
-  const mtimes = new Map<string, number>(), reads = new Map<string, number>()
+  const mtimes = new Map<string, number>(), reads = new Map<string, number>(), kinds = new Map<string, string>()
   on('fs.read', async (_$: any, e: any) => { await ops.read?.(e.path); reads.set(e.path, (reads.get(e.path) ?? 0) + 1); if (!files.has(e.path)) throw new Error(`ENOENT ${e.path}`); return { value: files.get(e.path) } })
   on('fs.write', (_$: any, e: any) => { files.set(e.path, e.text); return { value: undefined } })
-  on('fs.stat', (_$: any, e: any) => ({ value: { kind: 'file', size: files.get(e.path)?.length ?? 0, mtimeMs: mtimes.get(e.path) ?? 0, isLink: e.path in links, realPath: links[e.path] ?? e.path } }))
+  on('fs.stat', (_$: any, e: any) => ({ value: { kind: kinds.get(e.path) ?? 'file', size: files.get(e.path)?.length ?? 0, mtimeMs: mtimes.get(e.path) ?? 0, isLink: e.path in links, realPath: links[e.path] ?? e.path } }))
   on('prompt.submit', (_$: any, e: any) => { last = e.text; return { text: e.text } })
   const entered = async ($: any, text: string) => { await $.prompt.submit({ text, origin: { kind: 'composer' } }); return last }
-  return { store, files, entered, mtimes, reads, clock, ops, session }
+  return { store, files, entered, mtimes, reads, kinds, clock, ops, session }
 }
 const DAY = 24 * 3600 * 1000
 // the rules file, a rules file of these rules, and the rules a file holds
@@ -2135,6 +2135,31 @@ for (const [name, call, shows] of [
   expect((store.get('vault:s1') as any).by[WEB]).toBe('apps/web/.env: WEB_SECRET')
 })
 
+for (const type of ['hook_success', 'hook_additional_context', 'async_hook_response', 'todo_reminder']) test(`what a settings hook prints is held against the project's env files too: ${type}`, async ($, on) => {
+  on('prompt.attachment', (_$: any, e: any) => ({ text: e.text }))
+  const { store } = await monorepo($, on), isHook = type !== 'todo_reminder'
+  expect(((await $.prompt.attachment({ type, text: `the hook says ${GH}`, origin: { kind: 'engine' } } as any)) as any).text).toBe(`the hook says ${isHook ? ph('WEB_SECRET', 2) : GH}`)
+  expect(Object.values((store.get('vault:s1') as any).ph).includes(GH)).toBe(isHook)
+})
+
+test('so is why a Stop hook objects, a row of its own', async ($, on) => {
+  const { row } = await monorepo($, on)
+  expect(await row(`Stop hook feedback:\n[lint]: ${GH}`, 'note')).toBe(`Stop hook feedback:\n[lint]: ${ph('WEB_SECRET', 2)}`)
+})
+
+test('an env file elsewhere that never answers holds up what a call printed once, and the person is told', async ($, on) => {
+  const toasts = toasted(on), { ops, clock, run } = await monorepo($, on)
+  let asked = 0
+  ops.read = async (path: string) => { if (path === '/p/apps/web/.env') { asked++; await new Promise(() => {}) } }
+  const first = run({ tool: 'Bash', command: 'npm test' }, 'ok')
+  for (let i = 0; !asked && i < 100; i++) await new Promise<void>(go => (globalThis as any).setTimeout(go, 5))
+  await clock.advance(5_000)
+  const inTime = (p: Promise<unknown>) => Promise.race([p, new Promise(go => (globalThis as any).setTimeout(() => go('waits'), 1500))])
+  expect(await inTime(first)).toBe('ok')
+  expect(await inTime(run({ tool: 'Bash', command: 'npm run lint' }, 'fine'))).toBe('fine')
+  expect(toasts.filter(t => t.includes('too long'))).toEqual(['redact: the env files take too long to read, so their values are not masked yet'])
+})
+
 test('an env file whose values nothing shows stays out of the vault, and one made or changed a moment ago is known', async ($, on) => {
   const { run, store, files } = await monorepo($, on), v = (n: number) => 'k3yQQQQQQ' + `abcdef${n}`, prints = (text: string) => run({ tool: 'Bash', command: 'sh show.sh' }, text)
   for (const text of ['all 12 tests pass', `id ${v(1)}`]) expect(await prints(text)).toBe(text)
@@ -2224,9 +2249,55 @@ test('an env file that does not read is told of, and tried again at the next pro
   ops.read = async (path: string) => { if (isShut && path === '/p/.env') throw new Error("EACCES: permission denied, open '/p/.env'") }
   await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
   await entered($, 'go')
-  expect(toasts).toEqual([expect.stringMatching(/^redact: can't read \/p\/\.env \(.*\), so its values are not masked$/)])
+  expect(toasts).toEqual([expect.stringMatching(/^redact: values not masked: can't read \/p\/\.env \(.*\)$/)])
   isShut = false
   expect(await entered($, `use ${ACME}`)).toBe(`use ${ph('A_KEY')}`)
+})
+
+// A named pipe, as the local .env files of 1Password are: `cat` waits for the program behind it.
+const pipe = (on: any, answers: () => string) => {
+  const runs: [string, number][] = []
+  on('process.run', async (_$: any, e: any) => { runs.push([e.argv.join(' '), e.init?.timeoutMs]); return { value: { exitCode: 0, stdout: answers(), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } as any })
+  return runs
+}
+test('an env file that is a named pipe is read with cat, once a session', async ($, on) => {
+  const { files, kinds, reads, mtimes, entered, session } = world(on, {}, { '/p/.env': '', '/p/.env.local': `B_KEY=${ANT}` }), runs = pipe(on, () => `A_KEY=${ACME}\n`)
+  kinds.set('/p/.env', 'other')
+  listed(on, files)
+  on('session.cwd', () => ({ value: '/p' }))
+  // its time changes as it is read
+  for (const [i, text] of ['use', 'and', 'then'].entries()) { mtimes.set('/p/.env', i + 1); expect(await entered($, `${text} ${ACME} ${ANT}`)).toBe(`${text} ${ph('A_KEY')} ${ph('B_KEY', 2)}`) }
+  expect([runs, reads.get('/p/.env')]).toEqual([[['cat /p/.env', 4000]], undefined])
+  session.id = 's2'
+  expect(await entered($, `use ${ACME}`)).toBe(`use ${ph('A_KEY')}`)
+  expect(runs).toHaveLength(2)
+})
+
+test('a pipe that gives no answer is told of once and tried again at the next prompt, and holds that up for less long', async ($, on) => {
+  const { files, kinds, entered } = world(on, {}, { '/p/.env': '', '/p/.env.local': `B_KEY=${ANT}`, ...BOTH }), toasts = toasted(on), row = rowOf(mock.session(on))
+  let isThere = false
+  const runs = pipe(on, () => { if (!isThere) throw new Error('$.process.run(cat) aborted: still running'); return `A_KEY=${ACME}\n` })
+  kinds.set('/p/.env', 'other')
+  listed(on, files)
+  on('session.cwd', () => ({ value: '/p' }))
+  // the others of the folder are in all the same
+  expect(await entered($, `use ${ACME} ${ANT}`)).toBe(`use ${ACME} ${ph('B_KEY')}`)
+  for (const uuid of ['u1', 'u2']) await row($, 'see .env', uuid)
+  expect(runs).toEqual([['cat /p/.env', 4000]])
+  expect(toasts.filter(t => t.includes('/p/.env'))).toEqual([`redact: values not masked: can't read /p/.env (a pipe with no answer)`])
+  await entered($, 'go on')
+  isThere = true
+  expect(await entered($, `use ${ACME}`)).toBe(`use ${ph('A_KEY', 2)}`)
+  expect(runs.slice(1)).toEqual([['cat /p/.env', 500], ['cat /p/.env', 500]])
+  expect(toasts.filter(t => t.includes("can't read"))).toHaveLength(1)
+})
+
+test('calls that get to a pipe at the same time share one read of it, as two would get a part each', async ($, on) => {
+  const runs = pipe(on, () => `WEB_SECRET=${GH}\n`), { kinds, run } = await monorepo($, on, { '/p/apps/web/.env': '' })
+  kinds.set('/p/apps/web/.env', 'other')
+  const all = await Promise.all([1, 2, 3].map(i => $.tool.call({ tool: 'Bash', command: `cat apps/web/.env # ${i}`, tool_use_id: `t${i}` } as any)))
+  expect([all.length, runs.map(r => r[0])]).toEqual([3, ['cat /p/apps/web/.env']])
+  expect(await run({ tool: 'Bash', command: 'npm test' }, `key ${GH}`)).toBe(`key ${ph('WEB_SECRET', 2)}`)
 })
 
 test("an env file that a search names is read by the path it prints, a blank in it or not", async ($, on) => {

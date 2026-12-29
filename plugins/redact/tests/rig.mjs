@@ -96,7 +96,9 @@ const put = (dir, files) => {
     fs.writeFileSync(path.join(dir, name), text)
   }
 }
-const under = dir => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter(f => f.isFile()).map(f => path.join(f.parentPath, f.name))
+// what `read` gives, or `other` where Claude Code has cleared a file of its own away by then
+const ifThere = (read, other) => { try { return read() } catch (e) { if (e.code === 'ENOENT') return other; throw e } }
+const under = dir => ifThere(() => fs.readdirSync(dir, { withFileTypes: true }), []).flatMap(f => { const at = path.join(dir, f.name); return f.isDirectory() ? under(at) : f.isFile() ? [at] : [] })
 
 let made = 0
 // A project of these files, by path, and a home of its own, or the home of another world.
@@ -119,6 +121,17 @@ export function world(files = {}, home = {}) {
     git,
     at: name => path.join(proj, name),
     text: name => fs.existsSync(path.join(proj, name)) ? fs.readFileSync(path.join(proj, name), 'utf8') : undefined,
+    // A named pipe, as the local .env files of 1Password are: a program gives each read its text, after `wait` seconds, or
+    // nothing ever where there is no text. The function it gives back stops that program.
+    pipe: (name, text, wait = 0.2) => {
+      const at = path.join(proj, name)
+      execFileSync('mkfifo', [at])
+      if (text === undefined) return () => {}
+      // A reader can be gone by the time the text comes, which must not end the program. And it needs a moment to see the end
+      // of the text: with the pipe open again at once, any reader waits for more.
+      const writer = spawn('bash', ['-c', `trap '' PIPE; while :; do { sleep "$1"; printf %s "$2"; } > "$3"; sleep 0.1; done`, '_', String(wait), text, at], { stdio: 'ignore', detached: true })
+      return () => { process.kill(-writer.pid) }
+    },
     // the plugin's store, every session's vault in it
     store: () => {
       const files = under(path.join(own, '.claude/plugins/store')).filter(f => path.basename(f).startsWith('redact_'))
@@ -129,13 +142,13 @@ export function world(files = {}, home = {}) {
     records: () => under(path.join(own, '.claude/projects')).filter(f => f.endsWith('.jsonl')).flatMap(f => fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l).toolUseResult)).filter(r => r && typeof r === 'object'),
     // the files under the home and the temp folder that hold a value, as it is or as JSON writes it
     left: value => [own, tmp].flatMap(under).filter(f => {
-      const t = fs.readFileSync(f, 'utf8')
+      const t = ifThere(() => fs.readFileSync(f, 'utf8'), '')
       return t.includes(value) || t.includes(JSON.stringify(value).slice(1, -1))
     }).map(f => path.relative(dir, f)),
 
     // One `claude -p`, in the project or in `cwd`. `host` answers its permission requests, as the desktop app, VS Code or an
-    // SDK app does.
-    async run(prompt, steps, { args = [], env = {}, sub = [], host, own, cwd = proj } = {}) {
+    // SDK app does, and can type the `next` prompts, each once the one before is answered.
+    async run(prompt, steps, { args = [], env = {}, sub = [], host, own, next = [], cwd = proj } = {}) {
       await take()
       const api = await standIn(steps, sub, own)
       const debug = path.join(dir, `debug-${randomUUID().slice(0, 8)}.log`)
@@ -145,13 +158,14 @@ export function world(files = {}, home = {}) {
       let err = ''
       child.stderr.on('data', d => { err += d })
       const tell = o => child.stdin.write(JSON.stringify(o) + '\n')
-      if (host) tell({ type: 'user', message: { role: 'user', content: prompt } })
+      const type = content => tell({ type: 'user', message: { role: 'user', content } }), left = [...next]
+      if (host) type(prompt)
       else child.stdin.end()
       readline.createInterface({ input: child.stdout }).on('line', line => {
         const d = JSON.parse(line)
         out.push(d)
         if (d.type === 'control_request') tell({ type: 'control_response', response: { subtype: 'success', request_id: d.request_id, response: host(d.request) } })
-        if (d.type === 'result' && host) child.stdin.end()
+        if (d.type === 'result' && host) left.length ? type(left.shift()) : child.stdin.end()
       })
       const code = await new Promise((done, fail) => child.on('close', done).on('error', fail)).finally(() => { api.close(); give() })
       const end = out.findLast(d => d.type === 'result')
