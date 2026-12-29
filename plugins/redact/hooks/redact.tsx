@@ -904,17 +904,18 @@ const otherVaults = async ($: EngineInterface, k: Kept): Promise<Others> => {
   for (const f of files) try { for (const [key, v] of Object.entries(JSON.parse(await $.fs.read(f.path)))) if (key.startsWith(VAULT) && key !== own) vaults.push(v) } catch {}
   // where the file did not read, this install's own
   if (!vaults.length) for (const key of await $.store.keys().catch(() => [])) if (key.startsWith(VAULT) && key !== own) vaults.push(await $.store.get(key).catch(() => undefined))
-  const labels = new Map<string, string>(), held = new Set<string>()
-  // a value however its quotes and backslashes are escaped
-  const bare = (s: string) => s.replace(/\\+/g, '')
+  const labels = new Map<string, string>(), values: string[] = []
   for (const v of vaults) for (const [p, x] of Object.entries(v?.ph ?? {})) {
     if (typeof x !== 'string') continue
     // a private key also by its lines, as they come back with line numbers
     for (const l of [x, ...x.includes('\n') ? x.split(/\r?\n/).filter(standsOut) : []]) if (!labels.has(l)) labels.set(l, labelOf(p))
-    for (const y of spellings(x)) held.add(bare(y))
+    values.push(x)
   }
   const all = [...labels.keys()], late = (make: () => Finder): Finder => { let made: Finder | undefined; return (s, swap) => (made ??= make())(s, swap) }
-  const isTheirs = (value: string, isCut: boolean) => { const v = bare(value); return held.has(v) || (isCut && v.length >= 4 && [...held].some(x => x.startsWith(v))) }
+  // a value however its quotes and backslashes are escaped
+  const bare = (s: string) => s.replace(/\\+/g, '')
+  let held: Set<string> | undefined
+  const isTheirs = (value: string, isCut: boolean) => { held ??= new Set(values.flatMap(x => spellings(x).map(bare))); const v = bare(value); return held.has(v) || (isCut && v.length >= 4 && [...held].some(x => x.startsWith(v))) }
   return k.others = { sig, near: late(() => finder(all.filter(standsOut))), named: late(() => finder(all)), labels, isTheirs }
 }
 // A command as it stands to the folder it runs in: `$(pwd)` and the repository's top written out, and every path it names.

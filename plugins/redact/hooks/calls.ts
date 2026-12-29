@@ -20,6 +20,7 @@ const holds = (folder: string, path: string) => path === folder || path.startsWi
 export const openAt = (path: string) => path.search(/[*?[{$`]/)
 // the folder a path is in, as far as it says
 export const folderOf = (path: string) => { const at = openAt(path); return parent(at < 0 ? path : path.slice(0, at)) }
+
 // ---- The words of a shell command
 
 // an escaped character or joined lines, a quoted text, blanks, what ends a command, redirects, or plain characters
@@ -175,8 +176,9 @@ const SILENT = /^(?:test|\[|\[\[|ls|ll|la|stat|echo|printf|touch|rm|rmdir|cp|mv|
 const HERE = /^(?:cat|tac|nl|head|tail|less|more|bat|batcat|sed|g?awk|mawk|cut|sort|uniq|tr|paste|column|fold|fmt|rev|[ezf]?grep|rg|ag|ack|strings|xxd|hexdump|od|diff|colordiff|delta|jq|yq|tee|find|fd|fdfind)$/
 const AWAY = /^(?:git|hg|svn|ssh|sshpass|mosh|scp|sftp|rsync|docker|docker-compose|podman|nerdctl|kubectl|oc|helm|vagrant|multipass|lxc|wsl(?:\.exe)?|adb|sops|gpg2?|age|rage|openssl|ansible(?:-vault)?|dotenvx|op|vault|doppler|heroku|vercel|netlify|fly(?:ctl)?|railway|aws|gcloud|gsutil|az|gh|glab|curl|wget|https?|xh|rclone|tar|bsdtar|unzip|7z|zcat|gunzip)$/
 const GIT_PRINTS = /^(?:show|diff|log|stash|blame|annotate|cat-file|grep|whatchanged)$/
-// those whose first word that is no option is a pattern or a program, not a file
+// those whose first word that is no option, or what one takes, is a pattern or a program, not a file
 const SEARCH = /^(?:[ezf]?grep|rg|ag|ack|sed|g?awk|mawk|jq|yq)$/
+const TAKES = /^(?:-[ABCgmtTFv]|--(?:include|exclude|exclude-dir|glob|iglob|type|context|after-context|before-context|max-count|arg|argjson))$/
 // The env files a command may print. `away`: from where redact can't read them, or as they were while git had other files in
 // place. `here`: as files of this machine, by a path or by a name that is searched for to print what it finds. `other`: by a
 // program redact does not know. One that is only checked, or searched for in other files, is none of these. `isBuilt`: code
@@ -196,7 +198,7 @@ export const printedBy = (command: string, vars: Values = new Map()) => {
       // what git grep looks for is no file
       if (args.includes('grep')) from = args.includes('--') ? args.slice(args.indexOf('--')) : []
     } else if (SEARCH.test(name) && !passesOn) {
-      const at = args.findIndex(a => !a.startsWith('-')), isGiven = args.some(a => /^(?:-[A-Za-z]*[ef]|--(?:regexp|file|expression)(?:=.*)?)$/.test(a))
+      const at = args.findIndex((a, i) => !a.startsWith('-') && !TAKES.test(args[i - 1] ?? '')), isGiven = args.some(a => /^(?:-[A-Za-z]*[ef]|--(?:regexp|file|expression)(?:=.*)?)$/.test(a))
       from = isGiven ? args.filter((_, i) => !/^-[A-Za-z]*[ef]$/.test(args[i - 1] ?? '')) : args.filter((_, i) => i !== at)
     }
     for (const p of from.flatMap(a => envPathsIn(a, vars))) {

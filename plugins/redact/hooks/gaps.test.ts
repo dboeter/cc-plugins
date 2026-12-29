@@ -222,15 +222,16 @@ test("a value a rule of this session masks gets that rule's placeholder near the
   expect(await run('cat ~/.claude/other.json', `key: ${PW}`)).toBe(`key: ${ph('RULED')}`)
 })
 test('a store with tens of thousands of values holds up no search near it', async ($: any, on) => {
-  const many = Array.from({ length: 40_000 }, (_, i) => `user${i}` + '@example.com'), limit = 8000 // the machine may be busy
-  const { run } = beside($, on, { 'vault:big': { at: 39 * DAY, n: many.length, ph: Object.fromEntries(many.map((v, i) => [ph('EMAIL').replace('_1', `_${i + 1}`), v])) } })
+  const many = Array.from({ length: 30_000 }, (_, i) => `user${i}` + '@example.com'), limit = 2500 // the machine may be busy
+  const big = { 'vault:big': { at: 39 * DAY, n: many.length, ph: Object.fromEntries(many.map((v, i) => [ph('EMAIL').replace('_1', `_${i + 1}`), v])) } }
+  const { run } = beside($, on, {}, { '/h/.claude/plugins/store/redact_dboeter-1.json': JSON.stringify(big) })
   const text = `CLAUDE.md:3: use pnpm\n${'some text of a file, with users and words in it\n'.repeat(5000)}`
   for (const command of ['grep -rl pnpm ~/.claude', 'cat ~/.claude/CLAUDE.md']) {
     const t = Date.now()
     expect(await run(command, text) === text).toBe(true)
     expect([command, Date.now() - t < limit]).toEqual([command, true])
   }
-  expect(await run('grep -rhoE x ~/.claude', many[39_999]!)).toBe(ph('EMAIL'))
+  expect(await run('grep -rhoE x ~/.claude', many[29_999]!)).toBe(ph('EMAIL'))
   // a list of them is no file of this session's
   expect((await run('grep -rhoE x ~/.claude', many.slice(0, 300).join('\n'))).split(OUT).length - 1).toBe(100)
 })

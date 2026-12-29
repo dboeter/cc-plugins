@@ -1835,7 +1835,7 @@ test('text that only mentions an env file keeps its own lines', async ($, on) =>
   // lines of files the call prints beside one, which stand in those files
   const deploy = `STATE_KEY=prod/terraform.tfstate\nSECRET_KEY=os.environ["SECRET_KEY"]\nAPI_TOKEN=${T}`
   files.set('/p/deploy.sh', deploy); files.set('/p/src/a.sh', deploy)
-  for (const command of ['git log --oneline -3 -- .env.prod; cat deploy.sh', 'git diff --stat -- .env.prod; cat src/*.sh', 'rsync --exclude .env.prod a b; cat deploy.sh', 'docker compose --env-file .env.prod ps; cat deploy.sh', 'cat .env.prod 2>/dev/null; cat deploy.sh', 'grep -rhn -A3 "\\.env" src']) await same(command, deploy)
+  for (const command of ['git log --oneline -3 -- .env.prod; cat deploy.sh', 'git diff --stat -- .env.prod; cat src/*.sh', 'rsync --exclude .env.prod a b; cat deploy.sh', 'docker compose --env-file .env.prod ps; cat deploy.sh', 'cat .env.prod 2>/dev/null; cat deploy.sh', 'grep -rhn -A3 "\\.env" src', 'grep -rhn -A 3 "\\.env" src', `rg -IN -g '*.sh' -C 3 '\\.env' src`, `grep -rh --include '*.sh' -e '\\.env' src`]) await same(command, deploy)
   for (const [command, text] of [
     ['grep -r TOKEN apps/web/.env deploy.sh', `deploy.sh:3:DEPLOY_TOKEN=${T}`], ['head apps/web/.env deploy.sh', `==> deploy.sh <==\nDEPLOY_TOKEN=${T}`]] as const) await same(command, text)
   expect(await run({ tool: 'Agent', prompt: 'read apps/web/.env' }, `the script has\nDEPLOY_TOKEN=${T}`)).toBe(`the script has\nDEPLOY_TOKEN=${T}`)
