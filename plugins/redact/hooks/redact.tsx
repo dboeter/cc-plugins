@@ -1,6 +1,6 @@
 import type { AgentInfo, EngineInterface, Register, ToolCallResult } from 'claude-code'
 import { basesOf, envPathsIn, envPathsPrinted, filesPrinted, fitsGlob, folderOf, isDotted, isEnvPath, join, looksThrough, mayBeEnv, openAt, parent, pathsIn, placed, printedBy, printedValues, reachOf, readings, savedIds, savesOutput, type Reach, type Values } from './calls'
-import { COMPOSE, ENV_FILE, TEMPLATE, composeEnvFiles, envValues, isEnvSecret, urlParts } from './env'
+import { COMPOSE, ENV_FILE, TEMPLATE, composeEnvFiles, envValues, isEnvSecret, partsOf } from './env'
 import { THEIRS, finder, holdsEntry, spellings, withhold, type Finder } from './others'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, baseOf, holdsPh, labelOf, numberOf, token } from './placeholder'
 import { canMiss } from './repeats'
@@ -200,8 +200,9 @@ const swap = (part: string, h: Held, x: Pattern) => {
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')
 const anyCase = (src: string) => src.replace(/[A-Za-z]/g, c => `[${c.toLowerCase()}${c.toUpperCase()}]`)
 // a character JSON or a shell may write otherwise: as it is, behind backslashes (JSON within JSON
-// doubles them), as \u00xx, or a ' as the '\'' that ends and reopens single quotes
-const BENDS = /(\\+|["'\/&<>+=`$\t]|[^\x00-\x7f])/
+// doubles them, `printf %q` puts one before each that means something to bash), as \u00xx, or a ' as
+// the '\'' that ends and reopens single quotes
+const BENDS = /(\\+|["'\/&<>+=`$\t !#()*,;?[\]^{|}~]|[^\x00-\x7f])/
 const bend = (s: string, src: (t: string) => string) => s.split(BENDS).map((t, i) => {
   if (i % 2 === 0) return src(t)
   if (t[0] === '\\') return `\\\\{${t.length},${8 * t.length}}`
@@ -213,18 +214,27 @@ const unbend = (s: string) => s.replace(/'\\+''/g, "'").replace(/\\+u([0-9a-fA-F
 // a line break, or one written as `\n`
 const BREAK = /\r?\n|(?:\\r)?\\n/
 // a colour code, as it is or as JSON writes it
-const COLOR = '(?:\\x1b|\\\\{1,8}(?:u001[bB]|x1[bB]|033|e))\\[[\\d;]{0,20}[mK]'
-const LINE_GAP = `(?:${COLOR}){0,4}\\r?\\n(?:[^\\n]{0,79}?(?:[^\\w\\n]|${COLOR}))?`
+const COLOR = '(?:\\x1b|\\\\{1,8}(?:u001[bB]|x1[bB]|033|e))\\[[\\d;]{0,60}[mK]'
+const CODES = new RegExp(COLOR, 'g')
+// Before the break, what a program puts there that quotes each line: the `\n` too, the quote and what
+// joins two strings (Node's `\n' +`, Python's `\n'`, a list's `",`). YAML has a blank line for one.
+const LINE_GAP = `(?:${COLOR}){0,4}(?:\\\\{1,8}(?:r\\\\{1,8})?n)?["'\`]?[ \\t]{0,3}[+.,&\\\\]?(?:${COLOR}){0,4}(?:\\r?\\n){1,2}(?:[^\\n]{0,79}?(?:[^\\w\\n]|${COLOR}))?`
 // in a JSON string an indent after the `\n` is a part of the text, not how a tool showed it
 const BENT_GAP = `${LINE_GAP}|(?:${COLOR}){0,4}\\\\{1,8}(?:r\\\\{1,8})?n(?:(?:[^\\\\\\n]|\\\\{1,8}t|${COLOR}){0,79}?(?:[^\\w\\\\\\n]|\\\\{1,8}t|${COLOR}))?`
-// Each character a URL can't hold as it is, or percent-encoded in either case: how much is encoded
-// differs (`!` and `/` by some), and a form writes a blank as `+`.
-const URL_PLAIN = /([^A-Za-z0-9_.~-])/u
+// Each character but a letter or a digit as it is, or percent-encoded in either case, once or more
+// (a URL in a URL): how much is encoded differs (`!`, `/` and `~` by some), and a form writes a blank
+// as `+`.
+const URL_PLAIN = /([^A-Za-z0-9])/u
 const percent = (s: string, src: (t: string) => string) => s.split(URL_PLAIN).map((t, i) => {
   if (i % 2 === 0) return src(t)
-  try { return `(?:${escape(t)}|${anyCase(encodeURIComponent(t).replace(/^[^%]$/, c => `%${c.charCodeAt(0).toString(16)}`))}${t === ' ' ? '|\\+' : ''})` } catch { return escape(t) } // a lone surrogate throws
+  try { return `(?:${escape(t)}|${anyCase(encodeURIComponent(t).replace(/^[^%]$/, c => `%${c.charCodeAt(0).toString(16)}`)).replaceAll('%', '%(?:25){0,3}')}${t === ' ' ? '|\\+' : ''})` } catch { return escape(t) } // a lone surrogate throws
 }).join('')
-const unpercent = (s: string) => { try { return decodeURIComponent(s).replace(/\+/g, ' ') } catch { return s.replace(/\+/g, ' ') } }
+// a text with all of that undone, the same for a value that holds a `%40` of its own and any way it is encoded again
+const unpercent = (s: string) => {
+  let was, now = s
+  try { do { was = now; now = decodeURIComponent(was) } while (now !== was && now.includes('%')) } catch {}
+  return now.replace(/\+/g, ' ')
+}
 const knownOf = (h: Held) => {
   if (h.known !== undefined) return h.known
   if (!h.byValue.size) return h.known = null
@@ -234,7 +244,7 @@ const knownOf = (h: Held) => {
   const alt = new Map<string, string>(), multi: Known['multi'] = [], enc: Known['enc'] = new Map(), bent: Known['bent'] = new Map()
   for (const [v, p] of h.byValue) {
     const ci = caseless(h, v, p)
-    const src = (t: string) => ci ? anyCase(escape(t)) : escape(t)
+    const src = (t: string) => (ci ? anyCase(escape(t)) : escape(t)).replaceAll(' ', '[ +]')
     const isOut = standsOut(v), isBent = BENDS.test(v), full = isBent ? bend(v, src) : src(v)
     const lines = v.split(BREAK), breaks = v.match(new RegExp(BREAK, 'g')) ?? []
     while (lines.length > 2 && !lines.at(-1)) lines.pop()
@@ -268,7 +278,8 @@ const knownOf = (h: Held) => {
 const carries = (h: Held, v: unknown) => {
   const known = knownOf(h)
   let found = false
-  if (known) deep(v, s => { found ||= s.split(PH_SPLIT).some((part, i) => i % 2 === 0 && part.search(knownIn(known, part)) >= 0); return s })
+  const has = (s: string) => s.split(PH_SPLIT).some((part, i) => i % 2 === 0 && part.search(knownIn(known!, part)) >= 0)
+  if (known) deep(v, s => { found ||= has(s) || (s.search(CODES) >= 0 && has(s.replace(CODES, ''))); return s })
   return found
 }
 const TOO_MANY = 'this session holds more values than redact can look for. Forget some in /redact, or start a new session'
@@ -312,6 +323,14 @@ const between = (s: string, f: (part: string) => string) => s.split(PH_SPLIT).ma
 // vault does not hold (a doc naming the format) reads escaped, so writing it back gives the
 // literal. Masking twice is masking once.
 export const mask = (s: string, h: Held, patterns: readonly Pattern[]) => {
+  const out = maskPlain(s, h, patterns)
+  if (s.search(CODES) < 0) return out
+  // Colour codes within a value, as `grep --color` puts them around what it found, or right before one keep it from being
+  // found. Where that happened, the text goes without them.
+  const bare = out.replace(CODES, '')
+  return maskPlain(bare, h, patterns) === bare ? out : maskPlain(s.replace(CODES, ''), h, patterns)
+}
+const maskPlain = (s: string, h: Held, patterns: readonly Pattern[]) => {
   const ruled = patterns.reduce((acc, x) => between(acc, part => swap(part, h, x)), s)
   if (!holdsPh(ruled) && !h.byValue.size) return ruled
   const known = h.byValue.size ? knownOf(h) : null
@@ -1034,7 +1053,7 @@ const put = (h: Held, { key, value }: { key: string; value: string }, file: stri
   if (skip.includes(key) || !isEnvSecret(key, value)) return false
   const upper = key.toUpperCase().replace(/[.-]/g, '_'), label = LABEL.test(upper) ? upper : 'ENV', by = `${file}: ${key}`
   const isNew = !h.byValue.has(value)
-  for (const { text, suffix } of [{ text: value, suffix: '' }, ...urlParts(value).filter(x => isEnvSecret(key + x.suffix, x.text))]) {
+  for (const { text, suffix } of [{ text: value, suffix: '' }, ...partsOf(value).filter(x => isEnvSecret(key + x.suffix, x.text))]) {
     const had = h.byValue.has(text)
     const p = mint(h, text, label + suffix, by)
     // a new variant keeps its base's `by`, so the key it came from is kept by being new

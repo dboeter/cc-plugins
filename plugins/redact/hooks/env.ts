@@ -187,16 +187,34 @@ export const isEnvSecret = (key: string, value: string) => {
 }
 export const envValues = (text: string) => text.split(/\r?\n/).flatMap(l => lineValues(l).filter(x => x.value))
 // The password in a URL, whatever parts its scheme has (`jdbc:mysql://`), in a DSN without one, or as
-// Oracle writes it (`jdbc:oracle:thin:user/password@…`).
-const CREDENTIALS = /^(?!mailto:)(?:(?:[a-z][a-z0-9+.-]*:)+\/\/)?[^\s\/?#:@]*:([^\s\/?#]+)@|^jdbc:oracle:\w+:[^\s\/@]+\/([^\s@]+)@/i
-// What a URL holds that is secret on its own, and comes back without the rest of it: the password in it (or in a DSN without
-// a scheme), one under a query parameter whose name says so, each as an app would print it, and the URL without its query.
-export const urlParts = (v: string): { text: string; suffix: string }[] => {
+// Oracle writes it (`jdbc:oracle:thin:user/password@…`). The user can be an email address, and the
+// password can hold a `/`, `?` or `#` that should have been encoded; a port and a path are none.
+const CREDENTIALS = /^jdbc:oracle:\w+:[^\s\/@]+\/([^\s@]+)@|^(?:[a-z][a-z0-9+.-]*:)+\/\/(?!git@)[^\s\/?#:]*:(?!\d{1,5}[\/?#])([^\s\/?#]+|[^\s@]+)@|^(?!mailto:|git@)[^\s\/?#:]*:([^\s\/?#]+)@/i
+const URLS = /(?:[a-z][a-z0-9+.-]*:)+\/\/[^\s,;"'<>|]+/gi
+// What an env value holds that is secret on its own and comes back without the rest of it, each with an ending for its label:
+// of each URL in it (or a DSN without a scheme) the password, one under a query parameter whose name says so, both as an app
+// would print them, and the URL without its query; the private key in it; and in JSON, as a service account's, what stands
+// under a name that says secret.
+export const partsOf = (v: string): { text: string; suffix: string }[] => {
   const plain = (s: string) => { try { return decodeURIComponent(s) } catch { return s } }
-  const own = CREDENTIALS.exec(v)?.slice(1).find(Boolean)
-  const asked = [...v.matchAll(/[?&;]([\w.-]*(?:password|passwd|pwd|secret|token|api_?key))=([^\s&;#]+)/gi)]
-  const bare = /^[^?#]+(?=[?#])/.exec(v)?.[0]
-  return [...own ? [['PASSWORD', own]] : [], ...asked.map(m => [m[1]!.toUpperCase().replace(/[.-]/g, '_'), m[2]!])]
-    .flatMap(([name, x]) => [...new Set([plain(x!), x!])].map(text => ({ text, suffix: `_${name}` })))
-    .concat(own && bare ? [{ text: bare, suffix: '' }] : [])
+  const label = (s: string) => `_${s.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}`
+  const urls = v.match(URLS) ?? [], parts: { text: string; suffix: string }[] = []
+  for (const url of urls.length > 1 ? urls : [v]) {
+    const m = CREDENTIALS.exec(url), own = m?.slice(1).find(Boolean)
+    const asked = [...url.matchAll(/[?&;]([\w.-]*(?:password|passwd|pwd|secret|token|api_?key))=([^\s&;#]+)/gi)]
+    for (const [name, x] of [...own ? [['PASSWORD', own]] : [], ...asked.map(a => [a[1]!, a[2]!])]) for (const text of new Set([plain(x!), x!])) parts.push({ text, suffix: label(name!) })
+    const at = m?.[0].length ?? 0, bare = url.slice(0, at) + url.slice(at).replace(/[?#].*$/s, '')
+    if (own && (bare !== url || urls.length > 1)) parts.push({ text: bare, suffix: '' })
+  }
+  const key = /-----BEGIN [A-Z0-9 ]+-----[\s\S]+?-----END [A-Z0-9 ]+-----/.exec(v)?.[0]
+  if (key && v.trim().length > key.length + 4) parts.push({ text: key, suffix: '_PRIVATE_KEY' })
+  if (/^\s*[{[]/.test(v)) try {
+    const walk = (x: unknown, name: string) => {
+      if (parts.length > 100) return
+      if (typeof x === 'string') { if (name && isEnvSecret(name, x)) parts.push({ text: x, suffix: label(name) }) }
+      else if (x && typeof x === 'object') for (const [k, y] of Object.entries(x)) walk(y, Array.isArray(x) ? name : k)
+    }
+    walk(JSON.parse(v), '')
+  } catch {}
+  return parts
 }

@@ -7,12 +7,14 @@ const BODY = ['MIIabcd1234efgh5678ijkl', 'QRSTuvwx9012yzab3456cdef']
 const PEM = ['-----BEGIN PRIVATE' + ' KEY-----', ...BODY, '-----END PRIVATE' + ' KEY-----']
 const SLASHED = 'kJ8/sTq2+Lm9/Xw3Rt=='
 const QUOTED = 'Pa$$w0rd`x`"q7'
+const QUEUE_URL = 'amqp://app:Kd3%40Vn8Zb5@mq.internal:5672/'
 
 export const ENV = `DB_PASSWORD=${PW}
 DATABASE_URL=${DB_URL}
 SIGNING_KEY="${PEM.join('\\n')}\\n"
 QUOTED_PASSWORD='${QUOTED}'
 APP_KEY=base64:${SLASHED}
+QUEUE_URL=${QUEUE_URL}
 `
 
 // `raw` must not reach Claude. Where it still does, `gap` names what describes that: a Roadbook ticket or a file here.
@@ -37,6 +39,11 @@ export const SHAPES: Shape[] = [
   { name: 'as a private key with line numbers', raw: BODY[1]!, text: PEM.map((l, i) => `${i + 1}\t${l}`).join('\n') },
   { name: 'as a private key after other text in a JSON string', raw: BODY[0]!, text: JSON.stringify({ msg: `signing key loaded\n${PEM.join('\n')}\n` }) },
   { name: 'as a private key in a coloured diff', raw: BODY[1]!, text: PEM.map(l => `\u001b[32m+\u001b[m\u001b[32m${l}\u001b[m`).join('\n') },
+  { name: 'as a private key that Node prints', raw: BODY[1]!, text: `{\n  key: '${PEM.map(l => `${l}\\n'`).join(" +\n    '")}\n}` },
+  { name: "as a private key that Python's pprint prints", raw: BODY[1]!, text: `{'key': '${PEM.map(l => `${l}\\n'`).join("\n        '")}}` },
+  { name: 'as a private key in YAML that PyYAML writes', raw: BODY[1]!, text: `key: '${PEM.join('\n\n  ')}\n\n  '` },
+  { name: 'with a part of it marked, as grep --color does', raw: PW.slice(6), text: `password is ${PW.slice(0, 3)}\u001b[01;31m\u001b[K${PW.slice(3, 6)}\u001b[m\u001b[K${PW.slice(6)}` },
+  { name: 'with a %40 of its own, encoded once more', raw: 'Vn8Zb5', text: `GET /connect?url=${encodeURIComponent(QUEUE_URL)}` },
   { name: 'as a private key in JSON that PHP writes', raw: BODY[1]!, text: JSON.stringify({ key: PEM.join('\n') + '\n' }).replaceAll('/', '\\/') },
   { name: 'as the password of its URL alone', raw: URL_PW, text: `FATAL: password authentication failed, tried "${URL_PW}"` },
   { name: 'in the URL without its query', raw: URL_PW, text: `connecting to ${DB_URL.split('?')[0]}` },

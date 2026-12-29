@@ -1,5 +1,5 @@
 import { test, expect, mock } from 'claude-code/testing'
-import { composeEnvFiles, envValues, isEnvSecret } from './env'
+import { composeEnvFiles, envValues, isEnvSecret, partsOf } from './env'
 import { COMPACT_NOTE, PLACEHOLDER_GUIDE, SUBAGENT_NOTE, fresh, mask, migrate, restore } from './redact'
 import { EXAMPLES } from './rules'
 import { asText, expands, filledIn, withVars } from './shell'
@@ -136,6 +136,14 @@ test('a held value is masked however much of it is percent-encoded, in either ca
     expect([s, masked]).toEqual([s, expect.stringMatching(/^\?x=\$\{REDACT_1[b-z]:\?SECRET\}&y=1$/)])
     expect(restore(masked, h)).toBe(`?x=${s}&y=1`)
   }
+  // as URLSearchParams writes it, a `~` encoded and a blank as `+`, with no `%` in the text too
+  for (const [value, s] of [['a~b c!d9*x', 'a%7Eb+c%21d9*x'], ['my long secret 9x', 'my+long+secret+9x'], ['p%40ssw0rd12x', 'p%2540ssw0rd12x'], ['p%40ss/w0rd12x', 'p%40ss%2Fw0rd12x'], ['p%40ss/w0rd12x', 'p%252540ss%252Fw0rd12x'], ['a/b=c9d8e7f6', 'a%252Fb%253Dc9d8e7f6']] as const) {
+    const w = fresh()
+    mask(`PASS=${value};`, w, [pat('(?<=PASS=)[^;]+')])
+    const masked = mask(`?x=${s}&y=1`, w, [])
+    expect([s, masked]).toEqual([s, `?x=${ph('SECRET', '1b')}&y=1`])
+    expect(restore(masked, w)).toBe(`?x=${s}&y=1`)
+  }
   const w = fresh()
   mask('PASS=100%sure-9x', w, [pat('(?<=PASS=)\\S+')])
   expect(mask('100%sure-9x 100%25sure-9x', w, [])).toBe(`${ph('SECRET')} ${ph('SECRET', '1b')}`)
@@ -160,6 +168,21 @@ test('a held value comes back as JSON or a shell escapes it, and masks as a vari
   mask('PASS=ab\\\\cd-12ef', w, [pat('(?<=PASS=)\\S+')])
   expect(mask(JSON.stringify('ab\\\\cd-12ef'), w, [])).toBe(`"${ph('SECRET', '1b')}"`)
   expect(mask('ab\\cd-12ef', w, [])).toBe('ab\\cd-12ef')
+  // as bash's printf %q writes it
+  const q = fresh()
+  mask('PASS=Zx9!Qw(3)*Lm;7 K#p2[V]{b}~5^N|x?\n', q, [pat('(?<=PASS=).+')])
+  expect(mask('export X=Zx9\\!Qw\\(3\\)\\*Lm\\;7\\ K#p2\\[V\\]\\{b\\}~5\\^N\\|x\\?', q, [])).toBe(`export X=${ph('SECRET', '1b')}`)
+})
+
+test('colour codes within a value or right before it hide it from no rule', () => {
+  const on = '\u001b[1;31m\u001b[K', off = '\u001b[m\u001b[K', long = '\u001b[38;2;120;200;255;48;2;10;20;30m', v = 'Zx9Qw3Lm7Kp2Vb5N'
+  const h = fresh()
+  mask(`PASS=${v}`, h, [pat('(?<=PASS=)\\S+')])
+  // `grep --color` marks the part it was asked for
+  for (const s of [`pw ${on}Zx9${off}Qw3Lm7Kp2Vb5N`, `pw Zx9${on}Qw3${off}Lm7Kp2Vb5N`, JSON.stringify(`pw Zx9${on}Qw3${off}Lm7Kp2Vb5N`)]) expect([s, mask(s, h, []).replace(/"/g, '')]).toEqual([s, `pw ${ph('SECRET')}`])
+  for (const s of [`key ${on}${GH}${off}`, JSON.stringify(`key \u001b[32m${GH}\u001b[0m`), `key ${long}${GH}`]) expect([s, m1(s).includes('ghp_')]).toEqual([s, false])
+  // a text with nothing to hide keeps its colours
+  for (const s of [`${on}ok${off} \u001b[32mdone\u001b[0m`, `pw ${v.slice(0, 5)}${on}x${off}`]) expect(mask(s, h, EX)).toBe(s)
 })
 
 test('a private key an env file keeps on one line is masked over several, and restore gives it back as it stood', () => {
@@ -186,6 +209,10 @@ test('a private key an env file keeps on one line is masked over several, and re
     // in a JSON string the indent is the text's own, so it comes back too
     if (text.startsWith('{"')) expect(restore(masked, h)).toBe(text)
   }
+  // each line in quotes, as Node, Python's pprint, a list and YAML print it
+  const [first, ...rest] = lines, node = `{\n  key: '${first}\\n' +\n${rest.map(l => `    '${l}\\n'`).join(' +\n')}\n}`, python = `{'key': '${first}\\n'\n${rest.map(l => `        '${l}\\n'`).join('\n')}}`
+  for (const text of [node, python, JSON.stringify(lines, null, 2), `[\n${lines.map(l => `  '${l}',`).join('\n')}\n]`, `key: '${first}\n\n${rest.map(l => `  ${l}`).join('\n\n')}\n\n  '`, `key: |\n${lines.map(l => `  ${l}`).join('\n')}`, lines.map(l => `echo "${l}" \\`).join('\n')])
+    expect([text.slice(0, 40), lines.filter(l => mask(text, h, []).includes(l))]).toEqual([text.slice(0, 40), []])
   // the \\n of a path is no line break
   const p = fresh()
   mask('DIR=C:\\new\\nice1', p, [pat('(?<=DIR=)\\S+')])
@@ -2267,6 +2294,15 @@ test('a seeded URL puts its password and the URL without its query in the vault 
   const PW = 'Hq7Rt2Wn' + '9Yc4', AT = 'p' + 'w@9Yc4zz', TOK = 'k3y9x2q7' + 'abcd'
   const env = [`DATABASE_URL=postgres://app:${PW}@db.internal:5432/app?sslmode=require`, `REDIS_URL=redis://:${encodeURIComponent(AT)}@cache:6379/0`, `API_URL=https://api.example.com/v1?api_key=${TOK}&page=2`, `MYSQL_DSN=app:${PW}x@tcp(db:3306)/app`,
     `JDBC_URL=jdbc:mysql://app:${PW}j@db/app?useSSL=false`, `ORACLE_URL=jdbc:oracle:thin:app/${PW}o@//db:1521/x`]
+  // an R2DBC URL, an email address as the user, characters that should have been encoded, two in one, a service account's JSON
+  const key = ['-----BEGIN PRIV' + 'ATE KEY-----', 'MIIabcd1234efgh5678ijkl', '-----END PRIV' + 'ATE KEY-----'].join('\n')
+  for (const [v, ...parts] of [
+    [`r2dbc:postgresql://app:${PW}@db/app?schema=x`, PW, `r2dbc:postgresql://app:${PW}@db/app`], [`smtp://ops@example.com:${PW}@smtp.example.com:587`, PW], ['smtp://ops@example.com:blue-horse-9@smtp.example.com', 'blue-horse-9'], [`smtp://ops%40example.com:${PW}@smtp.example.com`, PW],
+    ['postgres://app:Hq7/Rt2Wn9@db/app?x=1', 'Hq7/Rt2Wn9', 'postgres://app:Hq7/Rt2Wn9@db/app'], ['postgres://app:Hq7?Rt2#Wn9@db/app?x=1', 'Hq7?Rt2#Wn9', 'postgres://app:Hq7?Rt2#Wn9@db/app'], [`postgres://a:${PW}@h1/db,postgres://b:${PW}x@h2/db`, PW, `${PW}x`],
+    [JSON.stringify({ type: 'service_account', private_key: `${key}\n`, nested: { dbPassword: 'blue-horse-9', name: 'plain-name-2' } }), `${key}\n`, 'blue-horse-9'],
+  ] as [string, ...string[]][]) expect([v, isEnvSecret('X', v), parts.filter(p => !partsOf(v).some(x => x.text === p))]).toEqual([v, true, []])
+  // no password in these
+  for (const v of ['https://example.com:8080/path/@user', 'https://example.com:443/@user?x=1', 'git@github.com:org/repo@v1', 'git+ssh://git@github.com:org/repo.git@main', '{"name": "plain-name-2", "port": 5432}', '{not json']) expect([v, partsOf(v)]).toEqual([v, []])
   const { store, files, entered } = world(on, {}, { '/p/.env': env.join('\n') })
   listed(on, files)
   const toasts = toasted(on)
