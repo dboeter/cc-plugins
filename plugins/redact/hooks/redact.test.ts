@@ -580,6 +580,19 @@ test('a placeholder with a long label is read whole', () => {
   for (const s of [`a \\${p}`, `a "\\${p}"`, `a '${p}'`]) expect([s, expands(s)]).toEqual([s, false])
 })
 
+// there bash expands inside single quotes, takes a # into a word, or reads on past an error, so no quotes of redact's hold
+test('an escaped placeholder beside arithmetic, [[ ]] or an array is refused; as text they change nothing, nor for a live one', () => {
+  const e = esc('K'), p = ph('K')
+  for (const s of [
+    `[[ a =~ x|#${e} ]]`, `[[ a =~ (x|#${e}\n) ]]`, `a $((${e}))`, `a "$(( '${e}' ))"`, `((${e}))`, `(\\\n( ${e} ))`, `a $[ ${e} ]`, `x[${e}]=1`, `x['${e}']=1`, `x=( < )a <<'EOF'\n${e}\nEOF`,
+  ]) expect([s, quoteEscaped(s)]).toEqual([s, undefined])
+  for (const [s, want] of [
+    [`[ -f x ] && a "${e}"`, `[ -f x ] && a "\\${e}"`], [`a "x[0] [[y]] ((z)) $[1] ${e}"`, `a "x[0] [[y]] ((z)) $[1] \\${e}"`], [`(a; (b ${e}))`, `(a; (b '${e}'))`],
+    ...[`a 'x[0] ((z)) ${e}'`, `cat <<'EOF'\nx[0] [[y]] ((z))\n${e}\nEOF`].map(s => [s, s]),
+  ] as [string, string][]) expect([s, quoteEscaped(s)]).toEqual([s, want])
+  for (const s of [`if [[ -n a ]]; then b "${p}"; fi`, `a $((1+2)) "${p}"`, `x[0]=1; a "${p}"`, `x=(1 2); a "${p}"`, `a $((${p}))`]) expect([s, expands(s)]).toEqual([s, true])
+})
+
 // bash joins a line ending in a backslash with the next before it looks for words and delimiters
 test('a continued line, an escaped blank or a # after a substitution is not read as a comment or a delimiter', () => {
   const e = esc('K'), p = ph('K')

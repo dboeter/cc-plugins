@@ -11,9 +11,13 @@ export type Vars = { out: Map<number, { value: string; uses: number; set: Promis
 // (bare, or in double quotes or an unquoted heredoc), `no` does not (single quotes, a quoted
 // heredoc, a comment, behind a backslash). Undefined where it can't tell: this is no bash parser,
 // and backticks, `case`, a quote left open, a word split over two lines by a backslash, and a
-// substitution or a line ending in a backslash in a heredoc are past it.
+// substitution or a line ending in a backslash in a heredoc are past it. So is ODD with `isText`,
+// for what is to stay text: there bash expands within single quotes, takes a # into a word, or
+// reads on past an error.
 type Spot = { at: number; esc: boolean; how: 'sh' | 'dq' | 'no' }
-const spots = (cmd: string): Spot[] | undefined => {
+// the last opening bracket of arithmetic, `[[` or an array (`x[0]=1`, `x=(1)`)
+const ODD = /(?<=\((?:\\\n)*|=)\(|(?<=[\w$[])\[/y
+const spots = (cmd: string, isText = false): Spot[] | undefined => {
   const out: Spot[] = []
   const add = (from: number, to: number, how: Spot['how']) => {
     for (const m of cmd.slice(from, to).matchAll(PH_OR_ESC)) out.push({ at: from + m.index, esc: !!m[1], how })
@@ -52,6 +56,8 @@ const spots = (cmd: string): Spot[] | undefined => {
       }
     }
     if (at === 'dq') continue
+    ODD.lastIndex = i
+    if (isText && ODD.test(cmd)) return undefined
     if (c === '(') stack.push('sh')
     else if (c === ')') { if (stack.length === 1) return undefined; stack.pop() }
     else if (c === 'c' && /^case\b/.test(cmd.slice(i, i + 5)) && !/\w/.test(cmd[i - 1] ?? '')) return undefined
@@ -111,7 +117,7 @@ export const expands = (cmd: string) => !!spots(cmd)?.every(s => s.esc || s.how 
 // can't tell.
 export const quoteEscaped = (cmd: string): string | undefined => {
   if (!cmd.match(PH_OR_ESC)?.some(p => p.startsWith(ESC))) return cmd
-  const all = spots(cmd)
+  const all = spots(cmd, true)
   if (!all) return undefined
   let out = '', from = 0
   for (const s of all) {
