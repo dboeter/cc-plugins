@@ -562,7 +562,7 @@ const scenarios = {
     await Promise.all([
       // a rule with no name is kept as its pattern, with each value it matched
       alone('a store full with its own values', many(2000, i => `v${i}-abcdefgh`, `rule: ${'x'.repeat(2000)}`), /its store is full.*Press "forget all" in \/redact/),
-      alone('30,000 addresses in one session', many(30_000, i => `user${i}` + '@example.com', 'rule: x'), /more values than redact can look for.*Press "forget all" in \/redact/),
+      alone('30,000 addresses in one session', many(30_000, i => `user${i}` + '@example.com', 'rule: x'), /too many values in this session.*Press "forget all" in \/redact/),
       (async () => {
         const web = `Nn4Bb7${'Vv2Cc9'.repeat(60)}`, own = world({ ...TWO, 'apps/web/.env': `WEB_SECRET=${web}\n` }), first = await own.run('go', [say('done')])
         fill(own, store => { const v = store[`vault:${first.id}`], more = many(2000, i => `v${i}-abcdefgh`, `rule: ${'x'.repeat(2000)}`); store[`vault:${first.id}`] = { ...v, n: 5000, ph: { ...more.ph, ...v.ph }, by: { ...more.by, ...v.by } } })

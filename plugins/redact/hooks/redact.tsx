@@ -290,7 +290,7 @@ const carries = (h: Held, v: unknown) => {
 // A value that is a host: a rule that Claude Code offers to save has it in lower case, whatever its own.
 const HOST = /^[\w-]+(?:\.[\w-]+)+(?::\d+)?$/
 const carriesHost = (h: Held, v: unknown) => { const s = JSON.stringify(v).toLowerCase(); return [...h.byValue.keys()].some(x => HOST.test(x) && new RegExp(`(?<![\\w.-])${escape(x.toLowerCase())}(?![\\w-]|\\.\\w)`).test(s)) }
-const TOO_MANY = 'this session holds more values than redact can look for. Press "forget all" in /redact, or start a new session'
+const TOO_MANY = 'too many values in this session. Press "forget all" in /redact, or start a new session'
 const knownIn = (k: Known, s: string) => /[\\%]/.test(s) ? k.full : k.re
 // A match spanning lines restores to its lines alone, as they stood: the prefixes (a line number, an
 // indent) are how a tool showed it, not part of it, but for those in a JSON string. Where the value
@@ -452,7 +452,7 @@ const VAULT = 'vault:'
 const KEEP_MS = 30 * 24 * 3600 * 1000
 // what $.store.set says when the store, or one value, would pass its limit, in characters
 const FULL = /the (?:store would be|value is) (\d+) characters, over the (\d+) limit/
-const FULL_OWN = `its store is full (4 MiB) with this session's values alone. Press "forget all" in /redact, or start a new session`
+const FULL_OWN = 'its store is full. Press "forget all" in /redact, or start a new session'
 // how long the desktop pane's show draws a value
 const PEEK_MS = 10_000
 

@@ -145,9 +145,9 @@ test('with more values than redact can look for and a test sample, the pane stil
   const toasts: string[] = []
   on('ui.toast', (_$: any, e: any) => { toasts.push(e.text); return { value: undefined } as any })
   await $.command.run({ command: 'redact', args: 'test mail ann' + '@example.com' } as any)
-  expect(toasts.at(-1)).toMatch(/^redact: not done \(this session holds more values than redact can look for/)
+  expect(toasts.at(-1)).toMatch(/^redact: not done \(too many values in this session\. Press "forget all"/)
   const m = await mount($)
-  expect(await m.find({ text: /^not tested: this session holds more values than redact can look for/ })).toBeDefined()
+  expect(await m.find({ text: /^not tested: too many values in this session/ })).toBeDefined()
   await m.press({ key: 'tab-session' })
   await m.press({ key: 'forget-all' })
   expect((store.get('vault:s1') as any).ph).toEqual({})

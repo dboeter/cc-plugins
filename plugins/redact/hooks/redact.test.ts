@@ -1216,7 +1216,7 @@ test("a store full with this session's own values drops no other vault, and says
   expect(r.drop).toBe(`redact could not mask this prompt (${OWN_FULL}), so it was not sent.`)
   expect([...store.keys()]).toEqual(['vault:s1', 'vault:other'])
 })
-const OWN_FULL = `its store is full (4 MiB) with this session's values alone. Press "forget all" in /redact, or start a new session`
+const OWN_FULL = `its store is full. Press "forget all" in /redact, or start a new session`
 
 test("a vault near the store's limit has the others make room, the limit being on the JSON without indents", async ($, on) => {
   const own = vaultOf(39 * DAY, 400), { store, entered, ops } = world(on, { 'vault:s1': own, 'vault:other': vaultOf(38 * DAY, 20) }, BOTH)
