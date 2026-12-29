@@ -49,7 +49,7 @@ The raw record behind agent-log: every event in the session, who raised it, and 
 ### Keep secrets out of the model
 
 **[redact](plugins/redact)** · `/redact`\
-Swaps what your rules match for numbered placeholders before the model sees it, and puts the real value back in tool calls and your terminal. It fails closed. Secret-looking values in the starting folder's env files are masked from the first request; everything else waits until you turn a rule on, because no rule is on by default. It is a pattern list, not a guarantee: read [what it does not protect against](plugins/redact/README.md) and [HARDENING.md](plugins/redact/HARDENING.md) before you rely on it.
+Swaps what your rules match for numbered placeholders before the model sees it, and puts the real value back in tool calls and your terminal. It fails closed. Secret-looking values in the starting folder's env files are masked from the first request, and those in other folders' once Claude gets to one; everything else waits until you turn a rule on, because no rule is on by default. It is a pattern list, not a guarantee: read [what it does not protect against](plugins/redact/README.md) and [HARDENING.md](plugins/redact/HARDENING.md) before you rely on it.
 
 ## Develop
 
