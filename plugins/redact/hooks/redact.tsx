@@ -225,26 +225,26 @@ const swap = (part: string, h: Held, x: Pattern) => {
 // of letters, digits and symbols (whitespace is no symbol, so a misread phrase is not one). A
 // `strong` rule, which guesses from context alone, masks only such a value.
 const strong = (s: string) => s.length >= 8 && [/[A-Za-z]/, /[0-9]/, /[^A-Za-z0-9\s]/].filter(k => k.test(s)).length >= 2
-// Whether a value is long and mixed enough to be nothing else: 12 or more characters on one line,
-// with a letter and a digit. Such a value matches inside a word too (`tok_` and the value, a colour
-// code and the value). Any other (`hunter2`, a PIN) matches as a whole word only.
-const standsOut = (s: string) => s.length >= 12 && !s.includes('\n') && /[A-Za-z]/.test(s) && /[0-9]/.test(s)
+// Whether a value is long and mixed enough to be nothing else: 12 or more characters, with a letter
+// and a digit. Such a value matches inside a word too (`tok_` and the value, a colour code and the
+// value). Any other (`hunter2`, a PIN) matches as a whole word only.
+const standsOut = (s: string) => s.length >= 12 && /[A-Za-z]/.test(s) && /[0-9]/.test(s)
 // Every value the vault holds, longest first, as one pattern. Weak ones too: a value comes back in
 // shapes no rule matches (a prompt the model writes for a subagent, after restore). The price: a
 // word or number a rule misread stays masked, as a whole word, for the whole session. The
 // lookarounds stand once, around a whole alternation: around each value, the cost grew with the
 // vault on every row (seconds at thousands).
 // A value also matches in the shapes it comes back in: in any case where `caseless`; URL-encoded
-// (an address's `@` as `%40`); as JSON or a shell escapes it (`bend`); and, spanning lines, with its
-// lines apart by `\r?\n` and a prefix (Read's line number, grep -n's `path:12:` or `12-`, an
-// indent), or by the `\n` that JSON or an env file writes for one. The prefix is at most 80
-// characters and ends on a non-word one, so a line run into a word is not the value's line. A
-// value that holds such `\n` itself, a private key on one line of an env file, matches both ways
-// too. Base64 is not matched (ROADMAP). `re` leaves out what only a text with a backslash in it can
-// hold, `full` has it all. `multi` maps a match spanning lines to its value's placeholder, or to a
-// variant of its lines as they stood, the prefixes left out; `alt` (another case), `enc` (encoded)
-// and `bent` (escaped) map a match to its value's placeholder, from which mask mints the match a
-// variant, so restore gives back the text as it stood.
+// (`percent`, an address's `@` as `%40`); as JSON or a shell escapes it (`bend`); and, spanning
+// lines, with its lines apart by `\r?\n` and a prefix (Read's line number, grep -n's `path:12:` or
+// `12-`, an indent, a diff's colours), or by the `\n` that JSON or an env file writes for one. The
+// prefix is at most 80 characters and ends on a non-word one or a colour code, so a line run into a
+// word is not the value's line. A value that holds such `\n` itself, a private key on one line of an
+// env file, matches both ways too. Base64 is not matched (ROADMAP). `re` leaves out what only a text
+// with a backslash or a `%` in it can hold, `full` has it all. `multi` maps a match spanning lines to
+// its value's placeholder, or to a variant of its lines as they stood, the prefixes left out; `alt`
+// (another case), `enc` (encoded) and `bent` (escaped) map a match to its value's placeholder, from
+// which mask mints the match a variant, so restore gives back the text as it stood.
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')
 const anyCase = (src: string) => src.replace(/[A-Za-z]/g, c => `[${c.toLowerCase()}${c.toUpperCase()}]`)
 // a character JSON or a shell may write otherwise: as it is, behind backslashes (JSON within JSON
@@ -260,46 +260,56 @@ const bend = (s: string, src: (t: string) => string) => s.split(BENDS).map((t, i
 const unbend = (s: string) => s.replace(/'\\+''/g, "'").replace(/\\+u([0-9a-fA-F]{4})/g, (_, x) => String.fromCharCode(parseInt(x, 16))).replace(/\\+t/g, '\t').replace(/\\+/g, '')
 // a line break, or one written as `\n`
 const BREAK = /\r?\n|(?:\\r)?\\n/
-const LINE_GAP = '\\r?\\n(?:[^\\n]{0,79}?[^\\w\\n])?'
-const BENT_GAP = `${LINE_GAP}|\\\\{1,8}(?:r\\\\{1,8})?n`
-const encoded = (v: string) => { try { return encodeURIComponent(v) } catch { return v } } // a lone surrogate throws
+// a colour code, as it is or as JSON writes it
+const COLOR = '(?:\\x1b|\\\\{1,8}(?:u001[bB]|x1[bB]|033|e))\\[[\\d;]{0,20}[mK]'
+const LINE_GAP = `(?:${COLOR}){0,4}\\r?\\n(?:[^\\n]{0,79}?(?:[^\\w\\n]|${COLOR}))?`
+// in a JSON string an indent after the `\n` is a part of the text, not how a tool showed it
+const BENT_GAP = `${LINE_GAP}|(?:${COLOR}){0,4}\\\\{1,8}(?:r\\\\{1,8})?n(?:(?:[^\\\\\\n]|\\\\{1,8}t|${COLOR}){0,79}?(?:[^\\w\\\\\\n]|\\\\{1,8}t|${COLOR}))?`
+// Each character a URL can't hold as it is, or percent-encoded in either case: how much is encoded
+// differs (`!` and `/` by some), and a form writes a blank as `+`.
+const URL_PLAIN = /([^A-Za-z0-9_.~-])/u
+const percent = (s: string, src: (t: string) => string) => s.split(URL_PLAIN).map((t, i) => {
+  if (i % 2 === 0) return src(t)
+  try { return `(?:${escape(t)}|${anyCase(encodeURIComponent(t).replace(/^[^%]$/, c => `%${c.charCodeAt(0).toString(16)}`))}${t === ' ' ? '|\\+' : ''})` } catch { return escape(t) } // a lone surrogate throws
+}).join('')
+const unpercent = (s: string) => { try { return decodeURIComponent(s).replace(/\+/g, ' ') } catch { return s.replace(/\+/g, ' ') } }
 const knownOf = (h: Held) => {
   if (h.known !== undefined) return h.known
   if (!h.byValue.size) return h.known = null
-  // `src` as `re` has a form, `full` as `full` has it
+  // `src` as `re` has a form, undefined where only `full` does
   type Form = { text: string; src?: string; full: string }
-  const spans: Form[] = [], anywhere: Form[] = [], words: Form[] = []
+  const spans: Form[] = [], anywhere: Form[] = [], apart: Form[] = [], words: Form[] = []
   const alt = new Map<string, string>(), multi: Known['multi'] = [], enc: Known['enc'] = new Map(), bent: Known['bent'] = new Map()
   for (const [v, p] of h.byValue) {
     const ci = caseless(h, v, p)
     const src = (t: string) => ci ? anyCase(escape(t)) : escape(t)
-    const add = (text: string, full: string) => (standsOut(text) ? anywhere : words).push({ text, src: src(text), full })
-    const isBent = BENDS.test(v), full = isBent ? bend(v, src) : src(v)
+    const isOut = standsOut(v), isBent = BENDS.test(v), full = isBent ? bend(v, src) : src(v)
     const lines = v.split(BREAK), breaks = v.match(new RegExp(BREAK, 'g')) ?? []
     while (lines.length > 2 && !lines.at(-1)) lines.pop()
     // `\n` within a short value is more likely part of a path
     if (v.includes('\n') || (breaks.length && v.length >= 40)) {
       const has = (gap: string, one: (l: string) => string) => lines.map(one).join(gap)
-      spans.push({ text: v, src: src(v), full })
-      if (standsOut(v)) anywhere.push({ text: v, src: src(v), full })
-      spans.push({ text: v, src: has(LINE_GAP, src), full: has(`(?:${BENT_GAP})`, l => bend(l, src)) })
+      ;(isOut ? spans : apart).push({ text: v, src: src(v), full }, { text: v, src: has(LINE_GAP, src), full: has(`(?:${BENT_GAP})`, l => bend(l, src)) })
       // each line and what stands between two captured, so knownPh can read the match without its prefixes
       multi.push({ re: new RegExp(`^${has(`(${BENT_GAP})`, l => `(${bend(l, src)})`)}$`), p, breaks })
-    } else add(v, full)
+    } else (isOut ? anywhere : words).push({ text: v, src: src(v), full })
     if (ci) alt.set(v.toLowerCase(), p)
     if (isBent) { const u = unbend(v); bent.set(ci ? u.toLowerCase() : u, { p, ci }) }
-    const e = encoded(v)
-    if (e !== v) { add(e, src(e)); enc.set(ci ? e.toLowerCase() : e, { p, ci }) }
+    if (URL_PLAIN.test(v)) {
+      const u = unpercent(v)
+      ;(isOut ? anywhere : words).push({ text: v, full: percent(v, src) })
+      enc.set(ci ? u.toLowerCase() : u, { p, ci })
+    }
   }
   // those spanning lines first, as a line of one can be a value of its own; then the ones matched
   // anywhere, which no shorter whole word can then split
-  const pattern = (of: (f: Form) => string) => {
-    const any = (forms: Form[]) => forms.sort((a, b) => b.text.length - a.text.length).map(of).join('|')
-    const apart = (forms: Form[]) => forms.length ? [`(?<!\\w)(?:${any(forms)})(?!\\w)`] : []
+  const pattern = (of: (f: Form) => string | undefined) => {
+    const any = (forms: Form[]) => forms.sort((a, b) => b.text.length - a.text.length).map(of).filter(x => x !== undefined).join('|')
+    const alone = (forms: Form[]) => { const all = any(forms); return all ? [`(?<!\\w)(?:${all})(?!\\w)`] : [] }
     // tens of thousands of values are more than the engine takes in one pattern
-    try { const re = new RegExp([...apart(spans), ...anywhere.length ? [any(anywhere)] : [], ...apart(words)].join('|'), 'g'); re.test(''); return re } catch { throw new Error(TOO_MANY) }
+    try { const re = new RegExp([any(spans), ...alone(apart), any(anywhere), ...alone(words)].filter(Boolean).join('|') || '(?!)', 'g'); re.test(''); return re } catch { throw new Error(TOO_MANY) }
   }
-  return h.known = { re: pattern(f => f.src!), full: pattern(f => f.full), alt, multi, enc, bent }
+  return h.known = { re: pattern(f => f.src), full: pattern(f => f.full), alt, multi, enc, bent }
 }
 // whether a value of the vault stands anywhere in `v`, in a shape masking finds: `dev` in
 // `developer.mozilla.org` is no value
@@ -310,10 +320,10 @@ const carries = (h: Held, v: unknown) => {
   return found
 }
 const TOO_MANY = 'this session holds more values than redact can look for. Forget some in /redact, or start a new session'
-const knownIn = (k: Known, s: string) => s.includes('\\') ? k.full : k.re
+const knownIn = (k: Known, s: string) => /[\\%]/.test(s) ? k.full : k.re
 // A match spanning lines restores to its lines alone, as they stood: the prefixes (a line number, an
-// indent) are how a tool showed it, not part of it. Where the value has line breaks of its own, a
-// line break in the match is that one.
+// indent) are how a tool showed it, not part of it, but for those in a JSON string. Where the value
+// has line breaks of its own, a line break in the match is that one.
 const spanned = (h: Held, k: Known, m: string) => {
   if (!/[\n\\]/.test(m)) return
   for (const x of k.multi) {
@@ -322,7 +332,8 @@ const spanned = (h: Held, k: Known, m: string) => {
     let stood = r[1]!
     for (let i = 2; i < r.length; i += 2) {
       const gap = r[i]!, own = x.breaks[i / 2 - 1]!
-      stood += (gap[0] === '\\' ? gap : own[0] === '\\' ? /^\r?\n/.exec(gap)![0] : own) + r[i + 1]
+      const real = /\r?\n/.exec(gap)?.[0]
+      stood += (real === undefined ? gap : own[0] === '\\' ? real : own) + r[i + 1]
     }
     return stood === h.v.ph[x.p] ? x.p : mint(h, stood, labelOf(x.p), h.v.by?.[x.p] ?? 'rule unknown', !!h.v.ci?.[x.p], x.p)
   }
@@ -334,8 +345,8 @@ const knownPh = (h: Held, k: Known, m: string) => {
   if (p) return p
   const q = k.alt.get(m.toLowerCase())
   if (q) return mint(h, m, labelOf(q), h.v.by?.[q] ?? 'rule unknown', !!h.v.ci?.[q], q)
-  const u = unbend(m)
-  const e = k.enc.get(m) ?? k.enc.get(m.toLowerCase()) ?? k.bent.get(u) ?? k.bent.get(u.toLowerCase())
+  const u = unbend(m), w = unpercent(m)
+  const e = (m.includes('%') ? k.enc.get(w) ?? k.enc.get(w.toLowerCase()) : undefined) ?? k.bent.get(u) ?? k.bent.get(u.toLowerCase()) ?? k.enc.get(w) ?? k.enc.get(w.toLowerCase())
   return e && mint(h, m, labelOf(e.p), h.v.by?.[e.p] ?? 'rule unknown', e.ci, e.p)
 }
 
@@ -1095,17 +1106,17 @@ const PLAIN_NAME = /^[a-z0-9]+(?:[._-][a-z0-9]+){0,7}$/
 // Whether a value has the shape of a real secret, whatever its key: a vendor's token, a private key,
 // a URL that is no plain address, a password in a connection string or behind a user's name, a run
 // of characters no word or name has, or one with every kind of character in it.
-const looksSecret = (words: readonly string[], v: string): boolean => {
+const looksSecret = (words: readonly string[], value: string): boolean => {
+  const v = value.replace(/@sha256:[0-9a-f]{64}$/, '') // a container image's digest
   if (new RegExp(EXAMPLES[0]!.pattern).test(v) || /-----BEGIN [A-Z ]*PRIVATE KEY/.test(v)) return true
   if (/^(?:https?|wss?|postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|amqps?):\/\//.test(v)) return v.includes(',') ? v.split(',').some(x => looksSecret(words, x.trim())) : !isBenignUrl(v)
-  if (/^(?:[\w+.-]+:\/\/)?[^\s\/:@]*:[^\s@\/]+@/.test(v) || /(?:password|passwd|pwd|secret|token|api_?key)=[^\s;&]{4,}/i.test(v)) return true
+  if (CREDENTIALS.test(v) || /(?:password|passwd|pwd|secret|token|api_?key)=[^\s;&]{4,}/i.test(v)) return true
   if (/^[\w.-]{2,}:(?=\S*\d)(?=\S*[A-Za-z])[A-Za-z][^\s:\/.-]{5,}$/.test(v)) return true
   if (UUID.test(v)) return words.some(w => /^(?:SECRET|CREDENTIALS?)$/.test(w))
   if (words.some(w => SHA_KEY.test(w)) && /^[0-9a-f]{7,40}$/i.test(v)) return false
   if (words.some(w => NAME_KEY.test(w)) && PLAIN_NAME.test(v)) return false
-  const text = v.replace(/@sha256:[0-9a-f]{64}$/, '')
-  return text.split(/[^A-Za-z0-9]+/).some(tokenLikeSegment) || (/^[A-Za-z0-9+\/]{12,}={0,2}$/.test(text) && /[+=]/.test(text) && tokenLikeSegment(text.replace(/[+\/=]/g, '')))
-    || (text.length >= 8 && !/[\s()[\]{}\\]/.test(text) && [/[a-z]/, /[A-Z]/, /[0-9]/, /[!#$%^&*?~`|<>;'"]/].every(k => k.test(text)))
+  return v.split(/[^A-Za-z0-9]+/).some(tokenLikeSegment) || (/^[A-Za-z0-9+\/]{12,}={0,2}$/.test(v) && /[+=]/.test(v) && tokenLikeSegment(v.replace(/[+\/=]/g, '')))
+    || (v.length >= 8 && !/[\s()[\]{}\\]/.test(v) && [/[a-z]/, /[A-Z]/, /[0-9]/, /[!#$%^&*?~`|<>;'"]/].every(k => k.test(v)))
 }
 // Words a dev setup uses as a password, which masked would vanish from the whole session.
 const COMMON = /^(?:development|production|postgresql|elasticsearch|administrator|application|environment|placeholder)$/i
@@ -1127,11 +1138,14 @@ export const envValues = (text: string) => text.split(/\r?\n/).flatMap(l => {
   const value = r && (r[2] === undefined ? r[3] ?? (r[4] ?? '').replace(/;$/, '') : unquoted(r[2]))
   return r && value ? [{ key: r[1]!, value }] : []
 })
+// The password in a URL, whatever parts its scheme has (`jdbc:mysql://`), in a DSN without one, or as
+// Oracle writes it (`jdbc:oracle:thin:user/password@…`).
+const CREDENTIALS = /^(?!mailto:)(?:(?:[a-z][a-z0-9+.-]*:)+\/\/)?[^\s\/?#:@]*:([^\s\/?#]+)@|^jdbc:oracle:\w+:[^\s\/@]+\/([^\s@]+)@/i
 // What a URL holds that is secret on its own, and comes back without the rest of it: the password in it (or in a DSN without
 // a scheme), one under a query parameter whose name says so, each as an app would print it, and the URL without its query.
 const urlParts = (v: string): { text: string; suffix: string }[] => {
   const plain = (s: string) => { try { return decodeURIComponent(s) } catch { return s } }
-  const own = /^(?:[a-z][a-z0-9+.-]*:\/\/)?[^\s\/?#:@]*:([^\s\/?#]+)@/i.exec(v)?.[1]
+  const own = CREDENTIALS.exec(v)?.slice(1).find(Boolean)
   const asked = [...v.matchAll(/[?&;]([\w.-]*(?:password|passwd|pwd|secret|token|api_?key))=([^\s&;#]+)/gi)]
   const bare = /^[^?#]+(?=[?#])/.exec(v)?.[0]
   return [...own ? [['PASSWORD', own]] : [], ...asked.map(m => [m[1]!.toUpperCase().replace(/[.-]/g, '_'), m[2]!])]
@@ -1191,10 +1205,13 @@ const put = (h: Held, { key, value }: { key: string; value: string }, file: stri
 // out from each `.env` in it, as a pattern for the whole path takes time quadratic in a long word.
 const envNamed = (s: string) => {
   const all = new Set<string>(), ends = /[\s'"`<>|;&()=:,]/
+  let done = 0
   for (const m of s.matchAll(/\.(?:env|dev\.vars|flaskenv)/gi)) {
+    if (m.index < done) continue // in the path before it
     let from = m.index, to = from + m[0].length
     while (from > 0 && m.index - from < 300 && !ends.test(s[from - 1]!)) from--
     while (to < s.length && to - m.index < 100 && !ends.test(s[to]!)) to++
+    done = to
     const path = s.slice(from, to).replace(/[.,!?*]+$/, ''), name = path.replace(/^.*[\\/]/, '')
     if (ENV_FILE.test(name) && !TEMPLATE.test(name) && !/(?:^|\.)(?:process|meta|Deno|Bun)\.env$/.test(name)) all.add(path)
   }

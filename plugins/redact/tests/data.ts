@@ -35,6 +35,8 @@ export const SHAPES: Shape[] = [
   { name: 'with " in JSON within JSON', raw: QUOTED.split('"')[0]!, text: JSON.stringify({ log: JSON.stringify({ pw: QUOTED }) }) },
   { name: 'as a private key over several lines', raw: BODY[0]!, text: PEM.join('\n') },
   { name: 'as a private key with line numbers', raw: BODY[1]!, text: PEM.map((l, i) => `${i + 1}\t${l}`).join('\n') },
+  { name: 'as a private key after other text in a JSON string', raw: BODY[0]!, text: JSON.stringify({ msg: `signing key loaded\n${PEM.join('\n')}\n` }) },
+  { name: 'as a private key in a coloured diff', raw: BODY[1]!, text: PEM.map(l => `\u001b[32m+\u001b[m\u001b[32m${l}\u001b[m`).join('\n') },
   { name: 'as a private key in JSON that PHP writes', raw: BODY[1]!, text: JSON.stringify({ key: PEM.join('\n') + '\n' }).replaceAll('/', '\\/') },
   { name: 'as the password of its URL alone', raw: URL_PW, text: `FATAL: password authentication failed, tried "${URL_PW}"` },
   { name: 'in the URL without its query', raw: URL_PW, text: `connecting to ${DB_URL.split('?')[0]}` },

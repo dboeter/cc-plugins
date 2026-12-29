@@ -124,6 +124,21 @@ test('a value matched inside a word is not split by a shorter one it starts with
   expect(mask('acme-k3y9x2q7z1X acme-x', h, [])).toBe(`${ph('SECRET')}X ${ph('SECRET', 2)}-x`)
 })
 
+test('a held value is masked however much of it is percent-encoded, in either case, and restore gives that back', () => {
+  const v = 'a b!c/d+e@f(9)~é&x'
+  const h = fresh()
+  mask(v, h, [pat('.+')])
+  const js = encodeURIComponent(v), all = js.replace(/[!'()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`), python = all.replaceAll('%2F', '/')
+  for (const s of [js, all, python, js.toLowerCase(), all.replace(/%[0-9A-F]{2}/g, x => x.toLowerCase()), python.replaceAll('%20', '+')]) {
+    const masked = mask(`?x=${s}&y=1`, h, [])
+    expect([s, masked]).toEqual([s, expect.stringMatching(/^\?x=\$\{REDACT_1[b-z]:\?SECRET\}&y=1$/)])
+    expect(restore(masked, h)).toBe(`?x=${s}&y=1`)
+  }
+  const w = fresh()
+  mask('PASS=100%sure-9x', w, [pat('(?<=PASS=)\\S+')])
+  expect(mask('100%sure-9x 100%25sure-9x', w, [])).toBe(`${ph('SECRET')} ${ph('SECRET', '1b')}`)
+})
+
 test('a held value comes back as JSON or a shell escapes it, and masks as a variant, so restore writes each spelling back', () => {
   const v = 'a&b/c"d<e\'f+g=1$2`3é9'
   const h = fresh()
@@ -157,6 +172,17 @@ test('a private key an env file keeps on one line is masked over several, and re
     const masked = mask(`< ${text} >`, h, [])
     expect(masked).toMatch(/^< \$\{REDACT_1[b-z]*:\?SECRET\}(?:\\\\n)? >$/)
     if (stood !== undefined) expect(restore(masked, h)).toBe(`< ${stood} >`)
+  }
+  // after other text in a JSON string, indented in one, and with a diff's colours
+  const C = '\u001b[32m', R = '\u001b[m'
+  for (const text of [
+    JSON.stringify({ msg: `signing key loaded\n${lines.join('\n')}\n` }), JSON.stringify({ msg: `a\t${lines.join('\r\n')}` }), JSON.stringify({ yaml: `key: |\n${lines.map(l => `    ${l}`).join('\n')}\nnext: 1` }),
+    JSON.stringify(JSON.stringify({ msg: `x\n${lines.join('\n')}` })), lines.map(l => `${C}+${R}${C}${l}${R}`).join('\n'), JSON.stringify(lines.map(l => `${C}+${l}${R}`).join('\n')), `${C}${lines.join('\n')}${R}`,
+  ]) {
+    const masked = mask(text, h, [])
+    expect([text.slice(0, 40), lines.filter(l => masked.includes(l))]).toEqual([text.slice(0, 40), []])
+    // in a JSON string the indent is the text's own, so it comes back too
+    if (text.startsWith('{"')) expect(restore(masked, h)).toBe(text)
   }
   // the \\n of a path is no line break
   const p = fresh()
@@ -1961,7 +1987,7 @@ test('under any other name only a value with the shape of a secret is masked', (
   for (const [key, value] of [
     ['TWILIO_PHONE_NUMBER', '+15005550006'], ['ADMIN_EMAIL', 'admin@example.com'], ['VERCEL_URL', 'my-app-git-main-team.vercel.app'], ['AUTH0_DOMAIN', 'dev-abc12345.us.auth0.com'], ['KAFKA_BROKERS', 'broker1:9092,broker2:9092'],
     ['SLACK_CHANNEL', '#deploys-2'], ['LOG_FORMAT', '%(asctime)s %(levelname)s'], ['DATE_FORMAT', '%Y-%m-%d'], ['PYTHONPATH', '/app/src:/app/lib'], ['ROLE_ARN', 'arn:aws:iam::123456789012:role/deploy-2'], ['MAIN_CLASS', 'com.example.MyBigApplicationV2'],
-    ['RUNTIME', 'node:20-alpine'], ['MODEL', 'meta-llama/Meta-Llama-3.1-8B-Instruct'], ['CORS_ORIGIN', 'https://*.example.com'], ['STARTED_AT', '20261228T070000Z'], ['AZURE_TENANT_ID', '8f1c2d3e-1111-2222-3333-444455556666'],
+    ['RUNTIME', 'node:20-alpine'], ['PINNED', 'node:20@sha256:' + HEX + HEX], ['CONTACT', 'mailto:ops@example.com'], ['JDBC_PLAIN', 'jdbc:postgresql://db:5432/app'], ['MODEL', 'meta-llama/Meta-Llama-3.1-8B-Instruct'], ['CORS_ORIGIN', 'https://*.example.com'], ['STARTED_AT', '20261228T070000Z'], ['AZURE_TENANT_ID', '8f1c2d3e-1111-2222-3333-444455556666'],
   ] as const) expect([key, isEnvSecret(key, value)]).toEqual([key, false])
 })
 
@@ -1986,19 +2012,22 @@ test('env seeding leaves benign URLs, addresses, paths and timezones readable in
 
 test('a seeded URL puts its password and the URL without its query in the vault too; forgetting one skips its key', async ($, on) => {
   const PW = 'Hq7Rt2Wn' + '9Yc4', AT = 'p' + 'w@9Yc4zz', TOK = 'k3y9x2q7' + 'abcd'
-  const env = [`DATABASE_URL=postgres://app:${PW}@db.internal:5432/app?sslmode=require`, `REDIS_URL=redis://:${encodeURIComponent(AT)}@cache:6379/0`, `API_URL=https://api.example.com/v1?api_key=${TOK}&page=2`, `MYSQL_DSN=app:${PW}x@tcp(db:3306)/app`]
+  const env = [`DATABASE_URL=postgres://app:${PW}@db.internal:5432/app?sslmode=require`, `REDIS_URL=redis://:${encodeURIComponent(AT)}@cache:6379/0`, `API_URL=https://api.example.com/v1?api_key=${TOK}&page=2`, `MYSQL_DSN=app:${PW}x@tcp(db:3306)/app`,
+    `JDBC_URL=jdbc:mysql://app:${PW}j@db/app?useSSL=false`, `ORACLE_URL=jdbc:oracle:thin:app/${PW}o@//db:1521/x`]
   const { store, files, entered } = world(on, {}, { '/p/.env': env.join('\n') })
   listed(on, files)
   const toasts = toasted(on)
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
-  expect(toasts).toEqual(['redact: masked 4 values from .env files (/redact)'])
+  expect(toasts).toEqual(['redact: masked 6 values from .env files (/redact)'])
   const { ph: held, by } = store.get('vault:s1') as any
   expect(held).toEqual({
     [ph('DATABASE_URL')]: env[0]!.slice(13), [ph('DATABASE_URL_PASSWORD', 2)]: PW, [ph('DATABASE_URL', 3)]: `postgres://app:${PW}@db.internal:5432/app`,
     [ph('REDIS_URL', 4)]: env[1]!.slice(10), [ph('REDIS_URL_PASSWORD', 5)]: AT, [ph('REDIS_URL_PASSWORD', 6)]: encodeURIComponent(AT),
     [ph('API_URL', 7)]: env[2]!.slice(8), [ph('API_URL_API_KEY', 8)]: TOK,
     [ph('MYSQL_DSN', 9)]: env[3]!.slice(10), [ph('MYSQL_DSN_PASSWORD', 10)]: `${PW}x`,
+    [ph('JDBC_URL', 11)]: env[4]!.slice(9), [ph('JDBC_URL_PASSWORD', 12)]: `${PW}j`, [ph('JDBC_URL', 13)]: `jdbc:mysql://app:${PW}j@db/app`,
+    [ph('ORACLE_URL', 14)]: env[5]!.slice(11), [ph('ORACLE_URL_PASSWORD', 15)]: `${PW}o`,
   })
   expect(by[ph('DATABASE_URL_PASSWORD', 2)]).toBe('.env: DATABASE_URL')
   expect(await entered($, `tried "${PW}" on postgres://app:${PW}@db.internal:5432/app, then ${AT}`)).toBe(`tried "${ph('DATABASE_URL_PASSWORD', 2)}" on ${ph('DATABASE_URL', 3)}, then ${ph('REDIS_URL_PASSWORD', 5)}`)
