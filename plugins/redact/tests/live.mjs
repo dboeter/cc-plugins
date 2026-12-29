@@ -587,11 +587,11 @@ const scenarios = {
     check('its email rule masks the name and keeps the domain', /^\$\{REDACT_\d+:\?EMAIL\}@example\.com$/.test(run.result('an address').trim()))
     check('with it on, a git remote leaves the word git readable', run.result('the word git').trim() === 'run git status')
 
-    const more = blocks.find(t => t.includes('"IBAN"')), source = fs.readFileSync(path.join(plugin.dir, 'hooks/rules.ts'), 'utf8')
-    check('its IBAN and phone rules are the examples of a new rules file', JSON.parse(more).rules.filter(r => !source.includes(`pattern: /${r.pattern}/.source`)).map(r => r.name))
-    const lines = { iban: 'NL91 ABNA 0417 1643 00', phone: '+31 6 12345678', 'an order number': 'NL12345678', 'a timestamp': '1798500000' }
+    const more = blocks.find(t => t.includes('"IBAN"')), { EXAMPLES } = await import(path.join(plugin.dir, 'hooks/rules.ts'))
+    check('its IBAN and phone rules are the examples of a new rules file', JSON.parse(more).rules.filter(r => !EXAMPLES.some(x => x.pattern === r.pattern && x.replacement === r.replacement)).map(r => r.name))
+    const lines = { iban: 'NL91 ABNA 0417 1643 00', phone: '+31 6 12345678', 'an order number': 'NL12345678', 'a timestamp': '1798500000', "a diff's line": '+1000123456,Jane,30' }
     const numbers = await world({}, { '.claude/redact-rules.json': more }).run('go', [...Object.entries(lines).map(([k, v]) => bash(`echo '${v}'`, k)), say('done')], { args: BYPASS })
-    check('they mask an IBAN and a phone number, and leave an order number and a timestamp', /:\?IBAN\}$/.test(numbers.result('iban').trim()) && /:\?PHONE\}$/.test(numbers.result('phone').trim()) ? ['an order number', 'a timestamp'].filter(k => numbers.result(k).trim() !== lines[k]) : ['a number is not masked'])
+    check('they mask an IBAN and a phone number, and leave an order number and a timestamp', /:\?IBAN\}$/.test(numbers.result('iban').trim()) && /:\?PHONE\}$/.test(numbers.result('phone').trim()) ? ['an order number', 'a timestamp', "a diff's line"].filter(k => numbers.result(k).trim() !== lines[k]) : ['a number is not masked'])
   },
 
   // the interactive app: what the terminal draws, and what typing, pasting and ! leave behind
