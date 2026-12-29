@@ -111,21 +111,53 @@ for (const [name, line] of Object.entries({
   'followed by ;': `A_KEY='${PW}';`, 'followed by # with no space': `A_KEY="${PW}"#note`, 'that holds an escaped quote': `A_KEY="${PW}\\"x"`,
 })) gap('T-434', `a quoted env value ${name} is read`, () => { expect(envValues(line)).toHaveLength(1) })
 
-// whether redact refuses the call or masks what comes back
-gap('T-436', "with the guard on, another session's value stays out of every way to read the store", async ($: any, on) => {
-  const entries = { 'vault:other': { at: 39 * DAY, n: 1, ph: { [ph('OTHER_KEY')]: PW } } }
-  world(on, entries)
+// Another session's vault in the store, printed in every way a tool prints a file: whether redact refuses the call or masks
+// what comes back.
+const STORED = { 'vault:other': { at: 39 * DAY, n: 2, ph: { [ph('OTHER_KEY')]: PW, [ph('OTHER_PIN').replace('_1', '_2')]: 'pin "7' + '3"' }, by: { [ph('OTHER_KEY')]: '.env: OTHER_KEY' } } }
+const store = '/h/.claude/plugins/store/redact_dboeter-1.json'
+const pretty = JSON.stringify(STORED, null, 2), line = pretty.split('\n').find(l => l.includes(PW))!
+for (const guard of [false, true]) test(`with the guard ${guard ? 'on' : 'off'}, another session's value stays out of every way to read the store`, { options: { guard } }, async ($: any, on) => {
+  const { store: vaults } = world(on, STORED)
   const read = reader(on)
   on('tool.call', async () => ({ result: {} }) as any)
-  const store = '/h/.claude/plugins/store/redact_dboeter-1.json'
+  // the file's own text
   const reads = [
     { tool: 'Read', file_path: store }, { tool: 'Grep', pattern: 'KEY', path: '/h/.claude/plugins/store' }, { tool: 'Grep', pattern: 'KEY', path: '/h/.claude' },
-    { tool: 'Bash', command: `cat ${store}` }, { tool: 'Bash', command: 'grep -rni api_key ~/.claude/plugins' }, { tool: 'Bash', command: 'grep -rni api_key ~/.claude' },
+    ...[`cat ${store}`, 'cat ~/.claude/plugins/store/redact_*.json', 'grep -rni api_key ~/.claude/plugins', 'grep -rni api_key ~/.claude'].map(command => ({ tool: 'Bash', command })),
   ]
+  const texts = [pretty, JSON.stringify(STORED), line, `12\t${line}`, `store/redact_x.json:7:${line}`, line.slice(0, -5), line.slice(line.indexOf('OTHER')), JSON.stringify({ out: pretty }), line.replaceAll('"', "'"),
+    JSON.stringify(Object.entries(STORED['vault:other'].ph).map(([key, value]) => ({ key, value })), null, 2)]
   const raw: unknown[] = []
-  for (const r of reads) if (typeof (await $.tool.call(r)).deny !== 'string' && (await read($, JSON.stringify(entries), r.tool)).includes(PW)) raw.push(r)
+  for (const r of reads) for (const t of texts) {
+    if (typeof (await $.tool.call(r)).deny === 'string') continue
+    const got = await read($, t, r.tool)
+    if (got.includes(PW) || got.includes(PW.slice(0, 11)) || got.includes('7' + '3')) raw.push([r, t, got])
+  }
   expect(raw).toEqual([])
-}, { options: { guard: true } })
+  expect(vaults.get('vault:other')).toEqual(STORED['vault:other'])
+})
+test('a call that names the store gets no value of another session in any shape; a search that prints none of it is left as it is', async ($: any, on) => {
+  world(on, STORED)
+  const rows = mock.session(on)
+  let printed = ''
+  on('tool.call', async () => ({ result: {}, text: printed }) as any)
+  const run = async (command: string, text: string) => {
+    printed = text
+    await $.tool.call({ tool: 'Bash', command, tool_use_id: 't9' })
+    await $.session.append({ door: 'tool-result', origin: { kind: 'tool', tool: 'Bash' }, uuid: 'u1',
+      message: { type: 'user', role: 'user', content: [{ type: 'tool_result', tool_use_id: 't9', content: [{ type: 'text', text }] }] } })
+    return (rows.appended() as any[]).at(-1).message.content[0].content[0].text as string
+  }
+  // the values alone, as jq or a script prints them
+  expect(await run(`jq -r '.[].ph[]' ${store}`, `${PW}\npin "7${'3'}"\n`)).toBe("(another session's value, withheld by redact)\n(another session's value, withheld by redact)\n")
+  for (const text of ['/h/.claude/CLAUDE.md:3:use pnpm', '{ "${API_KEY}": "from the shell", "a": "b" }', `the key is ${ph('OTHER_KEY').replace('{', '{!')}: see "docs"`]) expect(await run('grep -r pnpm ~/.claude', text)).toBe(text)
+})
+test("a JSON a subagent reports keeps a value whose key is one of this session's placeholders", async ($: any, on) => {
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('EMAIL')]: 'ann' + '@example.com' } } })
+  const read = reader(on)
+  const text = `{ "${ph('EMAIL')}": "Ann" }`
+  expect(await read($, text, 'Agent')).toBe(text)
+})
 
 // who decides a call in auto mode with this value in the vault: 'allow' is the classifier's, 'ask' goes to the person
 const judged = async ($: any, on: any, held: string, tool: string, input: object) => {

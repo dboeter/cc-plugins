@@ -2,6 +2,8 @@
 
 The plugin's own guard is best effort: a Bash command can spell a path another way, and `claude plugin disable` turns the plugin off. Claude Code's permission rules and managed settings hold where it can't, because Claude Code enforces them itself. [`hardening/`](hardening) holds the two snippets. What masking itself misses (shapes, images, other hooks) is listed under Limits in the [README](README.md); hardening does not change it.
 
+Claude gets no other session's value from the store file, with or without what is below: redact leaves the values out of whatever prints it (a Read, `cat`, `grep -r ~/.claude`, `jq`). The rules below also keep the file from being opened or changed at all. A copy of it in another shape, such as base64, gets past the first, so the two work together.
+
 ## 1. Permission rules
 
 Add the entries of [`hardening/user-settings.json`](hardening/user-settings.json) to the `permissions.deny` and `permissions.ask` lists in `~/.claude/settings.json`, after the ones you have. Claude Code applies them to the running session on save.

@@ -281,10 +281,12 @@ const knownOf = (h: Held) => {
   const pattern = (of: (f: Form) => string) => {
     const any = (forms: Form[]) => forms.sort((a, b) => b.text.length - a.text.length).map(of).join('|')
     const apart = (forms: Form[]) => forms.length ? [`(?<!\\w)(?:${any(forms)})(?!\\w)`] : []
-    return new RegExp([...apart(spans), ...anywhere.length ? [any(anywhere)] : [], ...apart(words)].join('|'), 'g')
+    // tens of thousands of values are more than the engine takes in one pattern
+    try { const re = new RegExp([...apart(spans), ...anywhere.length ? [any(anywhere)] : [], ...apart(words)].join('|'), 'g'); re.test(''); return re } catch { throw new Error(TOO_MANY) }
   }
   return h.known = { re: pattern(f => f.src!), full: pattern(f => f.full), alt, multi, enc, bent }
 }
+const TOO_MANY = 'this session holds more values than redact can look for. Forget some in /redact, or start a new session'
 const knownIn = (k: Known, s: string) => s.includes('\\') ? k.full : k.re
 // A match spanning lines restores to its lines alone, as they stood: the prefixes (a line number, an
 // indent) are how a tool showed it, not part of it. Where the value has line breaks of its own, a
@@ -332,6 +334,17 @@ export const mask = (s: string, h: Held, patterns: readonly Pattern[]) => {
   return ruled.split(PH_SPLIT).map((part, i) => i % 2 ? placeholder(part) : text(part)).join('')
 }
 
+// Another session's vault, printed from the plugin's store file: the store keeps every session's in
+// one file, and this session knows its own values only. An entry there is a placeholder as a JSON
+// key and its value as a string, on one line, so that is what is left out, to the line's end: with
+// the key cut short (`grep -o 'KEY.*'`), escaped in another JSON text, quoted as Python prints it or
+// as jq's to_entries splits it. `values` are every vault's, for what a call that names the file
+// printed in a shape of its own.
+const THEIRS = "(another session's value, withheld by redact)"
+const ENTRY = /((?<![\w{$.-])[A-Z0-9_]*[A-Z_][A-Z0-9_]*\}\\*["'](?:\s*,\s*\\*["']value\\*["'])?\s*:\s*)\\*["'][^\n]*/g
+export const withhold = (s: string, values: readonly string[] = []) =>
+  values.reduce((acc, v) => acc.split(v).join(THEIRS), s.replace(ENTRY, `$1"${THEIRS}"`))
+
 // The real values back in a string, and an escaped placeholder as its literal text; `missing`
 // collects the placeholders the vault does not hold.
 export const restore = (s: string, h: Held, missing?: Set<string>) =>
@@ -366,6 +379,8 @@ const blocks = (content: any, f: (s: string) => string): any => {
     : b)
   return out.some((b: any, i: number) => b.text !== content[i].text || b.content !== content[i].content) ? out : content
 }
+// the calls whose results a row holds
+const blockIds = (content: any): string[] => Array.isArray(content) ? content.flatMap((b: any) => typeof b?.tool_use_id === 'string' ? [b.tool_use_id] : []) : []
 // a /redact command line as the engine records it, its arguments in group 2
 const REDACT_ARGS = /(<command-name>\/redact<\/command-name>[\s\S]*?<command-args>)[\s\S]*?(<\/command-args>)/g
 const WITHHELD = 'redact: withheld, as masking it failed. Tell the user; the redact plugin needs a look.'
@@ -409,6 +424,9 @@ const json = (rules: readonly unknown[]) => JSON.stringify({ rules }, null, 2) +
 // each session's vault, under its id, in the store; one untouched this long is dropped
 const VAULT = 'vault:'
 const KEEP_MS = 30 * 24 * 3600 * 1000
+// what $.store.set says when the store, or one value, would pass its limit, in characters
+const FULL = /the (?:store would be|value is) (\d+) characters, over the (\d+) limit/
+const FULL_OWN = "its store is full (4 MiB) with this session's values alone. Forget some in /redact, or start a new session"
 // how long the desktop pane's show draws a value
 const PEEK_MS = 10_000
 
@@ -441,14 +459,15 @@ export const migrate = (t: string) => {
 // did not compile and how many did (`extra`), and the status line last set. These helpers sit at
 // the top of the file because the engine only follows `$` into such functions. `rewritten` and
 // `asked` name the shell calls now running whose command redact changed, and those a permission rule
-// asks about with their values in them.
+// asks about with their values in them; `theirs` has every vault's values for a call that named the
+// store file, until its row is kept.
 type Tab = 'session' | 'rules'
 // help and guide open Session with its help shown: the Help tab became a toggle on each tab
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
 // A value from the rules file's `values`: its text, label, ignoreCase, and its index in the raw list
 type Val = { text: string; label: string; ci: boolean; at: number }
 type Kept = { rules: unknown[]; compiled: Pattern[]; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; theirs: Map<string, string[]>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -787,7 +806,7 @@ const pin = async ($: EngineInterface, k: Kept, value: string) => {
     const t = trialOf(h)
     mint(t, value, 'SECRET', PICKED)
     t.v.at = await $.clock.now()
-    await $.store.set(VAULT + h.id, t.v)
+    await storeVault($, h.id, t.v)
     // Clean before and after the save, nothing changed the vault (every mint and drop dirties
     // it): what was saved is it with the pick. Else it stays dirty, and the next save writes it.
     const untouched = !h.dirty
@@ -800,7 +819,7 @@ const pin = async ($: EngineInterface, k: Kept, value: string) => {
       // a mint always moves `n` or `vn`, so a mint and a forget during the save still read as a change
       const state = () => JSON.stringify([h.v.n, h.v.vn, h.v.ph])
       const was = state()
-      try { h.v.at = await $.clock.now(); await $.store.set(VAULT + h.id, h.v); if (state() === was) h.dirty = false }
+      try { h.v.at = await $.clock.now(); await storeVault($, h.id, h.v); if (state() === was) h.dirty = false }
       catch { return { h, said: `masked as ${p} for now, but not saved yet: it is saved before anything more is sent to Claude` } }
     }
     return { h, said: `masked as ${p}: this exact text, ${standsOut(value) ? 'wherever it stands' : 'as a whole word'}, from now on. Rows already sent to Claude keep it` }
@@ -824,9 +843,47 @@ const keep = ($: EngineInterface, k: Kept, h: Held) => {
   return k.saving = k.saving.catch(() => {}).then(async () => {
     if (!h.dirty) return
     h.dirty = false
-    try { h.v.at = await $.clock.now(); await $.store.set(VAULT + h.id, h.v) }
+    try { h.v.at = await $.clock.now(); await storeVault($, h.id, h.v) }
     catch (err) { h.dirty = true; throw err }
   })
+}
+// Writes a vault to the store. The store holds 4 MiB for all sessions: full, the vaults unused
+// longest make room, a tenth of it, so the next saves need not drop more. A vault that is too big on
+// its own drops none.
+const storeVault = async ($: EngineInterface, id: string, v: Vault) => {
+  const key = VAULT + id
+  const set = () => $.store.set(key, v).then(() => undefined, err => { const m = FULL.exec(String((err as Error)?.message ?? err)); if (m) return m; throw err })
+  let full = await set()
+  if (!full) return
+  const size = (x: unknown) => JSON.stringify(x, null, 2)?.length ?? 0, limit = Number(full[2])
+  if (size(v) > limit) throw new Error(FULL_OWN)
+  const others: { key: string; at: number; size: number }[] = []
+  for (const other of await $.store.keys()) {
+    if (!other.startsWith(VAULT) || other === key) continue
+    const x: any = await $.store.get(other)
+    others.push({ key: other, at: typeof x?.at === 'number' ? x.at : 0, size: size(x) })
+  }
+  others.sort((a, b) => b.at - a.at)
+  let gone = 0
+  while (full) {
+    let need = Number(full[1]) - limit + limit / 10
+    if (!others.length) throw new Error(FULL_OWN)
+    while (need > 0 && others.length) { const x = others.pop()!; await $.store.delete(x.key); need -= x.size; gone++ }
+    full = await set()
+  }
+  told($, `redact: its store was full (4 MiB), so it dropped the values of the ${gone === 1 ? 'session' : `${gone} sessions`} unused longest. Resumed, ${gone === 1 ? 'that one refuses its' : 'those refuse their'} placeholders.`)
+}
+// a call that names the store's folder or file
+const STORE_FILE = /plugins[\\/]+store\b|\bredact_[\w.*?-]*\.json\b|\bstore[\\/]+redact/i
+// Every value in the store, longest first, as it is and as the file spells it
+const inStore = async ($: EngineInterface) => {
+  const all = new Set<string>()
+  for (const key of await $.store.keys()) {
+    const v: any = key.startsWith(VAULT) ? await $.store.get(key) : undefined
+    // a shorter one would take pieces out of ordinary words
+    for (const x of Object.values(v?.ph ?? {})) if (typeof x === 'string' && x.length >= 4) all.add(x).add(JSON.stringify(x).slice(1, -1))
+  }
+  return [...all].sort((a, b) => b.length - a.length)
 }
 // Marks the session's vault as used now, so `prune` goes by last use: a session resumed for weeks
 // that masks nothing new keeps its vault. In the save queue, so it never lands over a newer copy.
@@ -834,7 +891,7 @@ const touch = ($: EngineInterface, k: Kept) => k.saving = k.saving.catch(() => {
   const h = await hold($, k)
   if (!Object.keys(h.v.ph).length) return // an empty vault is not stored
   h.v.at = await $.clock.now()
-  await $.store.set(VAULT + h.id, h.v)
+  await storeVault($, h.id, h.v)
 })
 const GUIDE_ID = 'redact:placeholders'
 export const PLACEHOLDER_GUIDE = [
@@ -876,6 +933,28 @@ const masker = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[]) =>
   const h = await hold($, k)
   const patterns = [...k.compiled, ...fixed]
   return { h, m: (s: string) => mask(s, h, patterns), done: async () => { await keep($, k, h); badge($, k, h) } }
+}
+// Why a hook failed, for the person, Claude or the debug log. The cause can quote a value: what the
+// vault holds or a rule matches is hidden in it first, and with no vault to hide it with it is not
+// given. Never throws, as a .catch calls it.
+const cause = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], error: { kind: string; message?: string }) => {
+  const what = error.kind === 'timeout' ? 'it took too long' : 'it failed', message = error.message
+  if (!message) return what
+  // redact's own words hold no value
+  const own = [FULL_OWN, TOO_MANY].find(x => message.includes(x))
+  if (own) return own
+  const h = await hold($, k).catch(() => undefined)
+  if (!h) return 'the vault could not be read'
+  try {
+    const said = seen(mask(message.slice(0, 2000), trialOf(h), [...k.compiled, ...fixed]), h).replace(/\s+/g, ' ').slice(0, 200)
+    return error.kind === 'timeout' ? `${what}: ${said}` : said
+  } catch { return what }
+}
+// The same in a line that says what was not masked, logged too.
+const failure = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], where: string, error: { kind: string; message?: string }) => {
+  const said = `redact could not mask ${where} (${await cause($, k, fixed, error)})`
+  try { $.ui.log(said, { to: 'debug' }) } catch {}
+  return said
 }
 // drops the vaults of sessions not used for KEEP_MS (a session's start marks it used); a --resume of one finds its placeholders gone
 const prune = async ($: EngineInterface) => {
@@ -1164,11 +1243,10 @@ export const register: Register = (on, options) => {
   const fromSettings = compile(settings.flatMap(line => lineFault(line) ? [] : [read(line)]), 'pattern from settings')
   const skipped = settings.flatMap((src, i) => lineFault(src) ? [`#${i + 1}`] : [])
   // note: the pane's answer to its last add, remove or forget
-  const kept: Kept = { rules: [], compiled: [], note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
+  const kept: Kept = { rules: [], compiled: [], note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), theirs: new Map(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
   // The tamper guard is off while redact is being developed (it refuses the work on its own
   // files); the tests turn it on with this undeclared option. Default it back to on before release.
   const guarded = options.guard === true
-  const failed = (where: string, kind: string) => `redact could not mask ${where} (${kind})`
 
   on('session.start', async ($, e, next) => {
     try { await $.command.register({ name: 'redact', description: 'See what redact hides from Claude and manage its rules.', argumentHint: USAGE, immediate: true }) }
@@ -1218,7 +1296,7 @@ export const register: Register = (on, options) => {
     const text = m(e.text)
     await done()
     return next(text === e.text ? e : { ...e, text })
-  }).catch((_, _e, next) => ({ drop: `${failed('this prompt', next.error.kind)}, so it was not sent.` }))
+  }).catch(async ($, _e, next) => ({ drop: `${await failure($, kept, fromSettings, 'this prompt', next.error)}, so it was not sent.` }))
 
   // /redact's own arguments are a rule for the rules file, not text for the model.
   on('command.run', async ($, e, next) => {
@@ -1227,7 +1305,8 @@ export const register: Register = (on, options) => {
     const args = m(e.args)
     await done()
     return next(args === e.args ? e : { ...e, args })
-  }).catch((_, e, next) => next.called ? { text: failed(`/${e.command}'s output`, next.error.kind) } : { text: `${failed(`/${e.command}'s arguments`, next.error.kind)}, so it did not run.` })
+  }).catch(async ($, e, next) => next.called ? { text: await failure($, kept, fromSettings, `/${e.command}'s output`, next.error) }
+    : { text: `${await failure($, kept, fromSettings, `/${e.command}'s arguments`, next.error)}, so it did not run.` })
 
   on('skill.prompt', async ($, e, next) => {
     const r = await next(e)
@@ -1235,7 +1314,7 @@ export const register: Register = (on, options) => {
     const text = m(r.text)
     await done()
     return text === r.text ? r : { ...r, text }
-  }).catch((_, e, next) => ({ text: `${failed(`the ${e.skill} skill's text`, next.error.kind)}, so it was left out.` }))
+  }).catch(async ($, e, next) => ({ text: `${await failure($, kept, fromSettings, `the ${e.skill} skill's text`, next.error)}, so it was left out.` }))
 
   // The first message's blocks (CLAUDE.md, the account's email, the date). A rewritten claudeMd
   // text leaves the files behind it unknown, so the engine renders nothing again from them.
@@ -1245,7 +1324,7 @@ export const register: Register = (on, options) => {
     const blocks = r.blocks.map(b => { const text = m(b.text); return text === b.text ? b : { ...b, text } })
     await done()
     return blocks.some((b, i) => b !== r.blocks[i]) ? { ...r, blocks } : r
-  }).catch(($, _e, next) => { told($, `${failed('the first request\'s context (CLAUDE.md, the date)', next.error.kind)}, so it was left out.`); return { blocks: [] } })
+  }).catch(async ($, _e, next) => { told($, `${await failure($, kept, fromSettings, 'the first request\'s context (CLAUDE.md, the date)', next.error)}, so it was left out.`); return { blocks: [] } })
 
   const isActive = (h: Held) => kept.compiled.length + fromSettings.length > 0 || kept.envOn !== false || h.byValue.size > 0
 
@@ -1263,7 +1342,7 @@ export const register: Register = (on, options) => {
     if (!isActive(h) || maskedSections.some(s => s.id === GUIDE_ID)) return changed ? { sections: maskedSections } : r
     return { sections: [...maskedSections, { id: GUIDE_ID, text: PLACEHOLDER_GUIDE, scope: 'session' as const }] }
   }).catch(async ($, e, next) => {
-    told($, `${failed('the system prompt', next.error.kind)}, so only its shared sections were sent.`)
+    told($, `${await failure($, kept, fromSettings, 'the system prompt', next.error)}, so only its shared sections were sent.`)
     return { sections: (await next(e)).sections.filter(s => s.scope === 'shared') }
   })
 
@@ -1293,10 +1372,10 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     if (typeof r.text !== 'string') return r
     const { m, done } = await masker($, kept, fromSettings)
-    const text = m(r.text)
+    const text = m(withhold(r.text))
     await done()
     return text === r.text ? r : { ...r, text }
-  }).catch(($, e, next) => { told($, `${failed(`an injected ${e.type}`, next.error.kind)}, so it was left out.`); return { text: null } })
+  }).catch(async ($, e, next) => { told($, `${await failure($, kept, fromSettings, `an injected ${e.type}`, next.error)}, so it was left out.`); return { text: null } })
 
   // An MCP server's words about its tools; the built-in tools' are the engine's own.
   on('tool.describe', async ($, e, next) => {
@@ -1306,7 +1385,7 @@ export const register: Register = (on, options) => {
     const description = m(r.description)
     await done()
     return description === r.description ? r : { ...r, description }
-  }).catch(async (_, e, next) => ({ ...(await next(e)), description: 'redact: withheld, as masking it failed.' }))
+  }).catch(async ($, e, next) => { void failure($, kept, fromSettings, `the description of ${e.tool}`, next.error); return { ...(await next(e)), description: 'redact: withheld, as masking it failed.' } })
 
   // Every row a conversation keeps, a subagent's too: what the transcript stores and the next
   // request sends. The model's response holds no value it never saw, and a notice is never sent.
@@ -1318,10 +1397,18 @@ export const register: Register = (on, options) => {
     const scrubbed = blocks(e.message.content, s => s.replace(REDACT_ARGS, '$1$2'))
     if (e.door === 'notice') return next(scrubbed === e.message.content ? e : { ...e, message: { ...e.message, content: scrubbed } })
     const { m, done } = await masker($, kept, fromSettings)
-    const content = blocks(scrubbed, m)
+    // Another session's vault in it, printed off the store. Not in what an agent or the model wrote:
+    // that was masked as it was read, and a placeholder of this session in it can be a JSON key.
+    const byAgent = e.door === 'delivery' || e.door === 'compaction' || (e.origin.kind === 'tool' && /^(?:Agent|Task|SendMessage)$/.test(e.origin.tool))
+    const ids = blockIds(scrubbed), theirs = ids.flatMap(id => kept.theirs.get(id) ?? [])
+    const content = blocks(scrubbed, byAgent ? m : s => m(withhold(s, theirs)))
     await done()
+    for (const id of ids) kept.theirs.delete(id)
     return next(content === e.message.content ? e : { ...e, message: { ...e.message, content } })
-  }).catch((_, e, next) => next({ ...e, message: { ...e.message, content: blocks(e.message.content, () => WITHHELD) } }))
+  }).catch(($, e, next) => {
+    void failure($, kept, fromSettings, `a row (${e.door})`, next.error)
+    return next({ ...e, message: { ...e.message, content: blocks(e.message.content, () => WITHHELD) } })
+  })
 
   // A message leaving for another agent or session (SendMessage, `$.session.send`): tool.call
   // restored its placeholders, so it is masked again. Only a subagent of this session shares its
@@ -1334,7 +1421,7 @@ export const register: Register = (on, options) => {
     await done()
     const text = await sharesVault($, e.to, e.agentId) ? masked : masked.replace(PH_OR_ESC, (_p, _esc, body: string) => '${!' + body)
     return next(text === e.text ? e : { ...e, text })
-  }).catch(() => ({ isDelivered: false, reason: 'redact: this message was not sent, as masking it failed.' }))
+  }).catch(async ($, _e, next) => ({ isDelivered: false, reason: `${await failure($, kept, fromSettings, 'this message', next.error)}, so it was not sent.` }))
 
   // ---- Restoring: the real values, where they run or are drawn on this machine.
 
@@ -1358,6 +1445,10 @@ export const register: Register = (on, options) => {
     if (guarded && await tamper($, input, await place($, kept))) {
       return { deny: `this call would reach the redact plugin's own config (its rules file, its store of vaults, or its entries in a settings file), which decides what gets masked. Ask the user to make that change: they edit the file themselves, or use /redact show.` }
     }
+    if (e.tool_use_id && STORE_FILE.test(JSON.stringify(e))) {
+      if (kept.theirs.size > 20) kept.theirs.clear() // calls whose rows never came
+      kept.theirs.set(e.tool_use_id, await inStore($))
+    }
     const written: unknown = (e as any).command
     if (!h || !SHELLS.includes(e.tool) || typeof written !== 'string') return next(input)
     const { tool, tool_use_id: id, agentId: _agent, ...given } = input as any
@@ -1372,12 +1463,11 @@ export const register: Register = (on, options) => {
       kept.asked.delete(id)
       for (const name of await giveBack($, kept.vars, run.lent)) told($, `redact could not unset REDACT_${name}: commands started from now on can read its value`)
     }
-  }).catch(async (_, e, next) => ({
-    // No work here, the grace is 1 s. `called`: the tool ran, so retrying repeats it.
-    deny: next.called
-      ? `${e.tool} ran, but its output is withheld: the redact plugin failed after it (${next.error.kind}).`
-      : `${e.tool} did not run: the redact plugin failed before it (${next.error.kind}).`,
-  }))
+  }).catch(async ($, e, next) => {
+    // `called`: the tool ran, so retrying repeats it
+    const why = await cause($, kept, fromSettings, next.error)
+    return { deny: next.called ? `${e.tool} ran, but its output is withheld: the redact plugin failed after it (${why}).` : `${e.tool} did not run: the redact plugin failed before it (${why}).` }
+  })
 
   // A rule that asks about a command as its values make it still asks, though the command itself
   // now holds variables in their place.

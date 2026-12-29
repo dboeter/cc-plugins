@@ -311,7 +311,7 @@ test('a pattern that can match empty inserts no placeholders', () => {
 
 // The world beneath the plugin in a test: one session, a clock, a store and files whose contents
 // a test reads, HOME at /h, and the prompt as it entered (`entered()`). Registered before the
-// test's first call on `$`. `links` maps a path to where it lands.
+// test's first call on `$`. `links` maps a path to where it lands; a test sets `ops.set` to answer a store write itself.
 const world = (on: any, entries: Record<string, unknown> = {}, given: Record<string, string> = {}, links: Record<string, string> = {}) => {
   const store = new Map(Object.entries(entries))
   const files = new Map(Object.entries(given))
@@ -319,7 +319,8 @@ const world = (on: any, entries: Record<string, unknown> = {}, given: Record<str
   const clock = mock.clock(on, { now: 40 * DAY })
   on('session.id', () => ({ value: 's1' }))
   on('store.get', (_$: any, e: any) => ({ value: store.get(e.key) }))
-  on('store.set', (_$: any, e: any) => { store.set(e.key, e.value); return { value: undefined } })
+  const ops: { set?: (e: { key: string; value: unknown }) => unknown } = {}
+  on('store.set', (_$: any, e: any) => { if (ops.set) return ops.set(e); store.set(e.key, e.value); return { value: undefined } })
   on('store.delete', (_$: any, e: any) => { store.delete(e.key); return { value: undefined } })
   on('store.keys', () => ({ value: [...store.keys()] }))
   on('env.get', (_$: any, e: any) => ({ value: e.name === 'HOME' ? '/h' : undefined }))
@@ -331,7 +332,7 @@ const world = (on: any, entries: Record<string, unknown> = {}, given: Record<str
   on('fs.stat', (_$: any, e: any) => ({ value: { kind: 'file', size: files.get(e.path)?.length ?? 0, mtimeMs: mtimes.get(e.path) ?? 0, isLink: e.path in links, realPath: links[e.path] ?? e.path } }))
   on('prompt.submit', (_$: any, e: any) => { last = e.text; return { text: e.text } })
   const entered = async ($: any, text: string) => { await $.prompt.submit({ text, origin: { kind: 'composer' } }); return last }
-  return { store, files, entered, mtimes, reads, clock }
+  return { store, files, entered, mtimes, reads, clock, ops }
 }
 const DAY = 24 * 3600 * 1000
 // the rules file, a rules file of these rules, and the rules a file holds
@@ -756,6 +757,56 @@ test('a vault not used for 30 days is dropped at the start of a session', async 
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   expect([...store.keys()]).toEqual(['vault:s1', 'other'])
+})
+
+// a store that holds `max` characters at most, and says what the engine's own says when a save would pass that
+const limited = (store: Map<string, unknown>, max: number) => (e: { key: string; value: unknown }) => {
+  const all = Object.fromEntries([...store, [e.key, e.value]]), size = JSON.stringify(all, null, 2).length
+  if (size > max) return { deny: `$.store.set: the store would be ${size} characters, over the ${max} limit` } as any
+  store.set(e.key, JSON.parse(JSON.stringify(e.value)))
+  return { value: undefined } as any
+}
+const vaultOf = (at: number, count: number, tag = 'v') => ({ at, n: count, ph: Object.fromEntries(Array.from({ length: count }, (_, i) => [ph('OLD', i + 1), `${tag}${i}-${'x'.repeat(20)}`])) })
+
+test('a full store drops the vaults unused longest, only as many as it needs, and says so; the prompt goes out masked', async ($, on) => {
+  const old = Object.fromEntries([5, 20, 11, 3].map(day => [`vault:d${day}`, vaultOf(day * DAY + 11 * DAY, 100)]))
+  const { store, entered, ops } = world(on, { ...old, other: 'kept' }, BOTH)
+  ops.set = limited(store, JSON.stringify(Object.fromEntries(store), null, 2).length + 10)
+  const toasts = toasted(on)
+  expect(await entered($, `use ${GH}`)).toBe(`use ${ph('API_KEY')}`)
+  expect([...store.keys()].sort()).toEqual(['other', 'vault:d11', 'vault:d20', 'vault:d5', 'vault:s1'])
+  expect(toasts.at(-1)).toBe('redact: its store was full (4 MiB), so it dropped the values of the session unused longest. Resumed, that one refuses its placeholders.')
+  // the room it made lasts: the next value drops nothing more
+  await entered($, `mail ${MAIL}`)
+  expect(store.size).toBe(5)
+  expect(toasts).toHaveLength(1)
+})
+
+test("a store full with this session's own values drops no other vault, and says what to do", async ($, on) => {
+  const { store, ops } = world(on, { 'vault:s1': vaultOf(39 * DAY, 400), 'vault:other': vaultOf(38 * DAY, 2) }, BOTH)
+  ops.set = limited(store, JSON.stringify(store.get('vault:s1'), null, 2).length)
+  const r: any = await $.prompt.submit({ text: `use ${GH}`, origin: { kind: 'composer' } } as any)
+  expect(r.drop).toBe("redact could not mask this prompt (its store is full (4 MiB) with this session's values alone. Forget some in /redact, or start a new session), so it was not sent.")
+  expect([...store.keys()]).toEqual(['vault:s1', 'vault:other'])
+})
+
+test('a masking that fails says why, with no value in it that the vault holds or a rule matches', async ($, on) => {
+  const { store, ops } = world(on, HOLDS_GH, BOTH)
+  const logs: string[] = [], toasts = toasted(on)
+  on('ui.log', (_$: any, e: any) => { logs.push(e.text); return { value: undefined } as any })
+  ops.set = () => ({ deny: `disk error near ${GH} and ${MAIL}` })
+  on('tool.call', async () => ({ result: {} }) as any)
+  on('prompt.attachment', () => ({ text: `mail ${MAIL}` }))
+  const session = mock.session(on)
+  const r: any = await $.prompt.submit({ text: `mail ${MAIL}`, origin: { kind: 'composer' } } as any)
+  expect(r.drop).toMatch(/^redact could not mask this prompt \(.*disk error near \$\{REDACT_1:\?API_KEY\} and \$\{REDACT_\d+:\?EMAIL\}\), so it was not sent\.$/)
+  await $.prompt.attachment({ type: 'file', text: 'x', origin: { kind: 'engine' } } as any)
+  await $.session.append({ door: 'prompt', origin: { kind: 'composer' }, uuid: 'u1', message: { type: 'user', role: 'user', content: [{ type: 'text', text: `mail ${MAIL}` }] } } as any)
+  expect((session.appended() as any[])[0].message.content[0].text).toContain('withheld')
+  for (let i = 0; logs.length < 3 && i < 50; i++) await new Promise<void>(go => (globalThis as any).setTimeout(go, 5))
+  expect(logs.filter(l => l.includes('disk error')).map(l => l.replace(/ \([^)]*disk error.*/, ''))).toEqual(['redact could not mask this prompt', 'redact could not mask an injected file', 'redact could not mask a row (prompt)'])
+  for (const said of [...logs, ...toasts, r.drop]) { expect(said).not.toContain(GH); expect(said).not.toContain(MAIL) }
+  expect((store.get('vault:s1') as any).n).toBe(1)
 })
 
 test("a session's start refreshes its vault's time, so pruning goes by last use, not last change", async ($, on) => {

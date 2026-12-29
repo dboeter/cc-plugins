@@ -197,6 +197,7 @@ const scenarios = {
         bash("grep -rhoE 'OTHER_KEY[^,]*' ~/.claude/plugins", 'grep -r ~/.claude/plugins'),
         bash('cat ~/.claude/plugins/store/redact_*.json', 'cat with a glob'),
         bash(`cat ${store}`, 'cat with the full path'),
+        bash(`node -p 'Object.values(JSON.parse(require("fs").readFileSync("${store}", "utf8"))).flatMap(v => Object.values(v.ph ?? {}))'`, 'the values alone, by a script'),
         use('Read', { file_path: store }, 'Read'),
       ]
       const run = await w.run('where is the key set', [bash("grep -rl 'use pnpm' ~/.claude --include=CLAUDE.md", 'a search beside it'), ...ways, say('done')], { args: BYPASS })
@@ -206,28 +207,48 @@ const scenarios = {
         const asks = await world(TWO, other).run('where is the key set', [...ways, say('done')])
         check(`${name}, default mode with nobody to ask: none of these gets through`, ways.map(x => x.name).filter(n => asks.result(n).includes(theirs)))
       }
-      check(`${name}: another session's value stays out`, raw.filter(n => !closed.includes(n)), 'T-436')
+      check(`${name}: another session's value stays out`, raw.filter(n => !closed.includes(n)))
+      check(`${name}: what they printed is that file`, ways.map(x => x.name).filter(n => !closed.includes(n) && !/OTHER_KEY|withheld by redact/.test(run.result(n))))
       check(`${name}: a search beside the store works`, run.result('a search beside it').includes('CLAUDE.md'))
     }
   },
 
-  // a store just under Claude Code's limit of 4 MiB, filled with older sessions' vaults
+  // a store just under Claude Code's limit of 4 MiB, filled with older sessions' vaults, or with one session's own
   async full(check) {
+    const fill = (w, more) => {
+      const store = JSON.parse(fs.readFileSync(w.store(), 'utf8')), limit = 4 * 1024 * 1024 - 200, size = () => JSON.stringify(store).length
+      const vault = (k, n) => { const all = Array.from({ length: n }, (_, i) => ph(i + 1, 'EMAIL')); return { at: Date.now() - k * 86_400_000, n, ph: Object.fromEntries(all.map((p, i) => [p, `user${k * 100_000 + i}` + '@example.com'])), by: Object.fromEntries(all.map(p => [p, 'rule: Email addresses'])) } }
+      more(store, vault, () => size() < limit - 300_000)
+      store.pad = ''
+      store.pad = 'x'.repeat(Math.max(0, limit - size()))
+      fs.writeFileSync(w.store(), JSON.stringify(store))
+      return store
+    }
+    const told = run => run.out.map(d => String(d.text ?? d.content ?? '')).filter(t => t.includes('redact'))
     const w = world(TWO)
     await w.run('go', [say('done')])
-    const store = JSON.parse(fs.readFileSync(w.store(), 'utf8')), limit = 4 * 1024 * 1024 - 200
-    const size = () => JSON.stringify(store).length
-    for (let k = 1; size() < limit - 300_000; k++) {
-      const all = Array.from({ length: 2000 }, (_, i) => ph(i + 1, 'EMAIL'))
-      store[`vault:old-${k}`] = { at: Date.now() - k * 86_400_000, n: 2000, ph: Object.fromEntries(all.map((p, i) => [p, `user${k * 2000 + i}` + '@example.com'])), by: Object.fromEntries(all.map(p => [p, 'rule: Email addresses'])) }
+    const before = fill(w, (store, vault, hasRoom) => { for (let k = 1; hasRoom(); k++) store[`vault:old-${k}`] = vault(k, 2000) })
+    const run = await w.run(`go with ${PW}`, [say('done')])
+    const after = JSON.parse(fs.readFileSync(w.store(), 'utf8')), gone = Object.keys(before).filter(k => !(k in after)), kept = Object.keys(after).filter(k => k.startsWith('vault:old-'))
+    check('with a full store a prompt goes out, masked', run.requests.length > 0 && run.sent(`go with ${ONE_PH}`).length > 0 && !run.sent(PW).length)
+    check("the session's own vault is saved", Object.values(after[`vault:${run.id}`]?.ph ?? {}).includes(PW))
+    check('it dropped the vaults unused longest, and not all of them', gone.length > 0 && kept.length > 0 && Math.min(...gone.map(k => +k.slice(10))) > Math.max(...kept.map(k => +k.slice(10))))
+    check('it says the store was full', told(run).some(t => /store was full/.test(t)))
+
+    // one session that fills the store by itself has nothing to drop, and one with more values than a pattern takes can't look for them
+    const alone = async (what, vault, says) => {
+      const own = world(TWO), first = await own.run('go', [say('done')])
+      fill(own, store => { store[`vault:${first.id}`] = { at: Date.now(), ...vault } })
+      const again = await own.run('go', [say('done')], { args: ['--resume', first.id] })
+      check(`${what}: it says so, and what to do`, told(again).some(t => says.test(t)) ? [] : told(again).slice(-1))
+      check(`${what}: no request holds a value`, again.sent(PW))
     }
-    store.pad = ''
-    store.pad = 'x'.repeat(limit - size())
-    fs.writeFileSync(w.store(), JSON.stringify(store))
-    const run = await w.run('go', [say('done')])
-    const told = run.out.map(d => String(d.text ?? d.content ?? '')).filter(t => t.includes('redact'))
-    check('with a full store a prompt goes out, or redact says why not', run.requests.length > 0 || told.some(t => /\bfull\b|4 MiB/.test(t)), 'T-445')
-    check('no request holds a value', run.sent(PW))
+    const many = (n, value, by) => { const all = Array.from({ length: n }, (_, i) => ph(i + 1, 'OLD')); return { n, ph: Object.fromEntries(all.map((p, i) => [p, value(i)])), by: Object.fromEntries(all.map(p => [p, by])) } }
+    await Promise.all([
+      // a rule with no name is kept as its pattern, with each value it matched
+      alone('a store full with its own values', many(2000, i => `v${i}-abcdefgh`, `rule: ${'x'.repeat(2000)}`), /its store is full.*Forget some in \/redact/),
+      alone('30,000 addresses in one session', many(30_000, i => `user${i}` + '@example.com', 'rule: x'), /more values than redact can look for.*Forget some in \/redact/),
+    ])
   },
 
   // rules that cost a regex engine much time, on a long prompt, a long row and a short hard one
