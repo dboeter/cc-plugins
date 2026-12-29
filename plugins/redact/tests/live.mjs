@@ -81,12 +81,14 @@ const scenarios = {
       ...Object.fromEntries(SHAPES.map((s, i) => [`shape-${i}.txt`, s.text])),
     })
     const run = await w.run('go', [
-      bash('cat .env'), bash('cat apps/web/.env'), use('Read', { file_path: w.at('apps/web/.env') }, 'Read apps/web/.env'), ...SHAPES.map((s, i) => bash(`cat shape-${i}.txt`, s.name)), say('done'),
+      bash('cat .env'), bash('(cd apps/web && cut -d= -f2 .env)', 'cut in apps/web'), bash('cat apps/web/.env'), use('Read', { file_path: w.at('apps/web/.env') }, 'Read apps/web/.env'), ...SHAPES.map((s, i) => bash(`cat shape-${i}.txt`, s.name)), say('done'),
     ], { args: BYPASS })
-    for (const s of SHAPES) check(`a value is masked ${s.name}`, !run.result(s.name).includes(s.raw), s.gap)
+    // a placeholder has to stand there too: a command that printed nothing holds no value either
+    for (const s of SHAPES) check(`a value is masked ${s.name}`, !run.result(s.name).includes(s.raw) && run.result(s.name).includes('REDACT_'), s.gap)
     check('an ordinary setting stays readable', run.result('cat .env').includes('APP_NAME=customer-portal'), 'T-434')
     check('a weak password is masked where the key says it is one', !run.result('cat .env').includes(weak), 'T-434')
-    check("a subfolder's .env is masked", ['cat apps/web/.env', 'Read apps/web/.env'].filter(n => run.result(n).includes(deeper)), 'T-448')
+    check("a subfolder's .env is masked", ['cut in apps/web', 'cat apps/web/.env', 'Read apps/web/.env'].filter(n => run.result(n).includes(deeper) || !run.result(n).includes(':?WEB_SECRET}')))
+    check('and no request holds its value', run.sent(deeper))
   },
 
   // passwords that hold shell characters, in every place of a command

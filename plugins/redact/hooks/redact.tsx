@@ -1138,7 +1138,7 @@ const reread = async <T,>($: EngineInterface, seen: Seen, path: string, parse: (
   seen.set(path, { sig, got })
   return { got, changed: true }
 }
-const seed = async ($: EngineInterface, h: Held, dir: string, seen: Seen, skip: readonly string[] = []) => {
+const seed = async ($: EngineInterface, h: Held, dir: string, seen: Seen, skip: readonly string[] = [], prefix = '') => {
   let added = 0
   const base = dir.replace(/[\\/]+$/, '')
   const entries = (await $.fs.list(dir)).filter(f => f.kind !== 'dir').map(f => f.name).sort()
@@ -1153,21 +1153,79 @@ const seed = async ($: EngineInterface, h: Held, dir: string, seen: Seen, skip: 
   for (const name of names) {
     const path = /^(?:[\\/]|[A-Za-z]:)/.test(name) ? name : `${base}/${name}`
     const { got, changed } = await reread($, seen, path, envValues)
-    if (!changed) continue
-    for (const { key, value } of got) {
-      if (skip.includes(key) || !isEnvSecret(key, value)) continue
-      const upper = key.toUpperCase().replace(/[.-]/g, '_'), label = LABEL.test(upper) ? upper : 'ENV'
-      if (!h.byValue.has(value)) added++
-      for (const { text, suffix } of [{ text: value, suffix: '' }, ...urlParts(value).filter(x => isEnvSecret(key + x.suffix, x.text))]) {
-        const had = h.byValue.has(text)
-        const p = mint(h, text, label + suffix, `${name}: ${key}`)
-        // a new variant keeps its base's `by`, so the key it came from is kept by being new
-        if (!had || h.v.by?.[p] === `${name}: ${key}`) (h.v.env ??= {})[p] = key
-      }
-    }
+    if (changed) for (const x of got) if (put(h, x, prefix + name, skip)) added++
   }
   return added
 }
+// One env value in the vault, and the parts of it that come back alone; whether it was new.
+const put = (h: Held, { key, value }: { key: string; value: string }, file: string, skip: readonly string[]) => {
+  if (skip.includes(key) || !isEnvSecret(key, value)) return false
+  const upper = key.toUpperCase().replace(/[.-]/g, '_'), label = LABEL.test(upper) ? upper : 'ENV', by = `${file}: ${key}`
+  const isNew = !h.byValue.has(value)
+  for (const { text, suffix } of [{ text: value, suffix: '' }, ...urlParts(value).filter(x => isEnvSecret(key + x.suffix, x.text))]) {
+    const had = h.byValue.has(text)
+    const p = mint(h, text, label + suffix, by)
+    // a new variant keeps its base's `by`, so the key it came from is kept by being new
+    if (!had || h.v.by?.[p] === by) (h.v.env ??= {})[p] = key
+  }
+  return isNew
+}
+// The env files a text names, as it spells them; no template, and not `process.env` in code. Walked
+// out from each `.env` in it, as a pattern for the whole path takes time quadratic in a long word.
+const envNamed = (s: string) => {
+  const all = new Set<string>(), ends = /[\s'"`<>|;&()=:,]/
+  for (const m of s.matchAll(/\.(?:env|dev\.vars|flaskenv)/gi)) {
+    let from = m.index, to = from + m[0].length
+    while (from > 0 && m.index - from < 300 && !ends.test(s[from - 1]!)) from--
+    while (to < s.length && to - m.index < 100 && !ends.test(s[to]!)) to++
+    const path = s.slice(from, to).replace(/[.,!?*]+$/, ''), name = path.replace(/^.*[\\/]/, '')
+    if (ENV_FILE.test(name) && !TEMPLATE.test(name) && !/(?:^|\.)(?:process|meta|Deno|Bun)\.env$/.test(name)) all.add(path)
+  }
+  return [...all]
+}
+// what stands before `KEY=` on a line a tool prints: a file and a line number, or a diff's + or -
+const PRINTED = /^((?:.*?[:\t→])|\s*\d+-|[+-])(?=(?:export\s+)?[A-Za-z_][\w.-]*\s*=)/
+// Puts the values of an env file outside the folder the session starts in in the vault, once a call
+// or a row names it (`apps/web/.env`), before what was printed of it is masked: that folder's env
+// files as they are now, and each `KEY=value` line printed, which finds them after a `cd`, by a glob,
+// in another commit or on another machine. Nothing looks for such files before that. `bases` are the
+// folders a relative path may start from. A failure is logged, never thrown, as in seedHere.
+const envTouched = async ($: EngineInterface, k: Kept, said: readonly string[], printed: string, bases: readonly string[] = []) => {
+  if (k.envOn === false) return
+  const named = envNamed([...said, printed].join('\n'))
+  if (!named.length) return
+  try {
+    await sync($, k)
+    const h = await hold($, k)
+    if (k.env?.id !== h.id) k.env = { id: h.id, seen: new Map() }
+    const cwd = await $.session.cwd(), home = await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'
+    const isAbsolute = (p: string) => /^(?:[\\/]|[A-Za-z]:)/.test(p)
+    const join = (a: string, b: string) => isAbsolute(b) ? b : `${a.replace(/[\\/]+$/, '')}/${b}`
+    const dirs = new Set<string>()
+    for (const p of named) for (const from of [cwd, ...bases.map(b => join(cwd, b))]) {
+      const dir = join(from, p.replace(/^~(?=[\\/])/, home)).replace(/[\\/][^\\/]*$/, '').replace(/[\\/]\.(?=[\\/]|$)/g, '')
+      if (!/[*?[{]/.test(dir)) dirs.add(dir || '/')
+    }
+    let added = 0
+    for (const dir of [...dirs].slice(0, 50)) {
+      const from = dir === cwd ? '' : `${dir.startsWith(`${cwd}/`) ? dir.slice(cwd.length + 1) : dir}/`
+      added += await seed($, h, dir, k.env.seen, k.envSkip, from).catch(() => 0) // no such folder
+    }
+    const file = named.length === 1 ? named[0]! : 'an env file'
+    for (const line of printed.split(/\r?\n|\\n/)) {
+      if (line.length > 20_000) continue // no line of an env file
+      const before = ENV_LINE.test(line) ? '' : PRINTED.exec(line)?.[1] ?? ''
+      if (TEMPLATE.test(before.replace(/[:\s]*\d*[:\s]*$/, '').replace(/^.*[\\/]/, ''))) continue
+      for (const x of envValues(line.slice(before.length))) if (put(h, x, file, k.envSkip)) added++
+    }
+    await keep($, k, h)
+    badge($, k, h)
+    if (added) told($, `redact: masked ${added} value${added > 1 ? 's' : ''} from ${file} (/redact)`)
+  } catch (err) { $.ui.log(`redact: ${named[0]} not read: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
+}
+// the text in a call's input or a row, and the folders a shell command moves to
+const textsIn = (v: unknown) => { const all: string[] = []; deep(v, s => (all.push(s), s)); return all }
+const movesTo = (said: readonly string[]) => said.flatMap(s => [...s.matchAll(/(?:^|[\s;&|(])(?:cd|pushd|-C|--cwd|--prefix|--directory)[\s=]+(['"]?)([^\s'";&|()]+)\1/g)].map(m => m[2]!))
 // Puts the rules file's values in this session's vault, as `value: LABEL`; again only when the
 // session id or the rules file's text changed, so a value forgotten in the pane stays out until then.
 const seedValues = async ($: EngineInterface, k: Kept) => {
@@ -1456,6 +1514,7 @@ export const register: Register = (on, options) => {
   on('prompt.attachment', async ($, e, next) => {
     const r = await next(e)
     if (typeof r.text !== 'string') return r
+    await envTouched($, kept, [], r.text) // an @apps/web/.env
     const { m, done } = await masker($, kept, fromSettings)
     const text = m(withhold(r.text))
     await done()
@@ -1481,6 +1540,8 @@ export const register: Register = (on, options) => {
     // the engine records them empty already, this holds should it stop
     const scrubbed = blocks(e.message.content, s => s.replace(REDACT_ARGS, '$1$2'))
     if (e.door === 'notice') return next(scrubbed === e.message.content ? e : { ...e, message: { ...e.message, content: scrubbed } })
+    // a prompt that names an env file, or a ! command that prints one; a tool's answer had this at tool.call
+    if (e.origin.kind !== 'tool') { const texts = textsIn(scrubbed); await envTouched($, kept, [], texts.join('\n'), movesTo(texts)) }
     const { m, done } = await masker($, kept, fromSettings)
     // Another session's vault in it, printed off the store. Not in what an agent or the model wrote:
     // that was masked as it was read, and a placeholder of this session in it can be a JSON key.
@@ -1535,14 +1596,20 @@ export const register: Register = (on, options) => {
       kept.theirs.set(e.tool_use_id, await inStore($))
     }
     const written: unknown = (e as any).command
-    if (!h || !SHELLS.includes(e.tool) || typeof written !== 'string') return recorded($, kept, fromSettings, e, await next(input), !!h)
+    // what the call prints of an env file is in the vault before its row and its record are masked
+    const answered = async (r: ToolCallResult) => {
+      const { tool: _tool, tool_use_id: _id, ...said } = input as any, texts = textsIn(said)
+      await envTouched($, kept, texts, r.deny ?? r.text ?? textsIn(r.result).join('\n'), movesTo(texts))
+      return recorded($, kept, fromSettings, e, r, !!h)
+    }
+    if (!h || !SHELLS.includes(e.tool) || typeof written !== 'string') return answered(await next(input))
     const { tool, tool_use_id: id, agentId: _agent, ...given } = input as any
     const run = await lend($, kept.vars, h.v.ph, written, command => $.tool.check({ tool, input: { ...given, command } } as any).catch(() => undefined))
     try {
       if (run.deny !== undefined) return { deny: run.deny }
       if (run.command !== written) kept.rewritten.add(id)
       if (run.isHeld) kept.asked.add(id)
-      return await recorded($, kept, fromSettings, e, await next(run.command === written ? e : { ...input, command: run.command } as typeof e), true)
+      return await answered(await next(run.command === written ? e : { ...input, command: run.command } as typeof e))
     } finally {
       kept.rewritten.delete(id)
       kept.asked.delete(id)
