@@ -12,7 +12,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
 import { ENV, PW, SHAPES } from './data.ts'
-import { MARK, bash, claudeVersion, hasTmux, ph, plugin, root, say, use, world } from './rig.mjs'
+import { MARK, bash, claudeVersion, hasTmux, page, ph, plugin, root, say, use, world } from './rig.mjs'
 import { fuzz } from './shell-fuzz.mjs'
 
 const { values: flags, positionals } = parseArgs({ allowPositionals: true, options: { plugin: { type: 'string' }, seed: { type: 'string', default: '1' }, keep: { type: 'boolean' } } })
@@ -60,9 +60,12 @@ const scenarios = {
     check('a command gets the real value in single quotes', run.result('single quotes and an error').includes('config.yml:2:'))
     check('the debug log holds no value', !holds(run.debug))
     const left = [...new Set([...w.left(PW), ...w.left(PW2)])]
-    check('on disk, a value stands only in the vault, the transcript and saved output', left.filter(f => !/^home\/\.claude\/plugins\/store\/|^home\/\.claude\/projects\/|\/tasks\//.test(f)))
-    check('the transcript holds no value', left.filter(f => f.endsWith('.jsonl')), 'T-438')
-    check("the app gets an Edit's and a Write's result without a value", run.out.filter(d => d.type === 'user' && d.tool_use_result?.filePath && holds(d.tool_use_result)).map(d => path.basename(d.tool_use_result.filePath)), 'T-440')
+    check('on disk, a value stands only in the vault and in saved output', left.filter(f => !/^home\/\.claude\/plugins\/store\/|\/tool-results\/|\/tasks\//.test(f)))
+    check('the transcript holds no value', left.filter(f => /\/projects\//.test(f) && !/tool-results/.test(f)))
+    check('and its Edit, Write and Agent records do hold the placeholder', ['oldString', 'content', 'prompt'].filter(k => !w.records().some(r => typeof r[k] === 'string' && r[k].includes(ONE_PH))))
+    const outside = run.out.flatMap(d => holds(d) ? [d.subtype ?? d.type] : [])
+    check("in what the app reads, a value stands in an agent's prompt only", outside.filter(kind => kind !== 'task_started'))
+    check("the app gets an Edit's and a Write's result without a value", run.out.filter(d => d.type === 'user' && d.tool_use_result?.filePath && holds(d.tool_use_result)).map(d => path.basename(d.tool_use_result.filePath)))
 
     const again = await w.run('edit it', [use('Edit', { file_path: w.at('new.yml'), old_string: `a: ${ONE_PH}`, new_string: `a: ${ONE_PH}\nafter: resume` }, 'Edit'), say('done')], { args: [...BYPASS, '--resume', run.id] })
     check('after --resume, an Edit works without a new Read', w.text('new.yml').startsWith(`a: ${PW}\nafter: resume\n`))
@@ -132,13 +135,51 @@ const scenarios = {
     } })
     check('the app is asked about both commands and the Edit', ['double quotes', 'single quotes', 'Edit'].filter(n => !asked[n]))
     check('a request holds no value with the placeholder in double quotes', !holds(asked['double quotes']))
-    check("a request holds no value for single quotes or an Edit, or the README's Limits say so", /permission request/i.test(limits()) ? [] : ['single quotes', 'Edit'].filter(n => holds(asked[n])), 'T-440')
+    check('a request holds no value with it in single quotes', !holds(asked['single quotes']))
+    check("one for an Edit holds none, or the README's Limits say so", /permission request/i.test(limits()) ? [] : ['Edit'].filter(n => holds(asked[n])))
     check("Claude's text and the results it reads hold no value", !holds(run.out.filter(d => d.message).map(d => d.message)))
     check('"always allow" saves what it is offered, and no value', w.text('.claude/settings.local.json').includes('Bash(curl -s http://127.0.0.1:1/)') && !holds(offered) && !holds(w.text('.claude/settings.local.json')))
     check('the Edit runs', w.text('c.yml') === `password: ${PW}\nx: 1\n`)
     run.result('escaped, behind a dollar') // both commands had their turn
     check('a value right behind a $ arrives', w.text('price') === 'US$' + PW)
     check('an escaped placeholder right behind a $ stays text', w.text('doc') === 'US$' + ONE_PH)
+  },
+
+  // Auto mode, where a model checks a call: Anthropic's server as part of the request, or a request of Claude Code's own.
+  // The stand-in can answer only the second, which Claude Code gives up from 16 February 2027 on.
+  async auto(check) {
+    const steps = [
+      bash(`curl -s -H "X-Key: ${ONE_PH}" http://127.0.0.1:1/; echo "got ${ONE_PH}"`, 'double quotes'),
+      bash(`curl -s -H 'X-Key: ${ONE_PH}' http://127.0.0.1:1/; echo 'got ${ONE_PH}'`, 'single quotes'),
+      use('mcp__lab__echo', { text: `hi ${ONE_PH}` }, 'MCP'), say(`done ${ONE_PH}`),
+    ]
+    const args = ['--permission-mode', 'auto', ...mcp('none', 'none', 'none')], checks = [], asked = []
+    const isCheck = b => JSON.stringify(b.messages).includes('<severity>N</severity>')
+    const own = b => isCheck(b) ? (checks.push(JSON.stringify(b)), '<severity>0</severity>') : undefined
+    const w = world(TWO)
+    const run = await w.run(`go with ${PW}`, steps, { args, own, env: { CLAUDE_CODE_AUTO_MODE_SERVER: '0' }, host: q => { asked.push(q); return { behavior: 'allow', updatedInput: q.input } } })
+    if (!checks.length) return "this Claude Code leaves every check to Anthropic's server"
+    check('the classifier decides on a command with the placeholder in double quotes, and it runs', checks.some(c => c.includes('got ' + ONE_PH)) && run.result('double quotes').includes(`got ${ONE_PH}`))
+    check('the person decides on one in single quotes and on an MCP call, and they run', ['Bash', 'mcp__lab__echo'].filter(t => !asked.some(q => q.tool_name === t)).concat(run.result('single quotes').includes(`got ${ONE_PH}`) && run.result('MCP').includes(ONE_PH) ? [] : ['one did not run']))
+    check('no request holds a value, the classifier\'s included', [...run.sent(PW), ...run.sent(PW2)])
+    // the server's check rides on each request, so what it is given is in there too; it gives no verdict here
+    const server = await world(TWO).run(`go with ${PW}`, steps, { args })
+    check('where the server checks, no request holds a value either', server.requests.some(b => b.safeguards) ? [...server.sent(PW), ...server.sent(PW2)] : ['no request asked the server'])
+  },
+
+  // a page that shows a masked value, read by WebFetch
+  async web(check) {
+    const site = await page(`<h1>Ops</h1><p>The password is ${PW} today</p>`)
+    if (!site) return 'needs openssl'
+    try {
+      const w = world(TWO, { '.claude/settings.json': JSON.stringify({ skipWebFetchPreflight: true }) })
+      // the model that reads the page quotes it back
+      const run = await w.run('go', [use('WebFetch', { url: `${site.url}?k=${ONE_PH}`, prompt: `find ${ONE_PH}` }, 'WebFetch'), say('done')], { args: BYPASS, env: { NODE_EXTRA_CA_CERTS: site.cert }, own: b => /password is \S+/.exec(JSON.stringify(b.messages))?.[0] })
+      const reads = run.requests.filter(b => JSON.stringify(b.messages).includes('Web page content'))
+      check('Claude gets the answer about the page masked', run.result('WebFetch').includes(`password is ${ONE_PH}`))
+      check('the model that reads the page gets the prompt with the placeholder', reads.length > 0 && reads.every(b => JSON.stringify(b.messages).includes(`find ${ONE_PH}`)))
+      check("that model gets no value, or the README's Limits say the page goes to it as it is", !run.sent(PW).length || /WebFetch/.test(limits()))
+    } finally { site.close() }
   },
 
   // the other places Claude Code takes text for a request from, a value of its own in each
@@ -167,7 +208,7 @@ const scenarios = {
     const reached = name => run.sent(of(name)).length || run.sent(`:?${v[name].key}}`).length
     check('Claude Code put all of them in a request', Object.keys(v).filter(n => !reached(n)))
     check('a value is masked in each', Object.keys(v).filter(n => !open[n] && run.sent(of(n)).length))
-    for (const [n, named] of Object.entries(open)) check(`a value is masked in ${n}, or the README's Limits name it`, !run.sent(of(n)).length || named.test(limits()), 'T-444')
+    for (const [n, named] of Object.entries(open)) check(`a value is masked in ${n}, or the README's Limits name it`, !run.sent(of(n)).length || named.test(limits()))
   },
 
   // a SessionStart hook that prints an env value, which redact reads the env file for at that very moment
@@ -275,8 +316,9 @@ const scenarios = {
   // the interactive app: what the terminal draws, and what typing, pasting and ! leave behind
   async terminal(check) {
     if (!hasTmux()) return 'needs tmux'
-    const w = world(TWO)
-    const t = await w.terminal([say(`noted: ${ONE_PH}`), say('pasted'), bash(`curl -s -H 'X-Key: ${ONE_PH}' http://127.0.0.1:1/`, 'call'), say(`called with ${ONE_PH}`), say('seen')])
+    const w = world({ ...TWO, 'c.yml': `host: db\npassword: ${PW}\n` })
+    const t = await w.terminal([say(`noted: ${ONE_PH}`), say('pasted'), bash(`curl -s -H 'X-Key: ${ONE_PH}' http://127.0.0.1:1/`, 'call'), say(`called with ${ONE_PH}`),
+      use('Read', { file_path: w.at('c.yml') }, 'Read'), use('Edit', { file_path: w.at('c.yml'), old_string: `password: ${ONE_PH}`, new_string: `password: ${ONE_PH}\nbackup: ${ONE_PH}-old` }, 'Edit'), say('edited'), say('seen')])
     try {
       await t.until('● redact')
       await t.type(`log in with ${PW} please`)
@@ -290,6 +332,11 @@ const scenarios = {
       check('it offers no rule to save for that command', !/ask again|always allow/i.test(dialog))
       await t.press('1')
       await t.until(`called with ${PW}`)
+      await t.type('edit it')
+      await t.until('Do you want to make this edit')
+      await t.press('1')
+      const edited = (await t.until('edited')).split('edit it').at(-1)
+      check("the terminal draws an Edit's real values, though its record holds placeholders", [`password: ${PW}`, `backup: ${PW}-old`].filter(l => !edited.includes(l)).concat(edited.includes('REDACT_') ? ['a placeholder is drawn'] : []))
       await t.type('! cat .env')
       await t.until('SESSION_SECRET=')
       await t.type('/export out.txt')
@@ -298,7 +345,8 @@ const scenarios = {
       await t.type('/compact')
       await t.until('ompacted')
       check('no request holds a value, the one for /compact included', [...t.sent(PW), ...t.sent(PW2)])
-      check('on disk, a value stands only in the vault', [...new Set([...w.left(PW), ...w.left(PW2)])].filter(f => !f.startsWith('home/.claude/plugins/store/')))
+      check("the Edit's record does hold placeholders", w.records().some(r => r.newString?.includes(`backup: ${ONE_PH}-old`)))
+      check('on disk, a value stands only in the vault and in the copies Claude Code keeps of an edited file', [...new Set([...w.left(PW), ...w.left(PW2)])].filter(f => !/^home\/\.claude\/(?:plugins\/store|file-history)\//.test(f)))
     } finally { t.close() }
   },
 

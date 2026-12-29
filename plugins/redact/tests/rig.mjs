@@ -4,6 +4,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
+import https from 'node:https'
 import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline'
@@ -29,8 +30,9 @@ const strings = function* (v, at = '') {
 }
 
 // The Messages API: keeps each request and answers with the script's next step, counted by the turns the request holds, so
-// a retry gets the same answer. A resumed session starts counting at its own.
-const standIn = (steps, sub) => new Promise(ready => {
+// a retry gets the same answer. A resumed session starts counting at its own. `own` answers the requests Claude Code makes
+// for itself, such as one for a title, auto mode's check of a call or WebFetch's reading of a page.
+const standIn = (steps, sub, answerOwn = () => 'ok') => new Promise(ready => {
   const requests = [], ids = new Map(), first = {}
   const server = http.createServer(async (req, res) => {
     req.setEncoding('utf8')
@@ -44,10 +46,10 @@ const standIn = (steps, sub) => new Promise(ready => {
     const who = JSON.stringify([b.system, b.messages[0]]).includes(MARK) ? 'sub' : 'main'
     const turns = b.messages.filter(m => m.role === 'assistant').length
     const script = who === 'sub' ? sub : steps
-    // one without Bash is Claude Code's own, for a title or a summary
+    // one without Bash is Claude Code's own
     const own = !b.tools?.some(t => t.name === 'Bash')
     if (!own) first[who] ??= turns
-    const s = own ? say('ok') : script[Math.min(turns - first[who], script.length - 1)]
+    const s = own ? say(answerOwn(b) ?? 'ok') : script[Math.min(turns - first[who], script.length - 1)]
     const id = `toolu_${randomUUID().slice(0, 8)}`
     if (s.tool) ids.set(s.name, id)
     const block = s.tool ? { type: 'tool_use', id, name: s.tool, input: s.input } : { type: 'text', text: s.text }
@@ -121,6 +123,8 @@ export function world(files = {}, home = {}) {
       if (files.length !== 1) throw new Error(`expected one store file, found ${files.length}`)
       return files[0]
     },
+    // the tools' own records in every transcript of this home
+    records: () => under(path.join(own, '.claude/projects')).filter(f => f.endsWith('.jsonl')).flatMap(f => fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l).toolUseResult)).filter(r => r && typeof r === 'object'),
     // the files under the home and the temp folder that hold a value, as it is or as JSON writes it
     left: value => [own, tmp].flatMap(under).filter(f => {
       const t = fs.readFileSync(f, 'utf8')
@@ -128,9 +132,9 @@ export function world(files = {}, home = {}) {
     }).map(f => path.relative(dir, f)),
 
     // One `claude -p`. `host` answers its permission requests, as the desktop app, VS Code or an SDK app does.
-    async run(prompt, steps, { args = [], env = {}, sub = [], host } = {}) {
+    async run(prompt, steps, { args = [], env = {}, sub = [], host, own } = {}) {
       await take()
-      const api = await standIn(steps, sub)
+      const api = await standIn(steps, sub, own)
       const debug = path.join(dir, `debug-${randomUUID().slice(0, 8)}.log`)
       const how = host ? ['--input-format', 'stream-json', '--permission-prompt-tool', 'stdio'] : [prompt]
       const child = spawn('claude', ['-p', ...how, '--plugin-dir', plugin.dir, '--output-format', 'stream-json', '--verbose', '--debug-file', debug, ...args], { cwd: proj, env: envOf(api.url, env), timeout: 60_000 })
@@ -148,7 +152,8 @@ export function world(files = {}, home = {}) {
       })
       const code = await new Promise((done, fail) => child.on('close', done).on('error', fail)).finally(() => { api.close(); give() })
       const end = out.findLast(d => d.type === 'result')
-      if (code !== 0 || !end) throw new Error(`claude ended with ${code ?? 'a timeout'}: ${`${err.trim()} ${end?.result ?? end?.errors ?? ''}`.trim().slice(-300)}`)
+      // it ends with 1 when it refused a call for want of anybody to ask
+      if (!end || (code !== 0 && !end.permission_denials?.length)) throw new Error(`claude ended with ${code ?? 'a timeout'}: ${`${err.trim()} ${end?.result ?? end?.errors ?? ''}`.trim().slice(-300)}`)
       return { ...api, out, id: end.session_id, debug: fs.readFileSync(debug, 'utf8') }
     },
 
@@ -182,4 +187,15 @@ export function world(files = {}, home = {}) {
   }
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms))
-export const hasTmux = () => { try { execFileSync('tmux', ['-V'], { stdio: 'pipe' }); return true } catch { return false } }
+const works = (...cmd) => { try { execFileSync(cmd[0], cmd.slice(1), { stdio: 'pipe' }); return true } catch { return false } }
+export const hasTmux = () => works('tmux', '-V')
+
+// A page at https://127.0.0.1, as WebFetch takes no http and no name without a dot: its address, and the certificate file
+// Claude Code has to trust for it. Undefined without openssl to make one.
+export const page = async html => {
+  const key = path.join(root, 'page.key'), cert = path.join(root, 'page.crt')
+  if (!works('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert, '-days', '2', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1')) return undefined
+  const server = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (_, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(html) })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  return { url: `https://127.0.0.1:${server.address().port}/`, cert, close() { server.close(); server.closeAllConnections() } }
+}

@@ -1,4 +1,4 @@
-import type { AgentInfo, EngineInterface, Register } from 'claude-code'
+import type { AgentInfo, EngineInterface, Register, ToolCallResult } from 'claude-code'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, baseOf, holdsPh, labelOf, numberOf, token } from './placeholder'
 import { giveBack, lend, type Vars } from './shell'
 
@@ -1201,6 +1201,42 @@ const masker = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[]) =>
   const patterns = [...k.compiled, ...fixed]
   return { h, m: (s: string) => mask(s, h, patterns), done: async () => { await keep($, k, h); badge($, k, h) } }
 }
+// `f` over the text of a tool's own record. Lines in a list (an Edit's patch) are one text, so a
+// value that spans them is found; media passes as it is.
+const inRecord = (v: any, f: (s: string) => string): unknown => {
+  if (typeof v === 'string') return f(v)
+  if (!v || typeof v !== 'object' || v.type === 'image' || v.isImage === true || typeof v.base64 === 'string') return v
+  if (!Array.isArray(v)) {
+    const es = Object.entries(v), out = es.map(([k, x]) => [k, inRecord(x, f)] as const)
+    return out.some(([, x], i) => x !== es[i]![1]) ? Object.fromEntries(out) : v
+  }
+  if (v.length > 1 && v.every(x => typeof x === 'string' && !x.includes('\n'))) {
+    const all = v.join('\n'), out = f(all)
+    return out === all ? v : out.split('\n')
+  }
+  const out = v.map(x => inRecord(x, f))
+  return out.some((x, i) => x !== v[i]) ? out : v
+}
+// What a tool answered, its own record masked. The transcript file and other apps get that record as
+// the tool made it, with values its row does not show: an Edit's old and new text and the file before
+// it, a Write's text, an agent's prompt. The terminal puts the values back as it draws. An errored
+// answer holds no record, and one of redact's own would drop what these tools send beside theirs; a
+// Read's is left out of the transcript by Claude Code where its row was masked. Failing, a call that
+// carried no placeholder keeps its answer as it is.
+const BESIDE = /^(?:Skill|ToolSearch|Read)$/
+const recorded = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], e: { tool: string }, r: ToolCallResult, isCarrying: boolean): Promise<ToolCallResult> => {
+  if (r.deny !== undefined || r.isError || r.result === undefined || BESIDE.test(e.tool)) return r
+  try {
+    const { m, done } = await masker($, k, fixed)
+    const result = inRecord(r.result, m)
+    await done()
+    return result === r.result ? r : { result, context: r.context } as ToolCallResult
+  } catch (err) {
+    if (isCarrying) throw err
+    return r
+  }
+}
+
 // Tamper guard: what decides this plugin's masking, kept out of the model's reach. The patterns
 // file, read or written (/redact show lists it); the store file of vaults (Bash is checked whole,
 // so reading it is refused too); and its enabledPlugins and pluginConfigs entries in a settings
@@ -1471,14 +1507,14 @@ export const register: Register = (on, options) => {
       kept.theirs.set(e.tool_use_id, await inStore($))
     }
     const written: unknown = (e as any).command
-    if (!h || !SHELLS.includes(e.tool) || typeof written !== 'string') return next(input)
+    if (!h || !SHELLS.includes(e.tool) || typeof written !== 'string') return recorded($, kept, fromSettings, e, await next(input), !!h)
     const { tool, tool_use_id: id, agentId: _agent, ...given } = input as any
     const run = await lend($, kept.vars, h.v.ph, written, command => $.tool.check({ tool, input: { ...given, command } } as any).catch(() => undefined))
     try {
       if (run.deny !== undefined) return { deny: run.deny }
       if (run.command !== written) kept.rewritten.add(id)
       if (run.isHeld) kept.asked.add(id)
-      return await next(run.command === written ? e : { ...input, command: run.command } as typeof e)
+      return await recorded($, kept, fromSettings, e, await next(run.command === written ? e : { ...input, command: run.command } as typeof e), true)
     } finally {
       kept.rewritten.delete(id)
       kept.asked.delete(id)

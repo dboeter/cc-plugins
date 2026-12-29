@@ -724,6 +724,39 @@ test("a vault that can't be read refuses only a call that carries a placeholder"
   expect(ran.length).toBe(1)
 })
 
+test("a tool's own record holds placeholders, a new value's too; the tool got the real ones", async ($, on) => {
+  world(on, HOLDS_GH, BOTH)
+  const ran: any[] = []
+  const answers: Record<string, unknown> = {
+    Edit: { filePath: '/a', oldString: `k=${GH}`, newString: `k=${GH}\nm=${MAIL}`, originalFile: `k=${GH}\n`, structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 2, lines: [` k=${GH}`, `+m=${MAIL}`] }], replaceAll: false },
+    Write: { type: 'create', filePath: '/a', content: `k=${GH}`, structuredPatch: [], originalFile: null },
+    Agent: { isAsync: true, status: 'async_launched', agentId: 'a1', description: 'd', prompt: `use ${GH}` },
+  }
+  on('tool.call', async (_$: any, e: any) => { ran.push(e); return { result: answers[e.tool], ref: 1, text: 'done' } as any })
+  const edit: any = await $.tool.call({ tool: 'Edit', file_path: '/a', old_string: `k=${ph('API_KEY')}`, new_string: `k=${ph('API_KEY')}\nm=${MAIL}` } as any)
+  expect(ran[0].old_string).toBe(`k=${GH}`)
+  expect(edit.result).toEqual({ filePath: '/a', oldString: `k=${ph('API_KEY')}`, newString: `k=${ph('API_KEY')}\nm=${ph('EMAIL', 2)}`, originalFile: `k=${ph('API_KEY')}\n`, structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 2, lines: [` k=${ph('API_KEY')}`, `+m=${ph('EMAIL', 2)}`] }], replaceAll: false })
+  expect(((await $.tool.call({ tool: 'Write', file_path: '/a', content: `k=${ph('API_KEY')}` } as any)) as any).result.content).toBe(`k=${ph('API_KEY')}`)
+  expect(((await $.tool.call({ tool: 'Agent', description: 'd', prompt: `use ${ph('API_KEY')}`, subagent_type: 'x' } as any)) as any).result.prompt).toBe(`use ${ph('API_KEY')}`)
+  expect(ran[2].prompt).toBe(`use ${GH}`)
+})
+
+test('a private key over the lines of a patch is masked in the record', async ($, on) => {
+  const lines = ['-----BEGIN ' + 'PRIV' + 'ATE KEY-----', 'MIIEv' + 'QIBADANBgkqhkiG9w0BAQEFAASCBKcw', '-----END ' + 'PRIV' + 'ATE KEY-----']
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('PEM')]: lines.join('\n') } } })
+  on('tool.call', async () => ({ result: { structuredPatch: [{ lines: [' a', ...lines.map(l => `+${l}`), ' b'] }] } }) as any)
+  const r: any = await $.tool.call({ tool: 'Edit', file_path: '/a', old_string: 'a', new_string: ph('PEM') } as any)
+  expect(r.result.structuredPatch[0].lines).toEqual([' a', `+${ph('PEM')}`, ' b'])
+})
+
+test('an errored answer, an image, a skill and a record with no value stay the very answer the tool gave', async ($, on) => {
+  world(on, HOLDS_GH)
+  const image = { type: 'image', source: { type: 'base64', data: GH } }
+  const answers: Record<string, any> = { Edit: { isError: true, result: `Error: ${GH}`, text: `Error: ${GH}`, ref: 7 }, mcp__x__shot: { result: [image], ref: 8 }, Skill: { result: { commandName: GH }, ref: 9 }, Glob: { result: { filenames: ['a', 'b'] }, ref: 10 } }
+  on('tool.call', async (_$: any, e: any) => answers[e.tool])
+  for (const tool of Object.keys(answers)) expect([tool, ((await $.tool.call({ tool, a: 'x' } as any)) as any).result]).toEqual([tool, answers[tool].result])
+})
+
 test('a placeholder the vault does not hold refuses the call and tells the person; its escape writes the literal', async ($, on) => {
   world(on, HOLDS_GH)
   const toasts = toasted(on)
