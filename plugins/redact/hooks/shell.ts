@@ -15,8 +15,8 @@ export type Vars = { out: Map<number, { value: string; uses: number; set: Promis
 // for what is to stay text: there bash expands within single quotes, takes a # into a word, or
 // reads on past an error.
 type Spot = { at: number; esc: boolean; how: 'sh' | 'dq' | 'no' }
-// the last opening bracket of arithmetic, `[[` or an array (`x[0]=1`, `x=(1)`)
-const ODD = /(?<=\((?:\\\n)*|=)\(|(?<=[\w$[])\[/y
+// the last opening bracket of arithmetic, `[[`, an array (`x[0]=1`, `x=(1)`) or an extended glob (`+(a|b)`)
+const ODD = /(?<=\((?:\\\n)*|[=?*+@!])\(|(?<=[\w$[])\[/y
 const spots = (cmd: string, isText = false): Spot[] | undefined => {
   const out: Spot[] = []
   const add = (from: number, to: number, how: Spot['how']) => {

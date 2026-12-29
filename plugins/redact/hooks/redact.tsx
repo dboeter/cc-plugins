@@ -1286,7 +1286,7 @@ export const register: Register = (on, options) => {
     const runs = h && SHELLS.includes(e.tool) && typeof (e as any).command === 'string' ? (e as any).command as string : undefined
     const quoted = runs === undefined ? undefined : quoteEscaped(runs)
     if (runs !== undefined && quoted === undefined) {
-      return { deny: `redact can't tell how the shell reads the escaped placeholder in this command, so it could print a real value instead of the text. Put the escaped placeholder in single quotes or a heredoc with a quoted delimiter, without backticks, \`case\`, \`[[ ]]\`, arithmetic, an array or a word split over two lines by a backslash in the command, or write the text to a file with the Write tool.` }
+      return { deny: `redact can't tell how the shell reads the escaped placeholder in this command, so it could print a real value instead of the text. Put the escaped placeholder in single quotes or a heredoc with a quoted delimiter, without backticks, \`case\`, \`[[ ]]\`, arithmetic, an array, an extended glob or a word split over two lines by a backslash in the command, or write the text to a file with the Write tool.` }
     }
     const input = !h ? e : Object.fromEntries(Object.entries(quoted === undefined ? e : { ...e, command: quoted }).map(([k, x]) =>
       [k, masked.includes(k) ? x : deep(x, s => restore(s, h, missing))])) as typeof e

@@ -586,10 +586,10 @@ test('a placeholder with a long label is read whole', () => {
 })
 
 // there bash expands inside single quotes, takes a # into a word, or reads on past an error, so no quotes of redact's hold
-test('an escaped placeholder beside arithmetic, [[ ]] or an array is refused; as text they change nothing, nor for a live one', () => {
+test('an escaped placeholder beside arithmetic, [[ ]], an array or an extended glob is refused; as text they change nothing, nor for a live one', () => {
   const e = esc('K'), p = ph('K')
   for (const s of [
-    `[[ a =~ x|#${e} ]]`, `[[ a =~ (x|#${e}\n) ]]`, `a $((${e}))`, `a "$(( '${e}' ))"`, `((${e}))`, `(\\\n( ${e} ))`, `a $[ ${e} ]`, `x[${e}]=1`, `x['${e}']=1`, `x=( < )a <<'EOF'\n${e}\nEOF`,
+    `[[ a =~ x|#${e} ]]`, `[[ a =~ (x|#${e}\n) ]]`, `a $((${e}))`, `a "$(( '${e}' ))"`, `((${e}))`, `(\\\n( ${e} ))`, `a $[ ${e} ]`, `x[${e}]=1`, `x['${e}']=1`, `x=( < )a <<'EOF'\n${e}\nEOF`, `a +(b|#${e}\n)`, `a !(#${e}\n)`,
   ]) expect([s, quoteEscaped(s)]).toEqual([s, undefined])
   for (const [s, want] of [
     [`[ -f x ] && a "${e}"`, `[ -f x ] && a "\\${e}"`], [`a "x[0] [[y]] ((z)) $[1] ${e}"`, `a "x[0] [[y]] ((z)) $[1] \\${e}"`], [`(a; (b ${e}))`, `(a; (b '${e}'))`],
