@@ -722,6 +722,19 @@ test("auto mode's classifier never gets a held value: such a call goes to the pe
   expect(asked).toBe(1)
 })
 
+test('an "always allow" that would save a masked value is told of as the person is asked; one that would not is not', async ($, on) => {
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('HOST')]: 'k3y9x2q7z1.example.com' } } })
+  const toasts = toasted(on)
+  on('classic.PermissionRequest', () => ({}) as any)
+  const ask = (rule: string, destination = 'localSettings') => ($ as any).classic.PermissionRequest({ hook_event_name: 'PermissionRequest', tool_name: 'WebFetch', tool_input: {}, permission_suggestions: [{ type: 'addRules', rules: [{ toolName: 'WebFetch', ruleContent: rule }], behavior: 'allow', destination }] })
+  await ask('domain:docs.example.com')
+  await ask('domain:k3y9x2q7z1.example.com', 'session')
+  expect(toasts).toEqual([])
+  await ask('domain:k3y9x2q7z1.example.com')
+  expect(toasts).toEqual([expect.stringContaining('would write a masked value into your settings')])
+  expect(toasts[0]).not.toContain('k3y9')
+})
+
 test("a vault that can't be read sends every judged call to the person, never to the classifier", async ($, on) => {
   on('session.id', () => ({ value: 's1' }))
   on('store.get', () => { throw new Error('store down') })

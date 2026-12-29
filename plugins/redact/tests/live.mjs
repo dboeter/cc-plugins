@@ -120,7 +120,7 @@ const scenarios = {
 
   // an app that answers permission requests over the SDK protocol, and takes each "always allow" it is offered
   async approvals(check) {
-    const w = world({ ...TWO, 'c.yml': `password: ${PW}\n` }), asked = {}, offered = []
+    const HOST = 'k3y9x2q7z1.example.com', w = world({ ...TWO, '.env': `${TWO['.env']}HOST_SECRET=${HOST}\n`, 'c.yml': `password: ${PW}\n` }), asked = {}, offered = []
     const run = await w.run(`go with ${PW}`, [
       use('Read', { file_path: w.at('c.yml') }, 'Read'),
       bash(`curl -s -H "X-Key: ${ONE_PH}" http://127.0.0.1:1/`, 'double quotes'),
@@ -129,9 +129,11 @@ const scenarios = {
       bash('curl -s http://127.0.0.1:1/', 'no value'),
       bash('printf %s "US$' + ONE_PH + '" > price', 'behind a dollar'),
       bash('printf %s "US$' + ONE_PH.replace('{', '{!') + '" > doc', 'escaped, behind a dollar'),
+      use('WebFetch', { url: `https://${ph(3, 'HOST_SECRET')}/`, prompt: 'p' }, 'WebFetch'),
       say(`done ${ONE_PH}`),
     ], { host: q => {
       asked[q.input.description ?? q.tool_name] = q.input
+      if (q.tool_name === 'WebFetch') return { behavior: 'deny', message: 'no' }
       offered.push(...q.permission_suggestions ?? [])
       return { behavior: 'allow', updatedInput: q.input, updatedPermissions: q.permission_suggestions ?? [] }
     } })
@@ -141,6 +143,8 @@ const scenarios = {
     check("one for an Edit holds none, or the README's Limits say so", /permission request/i.test(limits()) ? [] : ['Edit'].filter(n => holds(asked[n])))
     check("Claude's text and the results it reads hold no value", !holds(run.out.filter(d => d.message).map(d => d.message)))
     check('"always allow" saves what it is offered, and no value', w.text('.claude/settings.local.json').includes('Bash(curl -s http://127.0.0.1:1/)') && !holds(offered) && !holds(w.text('.claude/settings.local.json')))
+    const told = run.out.filter(d => d.subtype === 'ui_toast' && /always allow/.test(d.text))
+    check('an "always allow" that would save a masked domain is told of, once, as the app is asked', told.length === 1 && !told[0].text.includes(HOST) && asked.WebFetch.url.includes(HOST))
     check('the Edit runs', w.text('c.yml') === `password: ${PW}\nx: 1\n`)
     run.result('escaped, behind a dollar') // both commands had their turn
     check('a value right behind a $ arrives', w.text('price') === 'US$' + PW)

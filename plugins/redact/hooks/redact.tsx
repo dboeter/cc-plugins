@@ -300,6 +300,14 @@ const knownOf = (h: Held) => {
   }
   return h.known = { re: pattern(f => f.src!), full: pattern(f => f.full), alt, multi, enc, bent }
 }
+// whether a value of the vault stands anywhere in `v`, in a shape masking finds: `dev` in
+// `developer.mozilla.org` is no value
+const carries = (h: Held, v: unknown) => {
+  const known = knownOf(h)
+  let found = false
+  if (known) deep(v, s => { found ||= s.split(PH_SPLIT).some((part, i) => i % 2 === 0 && part.search(knownIn(known, part)) >= 0); return s })
+  return found
+}
 const TOO_MANY = 'this session holds more values than redact can look for. Forget some in /redact, or start a new session'
 const knownIn = (k: Known, s: string) => s.includes('\\') ? k.full : k.re
 // A match spanning lines restores to its lines alone, as they stood: the prefixes (a line number, an
@@ -1631,14 +1639,20 @@ export const register: Register = (on, options) => {
   // where nobody can be asked). So does a command redact changed, which auto mode's server reviewed
   // as the model wrote it. Failing, it asks too.
   on('tool.judge', async ($, e, next) => {
-    // as masking finds them: `dev` in `developer.mozilla.org` is no value
-    const known = knownOf(await hold($, kept))
-    let carries = false
-    if (known) deep(e.input, s => { carries ||= s.split(PH_SPLIT).some((part, i) => i % 2 === 0 && part.search(knownIn(known, part)) >= 0); return s })
+    const h = await hold($, kept)
     const hint = SHELLS.includes(e.tool) ? ' A placeholder in double quotes, not single quotes or a quoted heredoc, needs no approval of its own.' : ''
     if (kept.rewritten.has(e.tool_use_id)) return { decision: 'ask', reason: `redact: this command was changed so that the shell gets a masked value, after auto mode reviewed it.${hint}` }
-    return carries ? { decision: 'ask', reason: `redact: this call carries a value it masks, so auto mode's classifier does not see it.${hint}` } : next(e)
+    return carries(h, e.input) ? { decision: 'ask', reason: `redact: this call carries a value it masks, so auto mode's classifier does not see it.${hint}` } : next(e)
   }).catch(() => ({ decision: 'ask', reason: 'redact: checking this call for masked values failed.' }))
+
+  // An "always allow" that would write a masked value to a settings file, as for a WebFetch from a
+  // host that is one. No hook can take it out of what the person is offered, so they are told as
+  // they are asked.
+  on('classic.PermissionRequest', async ($, e, next) => {
+    const saved = (e.permission_suggestions ?? []).filter(x => x.destination !== 'session' && x.destination !== 'cliArg')
+    if (saved.length && carries(await hold($, kept), saved)) told($, 'redact: "always allow" here would write a masked value into your settings. Allow this call only, or write the rule yourself')
+    return next(e)
+  })
 
   // The terminal is this machine's; every other surface (the mobile app over Remote Control, the
   // desktop app, VS Code) keeps the placeholders, so drawing never sends a value off the terminal. A

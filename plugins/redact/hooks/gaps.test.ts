@@ -4,7 +4,7 @@ import { EXAMPLES, envValues, fresh, isEnvSecret, mask } from './redact'
 import { DAY, RULES, file, mount, world } from './pane-helpers'
 import { ENV, PW, SHAPES } from '../tests/data'
 
-// What redact does not do yet. A gap states what should hold, and passes while it does not. Once it holds the test fails, so
+// What redact did not do at first, and what it does not do yet. A gap states what should hold, and passes while it does not. Once it holds the test fails, so
 // the fix makes it a plain test. The ids are Roadbook tickets. ../tests/live.mjs checks the same in a real Claude Code.
 const gap = (ticket: string, name: string, body: TestBody, options: TestOptions = {}) =>
   test(`open gap, ${ticket}: ${name}`, options, async ($, on) => {
