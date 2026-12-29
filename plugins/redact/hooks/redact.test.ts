@@ -425,6 +425,11 @@ test('another spelling of a value has no variable: it is filled in, and a shorte
   await $.tool.call({ tool: 'Bash', command: `a "${ph('K', '1b')}" "${ph('K')}"` } as any)
   await $.tool.call({ tool: 'Bash', command: 'a "$REDACT_1"' } as any)
   expect(ran).toEqual([{ command: 'a "ACME9X" "Acme9x"', env: {} }, { command: 'a "$REDACT_1"', env: { REDACT_1: 'Acme9x' } }])
+  for (const name of ['$REDACT_1b', '${REDACT_1b}']) {
+    const no: any = await $.tool.call({ tool: 'Bash', command: `a "${name}"` } as any)
+    expect([name, no.deny]).toEqual([name, expect.stringContaining('$REDACT_1b')])
+  }
+  expect(ran.length).toBe(2)
 })
 
 test('a value numbered past the last variable is filled in', async ($, on) => {
@@ -438,12 +443,25 @@ test('a value numbered past the last variable is filled in', async ($, on) => {
   expect(ran.length).toBe(2)
 })
 
-test('a placeholder shortened to a plain variable has it set, whatever the permission rules say; one not held is left alone', async ($, on) => {
-  world(on, HOLDS_GH)
+test('a placeholder shortened to a plain variable has it set, whatever the permission rules say; one whose value is gone is refused, a number never given left alone', async ($, on) => {
+  // the second value was forgotten, or its number came with a fork's rows
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 2, ph: { [ph('API_KEY')]: GH } } })
   const { ran, env } = shell(on, 'allow')
-  await $.tool.call({ tool: 'Bash', command: 'a "$REDACT_1" "${REDACT_1}" "$REDACT_2"' } as any)
-  expect(ran).toEqual([{ command: 'a "$REDACT_1" "${REDACT_1}" "$REDACT_2"', env: { REDACT_1: GH } }])
+  await $.tool.call({ tool: 'Bash', command: 'a "$REDACT_1" "${REDACT_1}" "$REDACT_3" "$REDACT_1B"' } as any)
+  expect(ran).toEqual([{ command: 'a "$REDACT_1" "${REDACT_1}" "$REDACT_3" "$REDACT_1B"', env: { REDACT_1: GH } }])
+  const no: any = await $.tool.call({ tool: 'Bash', command: 'a "$REDACT_1" "$REDACT_2"' } as any)
+  expect(no.deny).toContain('set $REDACT_2 for')
+  expect(ran.length).toBe(1)
   expect(env.size).toBe(0)
+})
+
+test('a Monitor command gets no variables: a shortened placeholder is refused, one in full filled in', async ($, on) => {
+  world(on, HOLDS_GH)
+  const { ran } = shell(on)
+  const no: any = await $.tool.call({ tool: 'Monitor', command: 'tail -f log | grep "$REDACT_1"' } as any)
+  expect(no.deny).toContain('$REDACT_1')
+  for (const command of [`tail -f log | grep "${ph('API_KEY')}"`, 'tail -f "$HOME/log"']) await $.tool.call({ tool: 'Monitor', command } as any)
+  expect(ran).toEqual([{ command: `tail -f log | grep "${GH}"`, env: {} }, { command: 'tail -f "$HOME/log"', env: {} }])
 })
 
 // filling in leaves `$REDACT_n` as it is, so the command would run with whatever the variable holds
@@ -459,9 +477,9 @@ test("a shortened placeholder is refused while a call of the session before hold
   expect(ran).toEqual([{ command: `slow "${ph('API_KEY')}" "${ph('EMAIL', 2)}"`, key: GH }])
   session.id = 's2'
   // the second number is one this session does not hold at all
-  for (const name of ['$REDACT_1', '${REDACT_1}', '$REDACT_2']) {
-    const no: any = await $.tool.call({ tool: 'Bash', command: `a "${name}"` } as any)
-    expect([name, no.deny]).toEqual([name, expect.stringContaining('in full')])
+  for (const tool of ['Bash', 'Monitor']) for (const name of ['$REDACT_1', '${REDACT_1}', '$REDACT_2']) {
+    const no: any = await $.tool.call({ tool, command: `a "${name}"` } as any)
+    expect([tool, name, no.deny]).toEqual([tool, name, expect.stringContaining('in full')])
   }
   await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY')}"` } as any)
   expect(ran.slice(1)).toEqual([{ command: `a "${ANT}"`, key: GH }])
@@ -490,6 +508,7 @@ test('calls running at once share a variable until the last one ends', async ($,
 
 test('a variable that cannot be set has the value filled in, and a command that names it short is refused; a tool that throws still unsets it', async ($, on) => {
   world(on, HOLDS_GH)
+  const toasts = toasted(on)
   const ran: string[] = [], set: unknown[] = []
   let deny: string | undefined = 'held by the organization'
   on('tool.check', (_$: any, e: any) => ({ decision: e.tool_use_id ? 'allow' : 'ask' }) as any)
@@ -504,6 +523,17 @@ test('a variable that cannot be set has the value filled in, and a command that 
   await $.tool.call({ tool: 'Bash', command: `b "${ph('API_KEY')}"` } as any).catch(() => {})
   expect(ran.at(-1)).toBe(`b "${ph('API_KEY')}"`)
   expect(set.at(-1)).toBeUndefined()
+  expect(toasts).toEqual([])
+})
+
+test('a variable that cannot be unset is named to the person, as later commands can read it', async ($, on) => {
+  world(on, HOLDS_GH)
+  const toasts = toasted(on)
+  on('tool.check', (_$: any, e: any) => ({ decision: e.tool_use_id ? 'allow' : 'ask' }) as any)
+  on('env.set', (_$: any, e: any) => ({ value: e.value === undefined ? { deny: 'no' } : {} }) as any)
+  on('tool.call', async () => ({ result: {} }) as any)
+  await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY')}"` } as any)
+  expect(toasts).toEqual([expect.stringContaining('could not unset REDACT_1')])
 })
 
 test('expands: whether bash expands every placeholder in a command by itself', () => {

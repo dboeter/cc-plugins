@@ -129,38 +129,40 @@ function putVar($: EngineInterface, vars: Vars, n: number, v: string | undefined
   vars.queue = run.catch(() => {})
   return run
 }
-// A placeholder the model shortened to a plain variable, `$REDACT_n` or `${REDACT_n}`.
-const SHORT = /\$(?:REDACT_(\d+)(?!\w)|\{REDACT_(\d+)(?!\w|:\?[A-Z]))/g
+// A placeholder the model shortened to a plain variable, `$REDACT_n` or `${REDACT_n}`, its letters kept.
+const SHORT = /\$(?:REDACT_(\d+[a-z]*)(?!\w)|\{REDACT_(\d+[a-z]*)(?!\w|:\?[A-Z]))/g
 // Puts a Bash command's values in the environment it starts with, so it runs as the model wrote
 // it: auto mode's server reviewed that text, and refuses a call a hook changed since. `asIs` false
 // where the placeholders are to be filled in instead: one bash would not expand, a variant
 // (only plain numbers have a variable), or a filled-in
 // command the permission rules settle by themselves (`Bash(curl:*)` does not match a command that
 // holds a variable). A shortened one is set either way, as filling in leaves it; `unset` names
-// those whose variable is empty or holds another value, so the command must not run. Every process
-// started meanwhile inherits them, so giveBack unsets each after the last call using it; a
-// background command has its copy by then.
-export async function lend($: EngineInterface, vars: Vars, ph: Record<string, string>, cmd: string, filled: { [key: string]: unknown }): Promise<{ lent: number[]; asIs: boolean; unset: number[] }> {
+// those whose variable would be empty or hold another value, so the command must not run: all of
+// them for Monitor, as only Bash gets variables. Every process started meanwhile inherits them, so
+// giveBack unsets each after the last call using it; a background command has its copy by then.
+export async function lend($: EngineInterface, vars: Vars, vault: { n: number; ph: Record<string, string> }, cmd: string, filled: { [key: string]: unknown }): Promise<{ lent: number[]; asIs: boolean; unset: string[] }> {
+  const isBash = filled.tool === 'Bash'
   const full = [...new Set(cmd.match(PLAIN_PH) ?? [])]
-  const held = new Map(Object.entries(ph).filter(([p]) => baseOf(p) === p).map(([p, v]) => [numberOf(p), v]))
-  const short = [...cmd.matchAll(SHORT)].map(m => Number(m[1] ?? m[2]))
+  const held = new Map(Object.entries(vault.ph).filter(([p]) => baseOf(p) === p).map(([p, v]) => [`${numberOf(p)}`, v]))
+  const short = [...cmd.matchAll(SHORT)].map(m => m[1] ?? m[2]!)
   let asIs = false
-  if (full.length && !cmd.includes(ESC) && full.every(p => baseOf(p) === p && numberOf(p) <= VARS) && expands(cmd)) {
+  if (isBash && full.length && !cmd.includes(ESC) && full.every(p => baseOf(p) === p && numberOf(p) <= VARS) && expands(cmd)) {
     const { tool: _tool, tool_use_id: _id, agentId: _agent, ...input } = filled
     asIs = (await $.tool.check({ tool: 'Bash', input } as any).catch(() => undefined))?.decision === 'ask'
   }
-  const lent: number[] = [], off: number[] = []
-  for (const n of new Set([...short, ...(asIs ? full.map(numberOf) : [])])) {
-    const value = held.get(n), now = vars.out.get(n)
-    // another value under the number: a /clear while a call of the session before still runs
-    if (now && now.value !== value) { off.push(n); continue }
-    if (value === undefined) continue // a name of the command's own
+  const lent: number[] = [], off: string[] = []
+  for (const name of new Set([...short, ...(asIs ? full.map(p => `${numberOf(p)}`) : [])])) {
+    const n = parseInt(name, 10), value = held.get(name), now = vars.out.get(n)
+    if (n > vault.n && !now) continue // a name of the command's own: no value had this number
+    // no value to give (another spelling, one forgotten or left behind by a fork), or another under
+    // the number: a /clear while a call of the session before still runs
+    if (!isBash || value === undefined || (now && now.value !== value)) { off.push(name); continue }
     if (now) now.uses++
     else vars.out.set(n, { value, uses: 1, set: putVar($, vars, n, value) })
     lent.push(n)
-    if (await vars.out.get(n)!.set.then(r => r.deny, () => 'failed')) off.push(n)
+    if (await vars.out.get(n)!.set.then(r => r.deny, () => 'failed')) off.push(name)
   }
-  return { lent, asIs: asIs && !off.length, unset: off.filter(n => short.includes(n)) }
+  return { lent, asIs: asIs && !off.length, unset: off.filter(name => short.includes(name)) }
 }
 // The numbers whose variable could not be unset are returned, for the person to be told.
 export async function giveBack($: EngineInterface, vars: Vars, lent: readonly number[]): Promise<number[]> {
@@ -170,7 +172,8 @@ export async function giveBack($: EngineInterface, vars: Vars, lent: readonly nu
     if (!v || --v.uses) continue
     vars.out.delete(n)
     const not = await putVar($, vars, n, undefined).then(r => r.deny, () => 'failed')
-    if (not) stuck.push(n)
+    // one that was refused its value holds none to read
+    if (not && !await v.set.then(r => r.deny, () => undefined)) stuck.push(n)
   }
   return stuck
 }
