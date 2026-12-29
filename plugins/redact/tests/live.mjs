@@ -187,6 +187,7 @@ const scenarios = {
       'dirname in a loop': `for f in apps/*/main.ts; do ${cut} $(dirname $f)/.env; done`, 'dirname in quotes': `for f in apps/*/main.ts; do ${cut} "$(dirname "$f")/.env"; done`, 'dirname in backticks': `for f in apps/*/main.ts; do ${cut} \`dirname $f\`/.env; done`,
       'the top of the repository or here': `${cut} $(git rev-parse --show-toplevel || pwd)/apps/web/.env`, realpath: `${cut} $(realpath apps/web)/.env`, 'grep and dirname': 'grep -h SECRET $(dirname apps/web/main.ts)/.env',
       'git ls-files -o': `${cut} $(git ls-files -o apps | grep '\\.env$')`, 'a search that prints a path with a blank': `grep -rnoE '[A-Za-z0-9]{16}' "My Projects"`,
+      tar: `tar cf - apps | tar xOf - | ${cut}`, 'a read loop': 'while IFS= read -r l; do echo "${l#*=}"; done < apps/web/.env', 'a script saved first': [`echo '${cut} apps/web/.env' > s.sh`, 'sh s.sh'],
       'a name picked from a folder': `for f in $(ls -A apps/web); do ${cut} apps/web/$f; done`, 'a list read line by line': `ls -A apps/web | while read f; do ${cut} "apps/web/$f"; done`, 'a removal in a loop': `for d in apps/*; do ${cut} $d/.env; rm $d/.env; done`,
     }
     const raw = run => [web, shop, pem].filter(v => run.sent(v).length)

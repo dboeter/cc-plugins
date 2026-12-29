@@ -16,6 +16,8 @@ Add the entries of [`hardening/user-settings.json`](hardening/user-settings.json
 | `Bash(claude plugin disable*)`, `uninstall`, `marketplace remove` | Turning the plugin off from the CLI, which writes your settings itself, out of reach of the file rules. A prefix match: `$(which claude) plugin disable` gets past it. |
 | ask `Edit(~/.claude/settings.json)`, `Edit(**/.claude/settings*.json)` | Any settings edit without you approving it. |
 
+These name `~/.claude`. If you run Claude Code with another folder in `CLAUDE_CONFIG_DIR` too, add the store's and the rules file's for that folder as well.
+
 If `~/.claude/settings.json` is a link (to a dotfiles repo, say), also add an ask rule for its target: `readlink -f ~/.claude/settings.json` prints it. Claude Code refuses to write through the link and points Claude at the target, which none of the rules above name.
 
 ## 2. Force-enable it
