@@ -94,7 +94,7 @@ export const pathsIn = (command: string, known: Values, depth = 0): { paths: str
   for (const words of commandsIn(command)) {
     words.forEach((raw, i) => {
       const all = readings(raw, vars), before = words[i - 1] ?? '', own = /^([A-Za-z_]\w*)=/.exec(raw)
-      if (own) set(own[1]!, all.map(w => w.slice(own[0].length)))
+      if (own) set(own[1]!, readings(raw.slice(own[0].length), vars))
       if (/^(?:cd|pushd|-C|--cwd|--prefix|--directory)$/.test(before)) moves.push(all)
       else if (/^--(?:cwd|prefix|directory)=/.test(raw)) moves.push(all.map(w => w.replace(/^[^=]*=/, '')))
       for (const w of all) {
@@ -277,9 +277,11 @@ export type Reach = 'named' | 'near' | undefined
 // the store in a text, also as code spells it (`'plugins', 'store'`), but not another plugin's file there
 const STORE_TEXT = /\.claude\b[^\n]{0,40}\bplugins\W{1,6}store\b(?![\\/]+(?!redact)[\w-]+\.json)|\bplugins\W{1,6}store\W{1,6}redact_/i
 const STORE_LINE = /^(?:==> )?[^\n]{0,300}\bplugins[\\/]+store[\\/]+redact_[\w.-]*\.json(?::| <==|-\d+-|$)/im
+// the same from a folder further in, which is the store's where the call is near it
+const NEAR_LINE = /^(?:==> )?(?:[^\n:]{0,300}[\\/])?redact_[\w.-]*\.json(?::| <==|-\d+-|$)/im
 const SAVED = /[\\/](?:tool-results|tasks)[\\/]|[\\/]claude-\d+[\\/]/
-export const reachOf = (texts: readonly string[], paths: readonly string[], printed: string, config: string): Reach => {
-  const store = `${config}/plugins/store`
+export const reachOf = (texts: readonly string[], paths: readonly string[], shown: string, config: string): Reach => {
+  const store = `${config}/plugins/store`, printed = shown.replace(/\x1b\[[\d;]*[mK]/g, '')
   if (texts.some(t => STORE_TEXT.test(t) || t.includes(store)) || STORE_LINE.test(printed)) return 'named'
   let isNear = false
   for (const p of paths) {
@@ -288,7 +290,7 @@ export const reachOf = (texts: readonly string[], paths: readonly string[], prin
     isNear ||= holds(at, store) || holds(config, at) || SAVED.test(p)
   }
   // `find ~ -name 'redact_*.json'`
-  return isNear ? texts.some(t => /\bredact[\w.-]*[*?]/i.test(t)) ? 'named' : 'near' : undefined
+  return isNear ? NEAR_LINE.test(printed) || texts.some(t => /\bredact[\w.-]*[*?]/i.test(t)) ? 'named' : 'near' : undefined
 }
 
 // ---- Outputs that come back later

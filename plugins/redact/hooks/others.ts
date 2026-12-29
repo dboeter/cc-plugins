@@ -8,15 +8,29 @@ export const THEIRS = "(another session's value, withheld by redact)"
 // key cut short (`grep -o 'KEY.*'`), escaped in another JSON text, quoted as Python prints it or as jq's to_entries splits it.
 const ENTRY = /(?<![\w{$.-])(?=\d{0,80}[A-Z_])([A-Z0-9_]{1,80})\}\\{0,8}["'](?:\s{0,40},\s{0,40}\\{0,8}["']value\\{0,8}["'])?\s{0,40}:\s{0,40}(\\{0,8}["'])/g
 export const holdsEntry = (s: string) => s.search(ENTRY) >= 0
-// A text with each entry's value left out, to the line's end. A text that was masked before can have a placeholder of this
-// session as a key, as a JSON file keyed by an address has: `isOurs` says so, given the placeholder and what stands under it.
-export const withhold = (s: string, isOurs?: (placeholder: string, value: string) => boolean) => {
+// what stands before a placeholder on a line of the store itself, a line number or a path as grep prints them in front of it
+const LINE_START = /^(?:[^\s"']{0,300}[:-](?:\d+[:-])?|\s*\d+(?:\t|→))?\s*["']\$\{!?REDACT_\d+[a-z]*:\?$/
+// What a caller knows of an entry it finds. `isNamed`: the text comes from the store. `isTheirs`: whether a value, or one cut
+// short at the line's end, is another session's. `isOurs`: whether a placeholder is this session's, for a text that was masked before.
+export type Judge = { isNamed: boolean; isTheirs: (value: string, isCut: boolean) => boolean; isOurs?: (placeholder: string) => boolean }
+// A text with the value of each entry left out, to the line's end: each one where the text comes from the store, and elsewhere
+// one that stands on a line as the store writes it, as in a copy, or whose value is another session's. Any JSON can have a
+// placeholder as a key, in a transcript or in a text that was masked before, and keeps what stands under it.
+export const withhold = (s: string, judge: Judge) => {
   let out = '', at = 0
   ENTRY.lastIndex = 0
   for (let m; (m = ENTRY.exec(s));) {
     const [, label = '', quote = ''] = m, from = ENTRY.lastIndex, nl = s.indexOf('\n', from), to = nl < 0 ? s.length : nl
-    const open = isOurs && /\$\{REDACT_\d+[a-z]*:\?$/.exec(s.slice(Math.max(0, m.index - 40), m.index))?.[0], end = s.indexOf(quote, from)
-    if (open && isOurs(`${open}${label}}`, s.slice(from, end < 0 ? to : end))) continue
+    const head = s.slice(Math.max(s.lastIndexOf('\n', m.index) + 1, m.index - 400), m.index), line = s.slice(from, to)
+    const open = /\$\{REDACT_\d+[a-z]*:\?$/.exec(head)?.[0], isOurs = !!open && !!judge.isOurs?.(`${open}${label}}`)
+    // the value up to each quote that may end it, as it can hold some
+    let isTheirs = false, isLast = false
+    for (let end = line.indexOf(quote), left = 8; !isTheirs && left--; end = line.indexOf(quote, end + quote.length)) {
+      if (end < 0) { isTheirs = left === 7 && judge.isTheirs(line, true); break }
+      isTheirs = judge.isTheirs(line.slice(0, end), false)
+      isLast ||= /^,?\s*$/.test(line.slice(end + quote.length))
+    }
+    if (!isTheirs && (isOurs || !(judge.isNamed || (isLast && LINE_START.test(head))))) continue
     out += `${s.slice(at, from - quote.length)}"${THEIRS}"`
     ENTRY.lastIndex = at = to
   }

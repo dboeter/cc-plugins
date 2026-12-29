@@ -1,7 +1,7 @@
 import type { AgentInfo, EngineInterface, Register, ToolCallResult } from 'claude-code'
 import { basesOf, envPathsIn, envPathsPrinted, filesPrinted, fitsGlob, folderOf, isDotted, isEnvPath, join, looksThrough, mayBeEnv, openAt, parent, pathsIn, placed, printedBy, printedValues, reachOf, readings, savedIds, savesOutput, type Reach, type Values } from './calls'
 import { COMPOSE, ENV_FILE, TEMPLATE, composeEnvFiles, envValues, isEnvSecret, partsOf } from './env'
-import { THEIRS, finder, holdsEntry, spellings, withhold, type Finder } from './others'
+import { THEIRS, finder, holdsEntry, spellings, withhold, type Finder, type Judge } from './others'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, baseOf, holdsPh, labelOf, numberOf, token } from './placeholder'
 import { canMiss } from './repeats'
 import { ALNUM, EXAMPLES, standsOut, strong, type Rule } from './rules'
@@ -882,34 +882,40 @@ const storeVault = async ($: EngineInterface, id: string, v: Vault) => {
   }
   told($, `redact: its store was full (4 MiB), so it dropped the values of the ${gone === 1 ? 'session' : `${gone} sessions`} unused longest. Resumed, ${gone === 1 ? 'that one refuses its' : 'those refuse their'} placeholders.`)
 }
-// The home folder and Claude Code's own, as the environment names them and as the second leads (a link to a dotfiles repo).
+// The home folder and Claude Code's own: the one the environment names, where it leads (a link to a dotfiles repo), and the
+// one every other session has.
 type Homes = { vars: Values; config: string[] }
 const homes = ($: EngineInterface, k: Kept) => k.homes ??= (async () => {
   const none = () => undefined, home = await $.env.get('HOME').catch(none) || await $.env.get('USERPROFILE').catch(none) || '/'
   const config = join(home, await $.env.get('CLAUDE_CONFIG_DIR').catch(none) || '.claude')
   const real = (await $.fs.stat(config, { resolve: true }).catch(() => undefined))?.realPath
-  return { vars: new Map([['HOME', [home]], ['CLAUDE_CONFIG_DIR', [config]]]), config: [...new Set([config, join(config, real ?? '.')])] }
+  return { vars: new Map([['HOME', [home]], ['CLAUDE_CONFIG_DIR', [config]]]), config: [...new Set([config, join(config, real ?? '.'), join(home, '.claude')])] }
 })()
 // Every other vault's values: to look for in a text, those that stand out alone (`near`) or all from 4 characters up
-// (`named`), and by placeholder. Read again once the store's file changed.
-type Others = { sig: string; near: Finder; named: Finder; labels: Map<string, string>; entries: Map<string, Set<string>> }
+// (`named`), and as an entry holds them. From every store file of redact on this machine, as another way to install it, or
+// another configuration folder, has a file of its own. Read again once one of them changed.
+type Others = { sig: string; near: Finder; named: Finder; labels: Map<string, string>; isTheirs: Judge['isTheirs'] }
 const otherVaults = async ($: EngineInterface, k: Kept): Promise<Others> => {
-  const own = VAULT + (await $.session.id()), folder = `${(await homes($, k)).config[0]}/plugins/store`
-  const files = await $.fs.list(folder).then(all => all.filter(f => f.name.startsWith('redact_')).map(f => `${f.name} ${f.size} ${f.mtimeMs}`), () => [])
-  const sig = [own, ...files].join('\n')
+  const own = VAULT + (await $.session.id()), files: { path: string; sig: string }[] = []
+  for (const c of (await homes($, k)).config) for (const f of await $.fs.list(`${c}/plugins/store`).catch(() => [])) if (/^redact_.*\.json$/.test(f.name)) files.push({ path: `${c}/plugins/store/${f.name}`, sig: `${f.name} ${f.size} ${f.mtimeMs}` })
+  const sig = [own, ...files.map(f => f.sig)].join('\n')
   if (files.length && k.others?.sig === sig) return k.others
-  const labels = new Map<string, string>(), entries = new Map<string, Set<string>>()
-  for (const key of await $.store.keys().catch(() => [])) {
-    const v: any = key.startsWith(VAULT) && key !== own ? await $.store.get(key).catch(() => undefined) : undefined
-    for (const [p, x] of Object.entries(v?.ph ?? {})) {
-      if (typeof x !== 'string') continue
-      // a private key also by its lines, as they come back with line numbers
-      for (const l of [x, ...x.includes('\n') ? x.split(/\r?\n/).filter(standsOut) : []]) if (!labels.has(l)) labels.set(l, labelOf(p))
-      for (const y of spellings(x)) entries.set(p, (entries.get(p) ?? new Set()).add(y))
-    }
+  const vaults: any[] = []
+  for (const f of files) try { for (const [key, v] of Object.entries(JSON.parse(await $.fs.read(f.path)))) if (key.startsWith(VAULT) && key !== own) vaults.push(v) } catch {}
+  // where the file did not read, this install's own
+  if (!vaults.length) for (const key of await $.store.keys().catch(() => [])) if (key.startsWith(VAULT) && key !== own) vaults.push(await $.store.get(key).catch(() => undefined))
+  const labels = new Map<string, string>(), held = new Set<string>()
+  // a value however its quotes and backslashes are escaped
+  const bare = (s: string) => s.replace(/\\+/g, '')
+  for (const v of vaults) for (const [p, x] of Object.entries(v?.ph ?? {})) {
+    if (typeof x !== 'string') continue
+    // a private key also by its lines, as they come back with line numbers
+    for (const l of [x, ...x.includes('\n') ? x.split(/\r?\n/).filter(standsOut) : []]) if (!labels.has(l)) labels.set(l, labelOf(p))
+    for (const y of spellings(x)) held.add(bare(y))
   }
   const all = [...labels.keys()], late = (make: () => Finder): Finder => { let made: Finder | undefined; return (s, swap) => (made ??= make())(s, swap) }
-  return k.others = { sig, near: late(() => finder(all.filter(standsOut))), named: late(() => finder(all)), labels, entries }
+  const isTheirs = (value: string, isCut: boolean) => { const v = bare(value); return held.has(v) || (isCut && v.length >= 4 && [...held].some(x => x.startsWith(v))) }
+  return k.others = { sig, near: late(() => finder(all.filter(standsOut))), named: late(() => finder(all)), labels, isTheirs }
 }
 // A command as it stands to the folder it runs in: `$(pwd)` and the repository's top written out, and every path it names.
 const commandAt = async ($: EngineInterface, k: Kept, command: string) => {
@@ -932,15 +938,23 @@ const reached = async ($: EngineInterface, k: Kept, s: Source, printed: string):
 // session, so that a file that holds it can still be edited: 200 at most, as a list of them is the store's. `isRaw`: the text
 // was not masked before.
 const covering = async ($: EngineInterface, k: Kept, h: Held, m: (s: string) => string, reach: Reach, isRaw: boolean, text: string): Promise<(s: string) => string> => {
-  const theirs = reach || (!isRaw && holdsEntry(text)) ? await otherVaults($, k) : undefined
-  const isOurs = isRaw ? undefined : (p: string, value: string) => p in h.v.ph && !theirs?.entries.get(p)?.has(value)
+  const theirs = reach || holdsEntry(text.replace(CODES, '')) ? await otherVaults($, k) : undefined
+  if (!theirs) return m
+  const judge: Judge = { isNamed: reach === 'named', isTheirs: theirs.isTheirs, isOurs: isRaw ? undefined : p => p in h.v.ph }
   let left = reach === 'near' ? 200 : 0
   const swap = (v: string, stood: string) => {
     if (left-- <= 0) return THEIRS
-    const label = theirs!.labels.get(v)!, p = mint(h, v, label, 'another session')
+    const label = theirs.labels.get(v)!, p = mint(h, v, label, 'another session')
     return stood === v ? p : mint(h, stood, label, 'another session', false, p)
   }
-  return s => { const out = m(withhold(s, isOurs)); return reach ? between(out, part => theirs![reach](part, swap)) : out }
+  const cover = (s: string) => { const out = m(withhold(s, judge)); return reach ? between(out, part => theirs[reach](part, swap)) : out }
+  return s => {
+    const out = cover(s)
+    if (s.search(CODES) < 0) return out
+    // colour codes in an entry or a value keep it from being found: then the text goes without them
+    const bare = out.replace(CODES, ''), all = cover(bare)
+    return all === bare ? out : all
+  }
 }
 // Marks the session's vault as used now, so `prune` goes by last use: a session resumed for weeks
 // that masks nothing new keeps its vault. In the save queue, so it never lands over a newer copy.
@@ -1280,7 +1294,7 @@ const recorded = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], 
   if (r.deny !== undefined || r.isError || r.result === undefined || BESIDE.test(e.tool)) return r
   try {
     const { h, m, done } = await masker($, k, fixed)
-    const result = inRecord(r.result, BY_AGENT.test(e.tool) ? m : await covering($, k, h, m, reach, true, ''))
+    const result = inRecord(r.result, BY_AGENT.test(e.tool) ? m : await covering($, k, h, m, reach, true, textsIn(r.result).join('\n')))
     await done()
     if (result === r.result) return r
     // the row is made from this record, so it holds this session's placeholders by now

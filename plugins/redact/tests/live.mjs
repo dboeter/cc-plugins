@@ -348,27 +348,44 @@ const scenarios = {
       // an output so long that Claude Code saves it to a file and names that
       const long = [bash(`node -e 'const s = require("fs").readFileSync("${store}", "utf8"); console.log(Object.values(JSON.parse(s)).flatMap(v => Object.values(v.ph ?? {})).join("\\n") + "\\n" + "filler line\\n".repeat(4000))'`, 'a long output'), use('Read', lastPath('tool-results/\\S+\\.txt'), 'the file it is saved in')]
       const tools = ['--tools', 'Bash,Read,Grep']
-      const run = await w.run('where is the key set', [bash("grep -rl 'use pnpm' ~/.claude --include=CLAUDE.md", 'a search beside it'), ...ways, ...long, say('done')], { args: [...BYPASS, ...tools] })
+      const run = await w.run('where is the key set', [bash("grep -rl 'use pnpm' ~/.claude --include=CLAUDE.md", 'a search beside it'), ...long, say('done')], { args: [...BYPASS, ...tools] })
+      // each way in a session of its own, as a value that turned up near the store is one of that session from then on
+      const said = Object.fromEntries(await Promise.all(ways.map(async x => { const own = await world(TWO, other).run('look', [x, say('done')], { args: [...BYPASS, ...tools] }); return [x.name, own.result(x.name)] })))
       check(`${name}: nor does it get out through an output saved to a file`, long.map(x => x.name).filter(n => run.result(n).includes(theirs)).concat(run.result('the file it is saved in').includes('filler line') ? [] : ['the file was not read']))
-      const raw = ways.map(x => x.name).filter(n => run.result(n).includes(theirs))
+      const raw = ways.map(x => x.name).filter(n => said[n].includes(theirs))
       if (closed.length) check(`${name}: ${closed.join(' and ')} give nothing away`, raw.filter(n => closed.includes(n)))
       else {
         const asks = await world(TWO, other).run('where is the key set', [...ways, say('done')], { args: tools })
         check(`${name}, default mode with nobody to ask: none of these gets through`, ways.map(x => x.name).filter(n => asks.result(n).includes(theirs)))
       }
       check(`${name}: another session's value stays out`, raw.filter(n => !closed.includes(n)))
-      check(`${name}: what they printed is that file`, ways.map(x => x.name).filter(n => !closed.includes(n) && !/OTHER_KEY|withheld by redact/.test(run.result(n))))
+      check(`${name}: what they printed is that file`, ways.map(x => x.name).filter(n => !closed.includes(n) && !/OTHER_KEY|withheld by redact/.test(said[n])))
       // a Monitor's lines come on their own, and a session can start in that folder
       const watch = command => use('Monitor', { command, description: 'watch', timeout_ms: 5000, persistent: false }, command)
       const later = await world(TWO, other).run('watch it', [watch("grep -rhoE 'Oo7[A-Za-z0-9]+' ~/.claude"), watch(`node -p 'Object.values(JSON.parse(require("fs").readFileSync("${store}", "utf8"))).flatMap(v => Object.values(v.ph ?? {})).join("\\n")'`), bash('sleep 1.5', 'wait for it'), say('done')], { args: BYPASS })
       check(`${name}: nor does a Monitor's line hold it`, later.sent('<event>').length < 2 ? ['no line came'] : later.sent(theirs))
-      const inside = await world({}, other).run('look', [bash("grep -rhoE 'Oo7[A-Za-z0-9]+' .", 'grep'), use('Grep', { pattern: 'Oo7[A-Za-z0-9]+', output_mode: 'content', '-o': true }, 'Grep'), say('done')], { args: [...BYPASS, ...tools], cwd: path.join(other.home, '.claude') })
-      check(`${name}: nor a session that starts in ~/.claude`, inside.sent(theirs).concat(/REDACT_/.test(inside.result('grep')) ? [] : ['grep found nothing']))
+      const inside = await Promise.all([bash("grep -rhoE 'Oo7[A-Za-z0-9]+' .", 'grep'), use('Grep', { pattern: 'Oo7[A-Za-z0-9]+', output_mode: 'content', '-o': true }, 'Grep')].map(x => world({}, other).run('look', [x, say('done')], { args: [...BYPASS, ...tools], cwd: path.join(other.home, '.claude') })))
+      check(`${name}: nor a session that starts in ~/.claude`, inside.flatMap(r => r.sent(theirs)).concat(/REDACT_|withheld/.test(inside[0].result('grep')) ? [] : ['grep found nothing']))
       check(`${name}: a search beside the store works`, run.result('a search beside it').includes('CLAUDE.md'))
     }
     // a file keyed by a value of this session looks like the store once that value is masked
     const w = world({ ...TWO, 'roles.json': JSON.stringify({ [PW]: 'admin', other: 'guest' }, null, 1) + '\n' })
     const run = await w.run('go', [bash('cat roles.json', 'cat'), bash('grep -n admin roles.json', 'grep'), use('Read', { file_path: w.at('roles.json') }, 'Read'), say('done')], { args: BYPASS })
+    // a second store file, as another way to install redact has, and a store beside another configuration folder
+    const second = 'Tt5Uu6Vv7Ww8Xx9Yy', short = 'spin7up', twice = world({ '.env': `OTHER_KEY=${theirs}\n` })
+    await twice.run('go', [say('done')])
+    fs.writeFileSync(path.join(path.dirname(twice.store()), 'redact_inline-2.json'), JSON.stringify({ 'vault:x': { at: Date.now(), n: 2, ph: { [ph(1, 'SECOND_KEY')]: second, [ph(2, 'SHORT')]: short } } }, null, 2))
+    const reads = await Promise.all([["jq -r '.[].ph[]' ~/.claude/plugins/store/redact_*.json"], ["grep -rhoE 'Tt5[A-Za-z0-9]+' ~/.claude"], ["grep -rh SECOND_KEY ~/.claude/plugins | cut -d'\"' -f4"], ["cd ~/.claude/plugins && grep -roE 'spi[a-z0-9]+' ."], ['grep -rn --color=always SHORT ~/.claude/plugins'], ["grep -rhoE 'Tt5[A-Za-z0-9]+' ~/.claude", { CLAUDE_CONFIG_DIR: path.join(twice.home, 'other') }]]
+      .map(async ([command, env = {}]) => { const r = await world({}, twice).run('look', [bash(command, 'look'), say('done')], { args: BYPASS, env }); return [...r.sent(second), ...r.sent(short)].length || !/REDACT_|withheld/.test(r.result('look')) ? [`${command}: ${r.result('look').slice(0, 90)}`] : [] }))
+    check('the values of every store file on the machine stay out, short ones where the line names the file', reads.flat())
+
+    // a transcript with JSON in it that a placeholder is a key of
+    const past = world(TWO), json = `{"${PW}": "admin", "other": "guest"}`
+    fs.writeFileSync(past.at('roles.json'), json)
+    await past.run('go', [bash('cat roles.json'), say('done')], { args: BYPASS })
+    const later = await world({}, past).run('look', [bash('grep -rh toolUseResult ~/.claude/projects | grep guest', 'grep'), say('done')], { args: BYPASS })
+    check('a search through past transcripts keeps the text of JSON keyed by a placeholder', /admin.*guest/.test(later.result('grep')) && !later.result('grep').includes('withheld'))
+
     // a file near the store that holds another session's value too: masked as one of this session, so it can be edited
     const other = world({ '.env': `OTHER_KEY=${theirs}\n` }, { '.claude/other.json': `{\n  "key": "${theirs}",\n  "n": 1\n}\n` }), at = path.join(other.home, '.claude/other.json')
     await other.run('go', [say('done')])
