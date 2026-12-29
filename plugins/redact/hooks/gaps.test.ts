@@ -1,6 +1,6 @@
 import { test, expect, mock } from 'claude-code/testing'
 import type { TestBody, TestOptions } from 'claude-code/testing'
-import { EXAMPLES, envValues, fresh, isEnvSecret, mask } from './redact'
+import { EXAMPLES, envValues, fresh, isEnvSecret, mask, withhold } from './redact'
 import { DAY, RULES, file, mount, world } from './pane-helpers'
 import { ENV, PW, SHAPES } from '../tests/data'
 
@@ -113,7 +113,7 @@ for (const [name, line] of Object.entries({
 
 // Another session's vault in the store, printed in every way a tool prints a file: whether redact refuses the call or masks
 // what comes back.
-const STORED = { 'vault:other': { at: 39 * DAY, n: 2, ph: { [ph('OTHER_KEY')]: PW, [ph('OTHER_PIN').replace('_1', '_2')]: 'pin "7' + '3"' }, by: { [ph('OTHER_KEY')]: '.env: OTHER_KEY' } } }
+const STORED = { 'vault:other': { at: 39 * DAY, n: 2, ph: { [ph('OTHER_KEY')]: PW, [ph('OTHER_PIN').replace('_1', '_2')]: 'pin "7' + '3"', [ph('OTHER_WORD').replace('_1', '_3')]: 'spin' }, by: { [ph('OTHER_KEY')]: '.env: OTHER_KEY' } } }
 const store = '/h/.claude/plugins/store/redact_dboeter-1.json'
 const pretty = JSON.stringify(STORED, null, 2), line = pretty.split('\n').find(l => l.includes(PW))!
 for (const guard of [false, true]) test(`with the guard ${guard ? 'on' : 'off'}, another session's value stays out of every way to read the store`, { options: { guard } }, async ($: any, on) => {
@@ -150,7 +150,17 @@ test('a call that names the store gets no value of another session in any shape;
   }
   // the values alone, as jq or a script prints them
   expect(await run(`jq -r '.[].ph[]' ${store}`, `${PW}\npin "7${'3'}"\n`)).toBe("(another session's value, withheld by redact)\n(another session's value, withheld by redact)\n")
+  // the folder's own listing holds pieces of other values (a short one: `pin`), and stays as it is
+  const listing = 'agent-log_dboeter-eb158aa4eb3f.json  redact_dboeter-1.json  spinning_x.json'
+  expect(await run('ls ~/.claude/plugins/store', listing)).toBe(listing)
   for (const text of ['/h/.claude/CLAUDE.md:3:use pnpm', '{ "${API_KEY}": "from the shell", "a": "b" }', `the key is ${ph('OTHER_KEY').replace('{', '{!')}: see "docs"`]) expect(await run('grep -r pnpm ~/.claude', text)).toBe(text)
+})
+test('looking for entries of the store in a long output takes no time to speak of', () => {
+  for (const s of ['ACGT'.repeat(250_000), 'A1_'.repeat(300_000), 'KEY}'.repeat(200_000), 'KEY}"  '.repeat(100_000)]) {
+    const t = Date.now()
+    expect(withhold(s)).toBe(s)
+    expect([s.slice(0, 6), Date.now() - t < 1000]).toEqual([s.slice(0, 6), true])
+  }
 })
 test("a JSON a subagent reports keeps a value whose key is one of this session's placeholders", async ($: any, on) => {
   world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('EMAIL')]: 'ann' + '@example.com' } } })

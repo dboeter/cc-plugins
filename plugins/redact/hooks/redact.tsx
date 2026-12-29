@@ -281,6 +281,7 @@ const knownOf = (h: Held) => {
     if (v.includes('\n') || (breaks.length && v.length >= 40)) {
       const has = (gap: string, one: (l: string) => string) => lines.map(one).join(gap)
       spans.push({ text: v, src: src(v), full })
+      if (standsOut(v)) anywhere.push({ text: v, src: src(v), full })
       spans.push({ text: v, src: has(LINE_GAP, src), full: has(`(?:${BENT_GAP})`, l => bend(l, src)) })
       // each line and what stands between two captured, so knownPh can read the match without its prefixes
       multi.push({ re: new RegExp(`^${has(`(${BENT_GAP})`, l => `(${bend(l, src)})`)}$`), p, breaks })
@@ -360,12 +361,14 @@ export const mask = (s: string, h: Held, patterns: readonly Pattern[]) => {
 // one file, and this session knows its own values only. An entry there is a placeholder as a JSON
 // key and its value as a string, on one line, so that is what is left out, to the line's end: with
 // the key cut short (`grep -o 'KEY.*'`), escaped in another JSON text, quoted as Python prints it or
-// as jq's to_entries splits it. `values` are every vault's, for what a call that names the file
-// printed in a shape of its own.
+// as jq's to_entries splits it. `theirs` holds every other vault's values, for what a call that names
+// the file printed in a shape of its own; they are found as masking finds a held value.
 const THEIRS = "(another session's value, withheld by redact)"
-const ENTRY = /((?<![\w{$.-])[A-Z0-9_]*[A-Z_][A-Z0-9_]*\}\\*["'](?:\s*,\s*\\*["']value\\*["'])?\s*:\s*)\\*["'][^\n]*/g
-export const withhold = (s: string, values: readonly string[] = []) =>
-  values.reduce((acc, v) => acc.split(v).join(THEIRS), s.replace(ENTRY, `$1"${THEIRS}"`))
+const ENTRY = /((?<![\w{$.-])(?=\d{0,80}[A-Z_])[A-Z0-9_]{1,80}\}\\{0,8}["'](?:\s{0,40},\s{0,40}\\{0,8}["']value\\{0,8}["'])?\s{0,40}:\s{0,40})\\{0,8}["'][^\n]*/g
+export const withhold = (s: string, theirs?: Held) => {
+  const left = s.replace(ENTRY, `$1"${THEIRS}"`), known = theirs && knownOf(theirs)
+  return known ? left.replace(knownIn(known, left), THEIRS) : left
+}
 
 // The real values back in a string, and an escaped placeholder as its literal text; `missing`
 // collects the placeholders the vault does not hold.
@@ -482,15 +485,15 @@ export const migrate = (t: string) => {
 // the top of the file because the engine only follows `$` into such functions.
 // `loose` has the places of the rules that are on and can miss a match, `warned` the patterns the
 // person was told that of. `rewritten` and `asked` name the shell calls now running whose command
-// redact changed, and those a permission rule asks about with their values in them; `theirs` has every vault's values for a call that named the
-// store file, until its row is kept.
+// redact changed, and those a permission rule asks about with their values in them; `theirs` has every
+// other vault's values for a call that named the store file, until its row is kept.
 type Tab = 'session' | 'rules'
 // help and guide open Session with its help shown: the Help tab became a toggle on each tab
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
 // A value from the rules file's `values`: its text, label, ignoreCase, and its index in the raw list
 type Val = { text: string; label: string; ci: boolean; at: number }
 type Kept = { rules: unknown[]; compiled: Pattern[]; loose: number[]; warned: Set<string>; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; done: Promise<void> }; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; theirs: Map<string, string[]>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; done: Promise<void> }; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; theirs: Map<string, Held>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -910,15 +913,14 @@ const storeVault = async ($: EngineInterface, id: string, v: Vault) => {
 }
 // a call that names the store's folder or file
 const STORE_FILE = /plugins[\\/]+store\b|\bredact_[\w.*?-]*\.json\b|\bstore[\\/]+redact/i
-// Every value in the store, longest first, as it is and as the file spells it
-const inStore = async ($: EngineInterface) => {
-  const all = new Set<string>()
+// Every value in the store but this session's own, as a vault that is never saved
+const inStore = async ($: EngineInterface, own: Held | undefined) => {
+  const theirs = fresh()
   for (const key of await $.store.keys()) {
     const v: any = key.startsWith(VAULT) ? await $.store.get(key) : undefined
-    // a shorter one would take pieces out of ordinary words
-    for (const x of Object.values(v?.ph ?? {})) if (typeof x === 'string' && x.length >= 4) all.add(x).add(JSON.stringify(x).slice(1, -1))
+    for (const x of Object.values(v?.ph ?? {})) if (typeof x === 'string' && x.length >= 4 && !own?.byValue.has(x)) theirs.byValue.set(x, THEIRS)
   }
-  return [...all].sort((a, b) => b.length - a.length)
+  return theirs
 }
 // Marks the session's vault as used now, so `prune` goes by last use: a session resumed for weeks
 // that masks nothing new keeps its vault. In the save queue, so it never lands over a newer copy.
@@ -1298,7 +1300,7 @@ const masker = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[]) =>
 // value that spans them is found; media passes as it is.
 const inRecord = (v: any, f: (s: string) => string): unknown => {
   if (typeof v === 'string') return f(v)
-  if (!v || typeof v !== 'object' || v.type === 'image' || v.isImage === true || typeof v.base64 === 'string') return v
+  if (!v || typeof v !== 'object' || /^(?:image|audio|document)$/.test(v.type) || v.isImage === true || typeof v.base64 === 'string' || typeof v.blob === 'string') return v
   if (!Array.isArray(v)) {
     const es = Object.entries(v), out = es.map(([k, x]) => [k, inRecord(x, f)] as const)
     return out.some(([, x], i) => x !== es[i]![1]) ? Object.fromEntries(out) : v
@@ -1554,7 +1556,7 @@ export const register: Register = (on, options) => {
     // Another session's vault in it, printed off the store. Not in what an agent or the model wrote:
     // that was masked as it was read, and a placeholder of this session in it can be a JSON key.
     const byAgent = e.door === 'delivery' || e.door === 'compaction' || (e.origin.kind === 'tool' && /^(?:Agent|Task|SendMessage)$/.test(e.origin.tool))
-    const ids = blockIds(scrubbed), theirs = ids.flatMap(id => kept.theirs.get(id) ?? [])
+    const ids = blockIds(scrubbed), theirs = ids.map(id => kept.theirs.get(id)).find(Boolean)
     const content = blocks(scrubbed, byAgent ? m : s => m(withhold(s, theirs)))
     await done()
     for (const id of ids) kept.theirs.delete(id)
@@ -1601,7 +1603,7 @@ export const register: Register = (on, options) => {
     }
     if (e.tool_use_id && STORE_FILE.test(JSON.stringify(e))) {
       if (kept.theirs.size > 20) kept.theirs.clear() // calls whose rows never came
-      kept.theirs.set(e.tool_use_id, await inStore($))
+      kept.theirs.set(e.tool_use_id, await inStore($, await hold($, kept).catch(() => undefined)))
     }
     const written: unknown = (e as any).command
     // what the call prints of an env file is in the vault before its row and its record are masked

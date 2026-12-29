@@ -14,8 +14,8 @@ type Doc = { word: [from: number, to: number]; from: number; to: number; end: st
 type Spot = { at: number; to: number; esc: boolean; how: How; slash: boolean; lone: boolean; tick: boolean; docs: Doc[] }
 
 // How bash reads the placeholders of a command, live and escaped ones, in order. Undefined where it can't tell: this is no
-// bash parser, and `case`, a quote left open, quotes within ${ }, a backslash within backticks, a word split over two lines
-// by a backslash, and a line ending in a backslash in a heredoc are past it.
+// bash parser, and `case`, a quote left open, a placeholder within another ${ }, a backslash within backticks, a word split
+// over two lines by a backslash, and a line ending in a backslash in a heredoc are past it.
 const CANNOT = new Error('the command is past what redact reads')
 const unsure = (): never => { throw CANNOT }
 const spots = (cmd: string): Spot[] | undefined => {
@@ -41,9 +41,25 @@ const spots = (cmd: string): Spot[] | undefined => {
     if (phAt(i)) return put(i, how)
     if (cmd[i + 1] === '$') return phAt(i + 1) ? put(i + 1, how, { lone: true }) : i + 1
     if (cmd[i + 1] === '(') return code(i + 2, end, ')')
-    // a quote or an expansion within the braces follows rules of its own
-    if (cmd[i + 1] === '{') return i + (/^\$\{[^'"`\\{}]*\}/.exec(cmd.slice(i, end)) ?? unsure())[0].length - 1
+    if (cmd[i + 1] === '{') return braces(i + 2, end)
     return i
+  }
+  // Another expansion, `${x:-"y"}`: what quotes mean in it depends on what is around it, so it is passed over whole, and only
+  // where it ends in the same place either way.
+  const braces = (i: number, end: number): number => {
+    for (; i < end; i++) {
+      const c = cmd[i]!
+      if (c === '}') return i
+      if (c === '\\') i++
+      else if (c === '$' && cmd[i + 1] === '{') { if (phAt(i)) unsure(); i = braces(i + 2, end) }
+      else if (c === '`' || (c === '$' && /[('$]/.test(cmd[i + 1] ?? ''))) unsure()
+      else if (c === "'" || c === '"') {
+        const to = cmd.indexOf(c, i + 1)
+        if (to < 0 || to >= end || /['"`\\{}$]/.test(cmd.slice(i + 1, to))) unsure()
+        i = to
+      }
+    }
+    return unsure()
   }
   // bash takes the text up to the next backtick first, whatever quotes stand in it
   const ticks = (i: number, end: number) => {
@@ -147,7 +163,7 @@ const spots = (cmd: string): Spot[] | undefined => {
 // what bash reads as more than itself in double quotes or a heredoc it expands
 const LIVE = /[$`"\\]/
 // a value bash reads as itself wherever it stands
-const INERT = /^[\w./:@%+=-]+$/
+const INERT = /^[\w./:@%+-][\w./:@%+=-]*$/
 // whether a value typed into a heredoc could end it, or lose a tab to its `<<-`
 const ends = (v: string, d: Doc) => v.split('\n').some(l => l.replace(/^\t+/, '') === d.end) || (d.tabs && v.includes('\t'))
 // the variable whose name bash would read on into a word typed right after it, as `$x` in `a$x`
@@ -260,7 +276,8 @@ function putVar($: EngineInterface, vars: Vars, name: string, v: string | undefi
   return run
 }
 // Every process started meanwhile inherits them, so giveBack unsets each after the last call using it; a background
-// command has its copy by then. False when one could not be set.
+// command has its copy by then. False when one could not be set. The name is taken before anything waits, so no other call
+// can choose it in between.
 async function take($: EngineInterface, vars: Vars, name: string, value: string, lent: string[]) {
   const now = vars.out.get(name)
   if (now) now.uses++
@@ -300,27 +317,33 @@ export async function lend($: EngineInterface, vars: Vars, ph: Record<string, st
     }
     return undefined
   }
-  for (const p of live) {
-    const value = held(p)!, n = String(numberOf(p)), now = vars.out.get(n)
-    const name = baseOf(p) === p && numberOf(p) <= VARS && (!now || now.value === value) ? n : spare(value)
-    if (name) names.set(p, name)
+  const choose = () => {
+    names.clear()
+    for (const p of live) {
+      const value = held(p)!, n = String(numberOf(p)), now = vars.out.get(n)
+      const name = baseOf(p) === p && numberOf(p) <= VARS && (!now || now.value === value) ? n : spare(value)
+      if (name) names.set(p, name)
+    }
+    return withVars(cmd, held, p => names.has(p) ? `REDACT_${names.get(p)}` : undefined)
   }
-  const inVars = withVars(cmd, held, p => names.has(p) ? `REDACT_${names.get(p)}` : undefined)
   const typed = filledIn(cmd, held) ?? typedIn(cmd, held)
   const rule = typed === undefined ? undefined : await check(typed)
   // refused with its values in it: the engine says so, by its own rule
   if (rule?.decision === 'deny') return { lent, command: typed! }
   const canType = rule?.decision === 'allow'
-  if (inVars !== undefined && (!canType || (await check(inVars))?.decision === 'allow')) {
-    let isSet = true
-    for (const p of names.keys()) isSet = await take($, vars, names.get(p)!, held(p)!, lent) && isSet
+  const asked = canType ? choose() : undefined
+  const canLend = !canType || (asked !== undefined && (await check(asked))?.decision === 'allow')
+  // chosen again after the last wait: another call may have taken a spare one meanwhile
+  const inVars = canLend ? choose() : undefined
+  if (inVars !== undefined) {
+    const isSet = (await Promise.all([...names].map(([p, name]) => take($, vars, name, held(p)!, lent)))).every(Boolean)
     if (isSet) return { lent, command: inVars, isHeld: rule?.decision === 'ask' && rule.rule !== undefined }
     // where nothing may set a variable, the value stands in the command, and in the question about it
     return typed !== undefined ? { lent, command: typed } : { lent, deny: 'redact could not set the variables this command takes its values from.' }
   }
   return canType ? { lent, command: typed! } : { lent, deny: UNSURE }
 }
-const WHERE = 'without backticks around a backslash, `case`, a word split over two lines by a backslash or quotes within ${ } in the command'
+const WHERE = 'without backticks around a backslash, `case`, a word split over two lines by a backslash or a placeholder within another ${ } in the command'
 const UNSURE = `redact can't tell how the shell reads the placeholder in this command, so the real value could run as code or show in a permission request. Put the placeholder in double quotes, ${WHERE}.`
 const UNSURE_TEXT = `redact can't tell how the shell reads the escaped placeholder in this command, so it could print a real value instead of the text. Put the escaped placeholder in single quotes or a heredoc with a quoted delimiter, ${WHERE}, or write the text to a file with the Write tool.`
 

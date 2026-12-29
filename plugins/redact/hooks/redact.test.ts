@@ -527,6 +527,19 @@ test('another spelling of a value, or a number past the last variable, takes a s
   expect(env.size).toBe(0)
 })
 
+test('commands at once that each need a spare variable each get their own value, in bypass mode too', async ($, on) => {
+  const four = [1, 2, 3, 4], ph2 = (n: number) => ph('K', `${n}b`)
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 4, vn: Object.fromEntries(four.map(n => [ph('K', n), 1])), ph: Object.fromEntries(four.flatMap(n => [[ph('K', n), `Acme9x${n}`], [ph2(n), `ACME9X${n}`]])) } })
+  const env = new Map<string, string>(), ran: [string, string | undefined][] = []
+  // each check takes a while, the first the longest, as rules and hooks do
+  on('tool.check', async (_$: any, e: any) => { if (!e.tool_use_id) await new Promise<void>(go => (globalThis as any).setTimeout(go, 30 - 5 * Number(/n(\d)/.exec(e.input.command)![1]))); return { decision: 'allow' } as any })
+  on('env.set', (_$: any, e: any) => { if (e.value === undefined) env.delete(e.name); else env.set(e.name, e.value); return { value: {} } as any })
+  on('tool.call', async (_$: any, e: any) => { const at = new Map(env); await new Promise<void>(go => (globalThis as any).setTimeout(go, 20)); ran.push([e.command.slice(0, 2), at.get(/REDACT_S\d+/.exec(e.command)?.[0] ?? '')]); return { result: {} } as any })
+  await Promise.all(four.map(n => $.tool.call({ tool: 'Bash', command: `n${n} "${ph2(n)}"` } as any)))
+  expect(ran.sort()).toEqual(four.map(n => [`n${n}`, `ACME9X${n}`]))
+  expect(env.size).toBe(0)
+})
+
 test('more spare variables than there are: the command is refused where a rule does not allow it with the values in it', async ($, on) => {
   const many = Array.from({ length: SPARES + 1 }, (_, i) => VARS + 1 + i)
   world(on, { 'vault:s1': { at: 39 * DAY, n: VARS + SPARES + 1, ph: Object.fromEntries(many.map(n => [ph('K', n), `v${n}x`])) } })
@@ -647,7 +660,7 @@ test('expands: whether bash expands every placeholder in a command by itself', (
     `a ${p}`, `a "x ${p}"`, `a 'b' "${p}"`, `a "it's ${p}"`, `a "$(b "${p}")"`, `a "$(b 'c')" "${p}"`, `a \\ "${p}"`, `a "\\"${p}\\""`,
     `cat <<EOF\nk=${p}\nEOF`, `cat <<EOF\nit's ${p}\nEOF\necho "${p}"`, `cat <<'EOF'\nno\nEOF\necho "${p}"`, `cat <<-EOF\n\tk=${p}\n\tEOF`,
     `cat <<A <<B\n${p}\nA\n${p}\nB`, `a <<< "${p}" 'x'`, `a # it's\nb "${p}"`, `(a 'b'; c "${p}")`, `a b # ${p}`,
-    'a `b` "' + p + '"', 'a `b "' + p + '"`', `cat <<EOF\n$(b "${p}")\nEOF`, 'cat <<EOF\n`b`' + p + '\nEOF',
+    `a "\${x:-"y z"}" \${x//a/b} "\${x%\\"*}" "${p}"`, `a \${x:-\${HOME}} ${p}`, 'a `b` "' + p + '"', 'a `b "' + p + '"`', `cat <<EOF\n$(b "${p}")\nEOF`, 'cat <<EOF\n`b`' + p + '\nEOF',
   ]) expect([s, expands(s)]).toEqual([s, true])
   for (const s of [
     `a '${p}'`, `a "${p}" '${p}'`, `a \\${p}`, `a "\\${p}"`, `a $'${p}'`, `ssh h 'k=${p} b'`,

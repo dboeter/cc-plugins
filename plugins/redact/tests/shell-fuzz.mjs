@@ -18,7 +18,7 @@ const VALUES = ['W0rd-9x', "it's-4Secret", 'Pa$$w0rd9x', 'ab$HOME-12cd', 'ab"cd-
 const WORD = '.WORD.', BEHIND = '$.BEHIND.'
 const typed = (cmd, p) => cmd.split(p).reduce((a, b) => a + (/\\*$/.exec(a)[0].length % 2 ? BEHIND : WORD) + b)
 const swapped = (out, v) => out.replaceAll(BEHIND, () => v).replaceAll(WORD, () => v)
-const WORDS = ['a', 'b1', '-x', '=', 'k:', '#', 'a#b', '', ' ', '\\ ', '\\$', '\\\\', '\\"', "\\'", '\\\n', '$', '$$', '$x', '${x}', '$((1+2))', '{a,b}', '~', '%s', '\t', '!']
+const WORDS = ['a', 'b1', '-x', '=', 'k:', '#', 'a#b', '', ' ', '\\ ', '\\$', '\\\\', '\\"', "\\'", '\\\n', '$', '$$', '$x', '${x}', '${x:-"d e"}', "${x:-'d'}", '${x:-${HOME}}', '${HOME//\\//_}', "${x:-it's}", '$((1+2))', '{a,b}', '~', '%s', '\t', '!']
 
 // a linear congruential generator, so a seed gives the same commands every time
 const maker = seed => {

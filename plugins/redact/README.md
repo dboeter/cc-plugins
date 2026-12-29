@@ -58,7 +58,7 @@ A Bash or Monitor command gets its values in variables. redact sets `REDACT_n` f
 
 - **Where bash would not expand the placeholder** (in single quotes, in a heredoc with a quoted delimiter, behind a backslash), redact changes the quotes around it so that bash does: `'X-Key: ${REDACT_n:?API_KEY}'` runs as `'X-Key: '"${REDACT_n:?API_KEY}"`.
 - **Where a permission rule allows the command**, redact types the values in, each quoted for where it stands, and the command runs without a prompt. It has to: a rule such as `Bash(curl:*)` does not match a command that holds a variable. In bypass mode the values stay in variables.
-- **Where redact can't tell how bash reads the command**, it refuses it and tells Claude how to write it: with `case`, a backslash within backticks, quotes within `${ }`, or a word split over two lines by a backslash. A value of letters, digits and `_./:@%+=-` still goes in where a permission rule allows the command.
+- **Where redact can't tell how bash reads the command**, it refuses it and tells Claude how to write it: with `case`, a backslash within backticks, a placeholder within another `${ }`, or a word split over two lines by a backslash. A value of letters, digits and `_./:@%+=-` still goes in where a permission rule allows the command.
 
 Another spelling of a value (`1b`) and a number over 2000 take a spare variable, `REDACT_S1` to `REDACT_S32`. A variable is unset when the call ends, but any process that starts in the meantime (a command running at the same time, an MCP server) can read it.
 
