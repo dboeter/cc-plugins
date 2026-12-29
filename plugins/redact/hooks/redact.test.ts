@@ -1,7 +1,7 @@
 import { test, expect, mock } from 'claude-code/testing'
 import { isPlain, looksThrough, pathsIn, printedBy, printedValues, removes } from './calls'
 import { composeEnvFiles, envValues, isEnvSecret, partsOf } from './env'
-import { COMPACT_NOTE, PLACEHOLDER_GUIDE, SUBAGENT_NOTE, fresh, mask, migrate, restore } from './redact'
+import { COMPACT_NOTE, PLACEHOLDER_GUIDE, SUBAGENT_NOTE, fresh, inRule, mask, migrate, restore } from './redact'
 import { EXAMPLES } from './rules'
 import { asText, expands, filledIn, withVars } from './shell'
 import { SPARES, VARS } from './vars'
@@ -900,41 +900,26 @@ test("auto mode's classifier never gets a held value: such a call goes to the pe
   expect(asked).toBe(1)
 })
 
-test('an "always allow" that would save a masked value is told of as the person is asked; one that would not is not', async ($, on) => {
-  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('HOST')]: 'k3y9x2q7z1.example.com' } } })
-  const toasts = toasted(on)
-  on('classic.PermissionRequest', () => ({}) as any)
-  const ask = (rule: string, destination = 'localSettings') => ($ as any).classic.PermissionRequest({ hook_event_name: 'PermissionRequest', tool_name: 'WebFetch', tool_input: {}, permission_suggestions: [{ type: 'addRules', rules: [{ toolName: 'WebFetch', ruleContent: rule }], behavior: 'allow', destination }] })
-  await ask('domain:docs.example.com')
-  await ask('domain:k3y9x2q7z1.example.com', 'session')
-  expect(toasts).toEqual([])
-  await ask('domain:k3y9x2q7z1.example.com')
-  expect(toasts).toEqual([expect.stringContaining('would write a masked value into your settings')])
-  expect(toasts[0]).not.toContain('k3y9')
+test('where an "always allow" would save a masked value, the question is made one of redact, so that none is offered', async ($, on) => {
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 4, ph: { [ph('HOST_SECRET')]: 'K3y9X2.Example.com', [ph('API_KEY', 2)]: GH, [ph('OTHER_HOST', 3)]: 'k3y9x3.example.com:8443', [ph('CUSTOMER', 4)]: 'northwind' } } })
+  let verdict: any = { decision: 'ask', reason: 'Not granted yet.' }
+  on('tool.check', () => verdict)
+  const check = async (tool: string, input: object) => { const r: any = await $.tool.check({ tool, input, tool_use_id: 't1' } as any); return [r.decision, r.reason] }
+  const own = ['ask', 'Not granted yet. redact: "always allow" is left out, as it would write a masked value into your settings.'], left = ['ask', 'Not granted yet.']
+  for (const [tool, input] of [['WebFetch', { url: 'https://K3y9X2.Example.com/a' }], ['WebFetch', { url: 'https://k3y9x3.example.com:8443/' }], ['WebFetch', { url: 'https://northwind.example.net/' }], ['Bash', { command: `mytool --key ${GH}` }], ['Monitor', { command: `mytool --key ${GH}` }], ['Skill', { skill: 'northwind-deploy' }]] as [string, object][]) expect([tool, input, await check(tool, input)]).toEqual([tool, input, own])
+  // a value that the rule would not hold, and a command that takes it from a variable
+  for (const [tool, input] of [['WebFetch', { url: `https://docs.example.com/?k=${GH}` }], ['WebFetch', { url: `https://me:${GH}@docs.example.com/` }], ['WebFetch', { url: 'https://northwindow.example.net/' }], ['Bash', { command: `mytool --key "${ph('API_KEY', 2)}"` }], ['Monitor', { ws: { url: 'wss://northwind.example.net' } }], ['Skill', { skill: 'ship', args: 'northwind' }], ['Read', { file_path: '/x/northwind/a' }]] as [string, object][]) expect([tool, input, await check(tool, input)]).toEqual([tool, input, left])
+  // and one that Claude Code allows or refuses by itself
+  for (verdict of [{ decision: 'allow', reason: 'a rule' }, { decision: 'deny', reason: 'a rule' }]) expect(await check('WebFetch', { url: 'https://northwind.example.net/' })).toEqual([verdict.decision, 'a rule'])
 })
 
-test('a masked host with capitals is told of too, as a rule has it in lower case; a host that only looks like it is not', async ($, on) => {
-  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('HOST_SECRET')]: 'K3y9X2.Example.com' } } })
-  const toasts = toasted(on)
-  on('classic.PermissionRequest', () => ({}) as any)
-  const ask = async (ruleContent: string) => { toasts.length = 0; await ($ as any).classic.PermissionRequest({ hook_event_name: 'PermissionRequest', tool_name: 'WebFetch', tool_input: {}, permission_suggestions: [{ type: 'addRules', rules: [{ toolName: 'WebFetch', ruleContent }], behavior: 'allow', destination: 'localSettings' }] }); return toasts.length }
-  expect([await ask('domain:k3y9x2.example.com'), await ask('domain:k3y9x2.example.community'), await ask('domain:a.k3y9x2.example.com.au'), await ask('domain:other.dev')]).toEqual([1, 0, 0, 0])
-})
-
-test('with the sandbox on, the person is told once of a command that uses a masked host, as no hook hears the question it brings', async ($, on) => {
-  const settings: any = { sandbox: { enabled: true } }
-  on('settings.read', () => ({ value: settings }))
-  world(on, { 'vault:s1': { at: 39 * DAY, n: 3, ph: { [ph('HOST_SECRET')]: 'k3y9x2.example.com', [ph('API_KEY', 2)]: GH, [ph('OTHER_HOST', 3)]: 'k3y9x3.example.com:8443' } } })
-  const toasts = toasted(on), run = async (command: string) => { toasts.length = 0; await $.tool.call({ tool: 'Bash', command, tool_use_id: 't1' } as any); return toasts.filter(t => t.includes('sandbox')) }
-  on('tool.call', async () => ({ result: {} }) as any)
-  expect(await run(`curl -H "K: ${ph('API_KEY', 2)}" https://example.com/`)).toEqual([])
-  const said = await run(`curl "https://${ph('HOST_SECRET')}/" "https://${ph('HOST_SECRET')}/b"`)
-  expect(said).toEqual([`redact: if the sandbox asks about a connection to ${ph('HOST_SECRET')}, "always allow" would write the masked host into your settings. Allow it once`])
-  expect(await run(`curl "https://${ph('HOST_SECRET')}/"`)).toEqual([])
-  settings.sandbox.enabled = false
-  expect(await run(`curl "https://${ph('OTHER_HOST', 3)}/"`)).toEqual([])
-  settings.sandbox.enabled = true
-  expect(await run(`curl "https://${ph('OTHER_HOST', 3)}/"`)).toHaveLength(1)
+test('a permission rule is known to hold a masked value, a host in lower case and without its port too', () => {
+  const h = fresh()
+  mask(`K3y9X2.Example.com k3y9x3.example.com:8443 northwind ${GH}`, h, [pat('\\S+')])
+  const holds = (rules: string[]) => rules.filter(r => inRule(h, r))
+  const those = ['WebFetch(domain:k3y9x2.example.com)', 'SandboxNetworkAccess(domain:k3y9x3.example.com)', 'WebFetch(domain:northwind.example.net)', 'Skill(northwind-deploy)', `Bash(mytool --key ${GH})`]
+  expect(holds(those)).toEqual(those)
+  expect(holds(['WebFetch(domain:k3y9x2.example.community)', 'WebFetch(domain:northwindow.example.net)', 'WebFetch(domain:example.com)', 'Bash(npm test:*)', 'WebFetch'])).toEqual([])
 })
 
 test("a vault that can't be read sends every judged call to the person, never to the classifier", async ($, on) => {
@@ -965,6 +950,16 @@ test("a vault that can't be read refuses only a call that carries a placeholder"
   const carried: any = await $.tool.call({ tool: 'Bash', command: `echo ${ph('API_KEY')}` } as any)
   expect(carried.deny).toContain('did not run')
   expect(ran.length).toBe(1)
+})
+
+test("nor does it change what Claude Code asks about a call, or keep it from asking", async ($, on) => {
+  on('session.id', () => ({ value: 's1' }))
+  on('store.get', () => { throw new Error('store down') })
+  on('tool.check', () => ({ decision: 'ask', reason: 'Not granted yet.' }) as any)
+  for (const x of [{ tool: 'Bash', input: { command: 'ls' } }, { tool: 'WebFetch', input: { url: 'https://h/', prompt: 'p' } }]) {
+    const r: any = await $.tool.check({ ...x, tool_use_id: 't1' } as any)
+    expect([r.decision, r.reason]).toEqual(['ask', 'Not granted yet.'])
+  }
 })
 
 test("a tool's own record holds placeholders, a new value's too; the tool got the real ones", async ($, on) => {

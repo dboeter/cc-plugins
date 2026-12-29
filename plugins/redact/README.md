@@ -72,7 +72,7 @@ Every tool, remote ones included: WebFetch, WebSearch, MCP tools. Two fields kee
 
 ### Shell commands
 
-A Bash or Monitor command gets its values in variables. redact sets `REDACT_n` for that command, and bash puts the value where the placeholder stands. So a value arrives as it is, whatever characters it holds, and nothing in it runs as code. The command itself holds no value, so neither does a permission request or a rule you save from one. Claude Code's sandbox can still ask about the host a command connects to: see [Limits](#limits).
+A Bash or Monitor command gets its values in variables. redact sets `REDACT_n` for that command, and bash puts the value where the placeholder stands. So a value arrives as it is, whatever characters it holds, and nothing in it runs as code. The command itself holds no value, so neither does a permission request or a rule you save from one. Claude Code's sandbox can still ask about the host a command connects to, and save it: see [Limits](#limits).
 
 - **Where bash would not expand the placeholder** (in single quotes, in a heredoc with a quoted delimiter, behind a backslash), redact changes the quotes around it so that bash does: `'X-Key: ${REDACT_n:?API_KEY}'` runs as `'X-Key: '"${REDACT_n:?API_KEY}"`.
 - **Where a permission rule allows the command**, redact types the values in, each quoted for where it stands, and the command runs without a prompt. It has to: a rule such as `Bash(curl:*)` does not match a command that holds a variable. In bypass mode the values stay in variables. As a default (`${PW:-…}`) only a value of letters, digits and `_./:@%+=-` can be typed in, so with any other Claude Code asks you.
