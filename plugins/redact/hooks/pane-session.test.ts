@@ -202,7 +202,7 @@ test('the terminal shows a rule\'s text as written', async ($, on) => {
   expect(await (await mount($)).find({ text: new RegExp(`^rule: ${LIT}$`) })).toBeDefined()
 })
 
-// A fresh install: the two examples off, env files on (no envFiles key), as a new user meets it.
+// A fresh install: the four examples off, env files on (no envFiles key), as a new user meets it.
 test('fresh install: the status says env files alone mask, and the tab says what to press', async ($, on) => {
   world(on, {}, { [RULES]: file(EXAMPLES) })
   const m = await mount($)

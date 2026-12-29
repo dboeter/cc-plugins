@@ -1,0 +1,100 @@
+// Finds a regex that can miss a match in silence. A group that repeats, with a repeat in it, can split one text in more
+// ways than the engine tries: `(?:\w+\s?)+` can read `word` as w-ord, wo-rd, w-o-rd and so on. Past its limit the engine
+// reports no match, and no error. With something the inner repeat can't match between its rounds, as the `\s` of
+// `(?:\w+\s)+`, there is one way to split it, and nothing to give up on.
+
+// the ASCII characters a piece can match, and one place for all others
+type Chars = boolean[]
+const ALL = 129
+const chars = (f: (c: string) => boolean, others: boolean): Chars => Array.from({ length: ALL }, (_, i) => i < 128 ? f(String.fromCharCode(i)) : others)
+const not = (a: Chars): Chars => a.map(x => !x)
+const both = (a: Chars, b: Chars): Chars => a.map((x, i) => x || b[i]!)
+const meets = (a: Chars, b: Chars) => a.some((x, i) => x && b[i])
+const NONE = chars(() => false, false)
+const WORD = chars(c => /\w/.test(c), false)
+const CLASSES: Record<string, Chars> = { w: WORD, d: chars(c => /\d/.test(c), false), s: chars(c => /\s/.test(c), true) }
+const classOf = (c: string): Chars | undefined => CLASSES[c] ?? (CLASSES[c.toLowerCase()] && not(CLASSES[c.toLowerCase()]!))
+
+// a piece of a pattern: characters or a group's alternatives, how often it repeats, or a \b
+type Piece = { set?: Chars; ways?: Piece[][]; min: number; max: number; edge?: true }
+
+const parse = (src: string): Piece[][] => {
+  let i = 0
+  const one = (c: string) => chars(x => x === c || x.toLowerCase() === c.toLowerCase(), c.charCodeAt(0) > 127)
+  // what stands after a backslash: a class, or one character
+  const escaped = (): Chars => {
+    const c = src[i++] ?? '\\'
+    const known = classOf(c)
+    if (known) return known
+    const hex = c === 'x' ? /^[0-9a-f]{2}/i.exec(src.slice(i)) : c === 'u' ? /^[0-9a-f]{4}/i.exec(src.slice(i)) : null
+    if (hex) { i += hex[0].length; return one(String.fromCharCode(parseInt(hex[0], 16))) }
+    return one(({ n: '\n', r: '\r', t: '\t', f: '\f', v: '\v', 0: '\0' } as Record<string, string>)[c] ?? c)
+  }
+  const bracket = (): Chars => {
+    const isNot = src[i] === '^'
+    if (isNot) i++
+    let set = NONE, from: string | undefined
+    while (i < src.length && src[i] !== ']') {
+      const c = src[i++]!
+      if (c === '\\') { set = both(set, escaped()); from = undefined; continue }
+      if (c === '-' && from !== undefined && src[i] !== ']' && src[i] !== undefined) {
+        const a = from, b = src[i] === '\\' ? src[i += 1]! : src[i]!
+        i++
+        set = both(set, chars(x => (x >= a && x <= b) || (x.toLowerCase() >= a && x.toLowerCase() <= b), b.charCodeAt(0) > 127))
+        from = undefined
+        continue
+      }
+      set = both(set, one(c))
+      from = c
+    }
+    i++
+    return isNot ? not(set) : set
+  }
+  const alternatives = (): Piece[][] => {
+    const ways: Piece[][] = [[]]
+    while (i < src.length && src[i] !== ')') {
+      const c = src[i++]!, way = ways.at(-1)!
+      if (c === '|') { ways.push([]); continue }
+      if (c === '^' || c === '$') continue
+      let piece: Piece = { min: 1, max: 1 }
+      if (c === '(') {
+        // a lookaround takes no text
+        const head = /^\?(?:[:]|<[A-Za-z_$][\w$]*>|<?[=!])/.exec(src.slice(i))?.[0] ?? ''
+        i += head.length
+        const inner = alternatives()
+        i++
+        if (/[=!]$/.test(head)) continue
+        piece.ways = inner
+      } else if (c === '\\') {
+        if (src[i] === 'b' || src[i] === 'B') { i++; way.push({ min: 1, max: 1, edge: true }); continue }
+        if (/[1-9]/.test(src[i] ?? '')) { i++; piece.set = NONE; piece.min = 0 } // a backreference, of any text
+        else if (src[i] === 'k') { i = src.indexOf('>', i) + 1; piece.set = NONE; piece.min = 0 }
+        else piece.set = escaped()
+      } else if (c === '[') piece.set = bracket()
+      else piece.set = c === '.' ? not(both(one('\n'), one('\r'))) : one(c)
+      const times = /^(?:[*+?]|\{(\d+)(,(\d*))?\})\??/.exec(src.slice(i))
+      if (times) {
+        i += times[0].length
+        const [min, max] = times[0][0] === '*' ? [0, Infinity] : times[0][0] === '+' ? [1, Infinity] : times[0][0] === '?' ? [0, 1]
+          : [Number(times[1]), times[2] === undefined ? Number(times[1]) : times[3] ? Number(times[3]) : Infinity]
+        piece = { ...piece, min: piece.min && min, max }
+      }
+      way.push(piece)
+    }
+    return ways
+  }
+  return alternatives()
+}
+
+// every character a piece can hold
+const holds = (p: Piece): Chars => p.edge ? NONE : p.set ?? p.ways!.flat().reduce((a, x) => both(a, holds(x)), NONE)
+// whether a piece can be no more than characters of `set`
+const within = (p: Piece, set: Chars): boolean => p.min === 0 || (p.edge ? !(meets(set, WORD) && !meets(set, not(WORD))) : p.set ? meets(p.set, set) : p.ways!.some(w => w.every(x => within(x, set))))
+// Whether rounds of these alternatives can split one text in more ways than one: a repeat in one with nothing around it
+// that it can't match itself, or two that both match the same single character.
+const isLoose = (ways: Piece[][]): boolean => ways.some(way => way.some((p, i) => p.max > 1 && p.max > p.min && way.every((q, j) => j === i || within(q, holds(p)))))
+  || ways.some((a, i) => ways.some((b, j) => j > i && [a, b].every(w => w.filter(p => p.min > 0).length === 1) && meets(holds(a.find(p => p.min > 0)!), holds(b.find(p => p.min > 0)!)) && [a, b].every(w => w.every(p => !p.edge && !p.ways))))
+const search = (ways: Piece[][]): boolean => ways.flat().some(p => !!p.ways && ((p.max >= 4 && isLoose(p.ways)) || search(p.ways)))
+
+// Whether a rule with this pattern can miss a match and nobody would know.
+export const canMiss = (src: string): boolean => { try { return search(parse(src)) } catch { return false } }

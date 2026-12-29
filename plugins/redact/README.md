@@ -4,7 +4,7 @@
 
 `claude-code` · `secrets` · `privacy` · `dotenv` · `security`
 
-Swaps what your rules match for numbered placeholders before the model sees it, from the first request on, and puts the real values back where they run. No rule is on by default: your rules file starts with two examples, API keys and tokens (`sk-`, `ghp_`, `AKIA`, `xoxb-`, JWTs and more) and email addresses, both off. Turn them on, add your own, give each its replacement label, and switch any rule on or off, from `/redact` or by editing the file. It is a pattern list, not a guarantee.
+Swaps what your rules match for numbered placeholders before the model sees it, from the first request on, and puts the real values back where they run. No rule is on by default: your rules file starts with four examples, all off: API keys and tokens (`sk-`, `ghp_`, `AKIA`, `xoxb-`, JWTs and more), email addresses, IBANs and phone numbers. Turn them on, add your own, give each its replacement label, and switch any rule on or off, from `/redact` or by editing the file. It is a pattern list, not a guarantee.
 
 **Protects against**
 
@@ -16,7 +16,7 @@ Swaps what your rules match for numbered placeholders before the model sees it, 
 - Real values leaving through a tool. Every tool gets them, WebFetch, WebSearch and MCP tools included, so a prompt injection or a placeholder echoed into a command sends the value out. See [What gets the real values](#what-gets-the-real-values).
 - Anything at all until you turn a rule on or add one.
 - Values no rule matches: an unusual format, an encoded or split value, one sent before a rule matched it.
-- Images and documents, personal data you have not listed (a name, a phone number or an address masks once you add it as a value or a rule; only emails have an example), and other hooks, plugins or telemetry that see tool input.
+- Images and documents, personal data you have not listed (a name or an address masks once you list it as a value; emails, IBANs and phone numbers have an example rule to turn on), and other hooks, plugins or telemetry that see tool input.
 - Someone set on turning it off: its guard on its own config is best effort. [HARDENING.md](HARDENING.md) closes more of it.
 
 ## Why
@@ -109,7 +109,7 @@ Other apps show rule text masked like any other text. The mobile app has no inpu
 
 From the prompt, `/redact test <text>`, `/redact add <rule>`, `/redact remove <n|name>`, `/redact on <n|name>`, `/redact off <n|name>` `/redact env on|off` and `/redact mask LABEL: text` answer in a toast. Name a rule by its number, its `name` or its pattern. If a `/redact` line reaches the conversation anyway, redact empties its arguments in every row sent to Claude.
 
-Your rules live in `~/.claude/redact-rules.json` (in `$CLAUDE_CONFIG_DIR` when that is set), one file for every project, on your machine only. redact creates it on first use holding the two examples, both off; it ships no other rules, and a later version's change to the examples does not reach a file already made. To get the current ones, rename the file: redact makes a new one, and you copy your own rules into it. Edit the file by hand, or with `/redact add`, `remove`, `on` and `off`, which keep any other keys you put in it. It is checked before every masking and read again when its time or size changed, so an edit masks whatever is recorded after it, in every open session, a turn already running included; text already sent is not masked again. `/redact` runs at once, mid-turn too.
+Your rules live in `~/.claude/redact-rules.json` (in `$CLAUDE_CONFIG_DIR` when that is set), one file for every project, on your machine only. redact creates it on first use holding the four examples, all off; it ships no other rules, and a later version's change to the examples does not reach a file already made. To get the current ones, rename the file: redact makes a new one, and you copy your own rules into it. Edit the file by hand, or with `/redact add`, `remove`, `on` and `off`, which keep any other keys you put in it. It is checked before every masking and read again when its time or size changed, so an edit masks whatever is recorded after it, in every open session, a turn already running included; text already sent is not masked again. `/redact` runs at once, mid-turn too.
 
 ```json
 {
@@ -133,8 +133,21 @@ To keep the part of a value Claude needs to reason about (an address's domain, w
 ```json
 {
   "rules": [
-    { "name": "Email, domain kept", "pattern": "(?<v>[\\w.%+-]+)@[\\w-]+(?:\\.[\\w-]+)*\\.[A-Za-z]{2,}", "replacement": "EMAIL" },
+    { "name": "Email, domain kept", "pattern": "(?<![\\w.%+-])(?!git@)(?<v>[\\w.%+-]+)@[\\w-]+(?:\\.[\\w-]+)*\\.[A-Za-z]{2,}", "replacement": "EMAIL" },
     { "name": "Keys, prefix kept", "pattern": "(?<pre>\\bsk_(?:test|live)_)(?<v>[A-Za-z0-9]{16,})", "replacement": "API_KEY" }
+  ]
+}
+```
+
+The part before the `@` is then a value of its own, masked wherever it comes back. So a common name there, such as `dev@` or `info@`, masks the word `dev` or `info` everywhere for the rest of the session. The rule skips `git@` for that reason, the user of every `git@github.com` remote. If your addresses start with such names, turn on the example rule instead, which masks the whole address.
+
+A rules file made before redact had the examples for IBANs and phone numbers does not hold them. To add them, copy these two into its `rules` list. An IBAN has to start with a country that has them, two digits and 11 more characters, so an order number such as `NL12345678` stays readable. A phone number needs a country code, or to be written as one (`020-1234567`, `06-12345678`, `(415) 555-2671`). A bare row of digits, such as an order number or a timestamp, stays readable.
+
+```json
+{
+  "rules": [
+    { "name": "IBANs (bank account numbers)", "pattern": "(?<![A-Za-z0-9])(?:A[DELTZ]|B[AEGHIRY]|C[HRYZ]|D[EJKO]|E[EGS]|F[IKOR]|G[BEILRT]|H[NRU]|I[ELQST]|JO|K[WZ]|L[BCITUVY]|M[CDEKNRTU]|N[ILO]|OM|P[KLST]|QA|R[OSU]|S[ACDEIKMOTV]|T[LNR]|UA|V[AG]|XK|YE)\\d{2}(?=(?: ?[A-Z0-9]){11})(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?(?![A-Za-z0-9])", "replacement": "IBAN" },
+    { "name": "Phone numbers (+31 6 12345678, 020-1234567, (415) 555-2671)", "pattern": "(?<![\\w.+\\/-])(?:(?:\\+|00(?=[1-9]\\d{0,2}[ -]))(?=(?:[ .()-]{0,3}\\d){8,15}(?!\\d))(?:[1-9]\\d{7,14}|[1-9]\\d{0,2}(?:[ -]?\\(\\d{1,4}\\)[ -]?\\d{1,8})?(?:[ -]\\d{1,8}){1,6}|[1-9]\\d{0,2}(?:[ -]?\\(\\d{1,4}\\)[ -]?\\d{4,12})|[1-9]\\d{0,2}(?:\\.\\d{1,4}){2,5})|0[1-9]\\d{0,2}[ -]\\d{6,8}|0[67](?:[ -]?\\d{2}){4}|\\(0?[1-9]\\d{1,3}\\)[ -]?\\d{3,4}[ -]?\\d{3,4}|[2-9]\\d{2}([-.])[2-9]\\d{2}\\1\\d{4})(?![\\w-]|[.:]\\d)", "replacement": "PHONE" }
   ]
 }
 ```
@@ -153,12 +166,13 @@ More can be set in the `patterns` option, as one-line rules, always on and run a
 
 - **A placeholder it cannot restore**: a tool call naming a placeholder this session's vault does not hold (a number the model made up, one from another session or carried into a fork, or a vault pruned or lost) is refused, rather than run with the placeholder in place of the value, and a toast tells you why. To write a placeholder as literal text (a doc, a PR body, a report about redact), put `!` after its opening brace: `${!REDACT_n:?API_KEY}` with a real number is written as the placeholder itself, never looked up. In a shell command redact also quotes it, so the shell prints the text rather than expand it, and refuses the command where it can't tell how the shell reads it (the same cases as under [Shell commands](#shell-commands)). In a README, write placeholders with a letter for the number (`${REDACT_n:?API_KEY}`), as this one does.
 - **Its own config** (off by default while redact is in development; the undeclared `guard: true` option turns it on): any call that reads or changes your rules file, a call that would change its store (the vaults), or its `enabledPlugins` and `pluginConfigs` entries in a settings file. A file tool is matched on where its path lands, so a link or another casing is caught, and a Grep over a folder that holds the rules file (`~/.claude`, your home folder) is refused. A Write or Edit of a settings file is compared before and after, so an edit that names only `"patterns"` is caught. Bash is matched as text: a command naming the rules file, a glob at the top of a `.claude` folder (`cat ~/.claude/*`), a recursive reader or copier (`grep -r`, `rg`, `find`, `tar`, `cp`) naming that folder, the store, or a `claude/settings*.json` path and `redact`. A bare `ls ~/.claude` passes. Reading the store through Bash is refused too; the pane lists your rules.
-- **Its own failure**: when masking throws or outruns the hook's budget, what it masks is withheld: a row's text is replaced with a notice, a prompt is not sent, a command does not run, an injected reminder, a skill's text or an MCP tool's description is left out, the first request's context blocks are dropped, and the system prompt keeps only the sections that read the same for everyone. A toast tells you when context, system prompt sections or a reminder were left out. The message says why it failed, with any masked value in it hidden, and so does the debug log (`claude --debug`). Nothing goes out unmasked.
+- **Its own failure**: when masking throws or outruns the hook's budget, what it masks is withheld: a row's text is replaced with a notice, a prompt is not sent, a command does not run, an injected reminder, a skill's text or an MCP tool's description is left out, the first request's context blocks are dropped, and the system prompt keeps only the sections that read the same for everyone. A toast tells you when context, system prompt sections or a reminder were left out. The message says why it failed, with any masked value in it hidden, and so does the debug log (`claude --debug`). Nothing goes out unmasked for it. A rule that [misses in silence](#limits) is no failure redact can see.
 
 ## Limits
 
 - **Shapes**: masking matches what your rules describe, so any secret no rule that is on describes gets through. So does a masked value in a shape redact does not know: base64 (a Basic auth header holds your password that way), hex or `rev`, with HTML entities (`&amp;`), a part of it (one line of a private key, a token cut short), and a short or simple one inside a word (`tok_hunter2`). A value first sent before any rule matched it stays in the rows that already carry it.
 - **The store in another shape**: redact knows an entry of its store by its placeholder, and every value of it when the call names the file. A copy in base64, or a script that finds the file by itself and prints the values alone, gets through.
+- **A rule that can miss**: a group that repeats, with a repeat in it, such as `(?:\w+\s?)+=`, can split a text in more ways than the regex engine tries. On long text the engine then reports no match and no error, so the value goes to Claude and nobody is told. redact warns you when you add such a rule and when a session loads one, and marks it on the pane's Rules tab. Put something between the rounds that the inner repeat can't match: `(?:\w+\s)+=`.
 - **Images and documents**: Claude Code lets a plugin drop or move them, not change them, so a screenshot of a secret goes out as it is.
 - **Other code that sees the real values**: settings hooks (PreToolUse and PostToolUse get a tool's input, filled in unless the value went in a variable, and its output), other plugins' hooks and model calls, and telemetry that logs tool input.
 - **Managed setups**: where an organization manages Claude Code, the hooks on skills' text, the first request's context, the system prompt and injected reminders run only for a plugin the organization lists in managed settings.

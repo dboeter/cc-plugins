@@ -1,5 +1,6 @@
 import type { AgentInfo, EngineInterface, Register, ToolCallResult } from 'claude-code'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, baseOf, holdsPh, labelOf, numberOf, token } from './placeholder'
+import { canMiss } from './repeats'
 import { giveBack, lend, type Vars } from './shell'
 
 // Swaps secret-shaped values for numbered placeholders (${REDACT_n:?API_KEY}) in what the model reads,
@@ -33,7 +34,7 @@ const LABEL = /^[A-Z][A-Z0-9_]*$/
 // `strong`, `prose` as Pattern below has them). `name` is what the pane and the vault call it.
 type Rule = { name?: string; pattern: string; replacement: string; enabled?: boolean; ignoreCase?: boolean; min?: number; strong?: boolean; prose?: boolean }
 
-// The rules a new rules file holds: two examples, both off, so nothing is masked until the person
+// The rules a new rules file holds: four examples, all off, so nothing is masked until the person
 // turns one on or adds their own. Copied into the file once; a later version's change to them
 // does not reach it. Their repeats are bounded ({1,64}, {1,512}): unbounded, a crafted output
 // (thousands of `-eyJ`) takes time quadratic in its size, outruns the hook budget and gets the
@@ -55,6 +56,19 @@ export const EXAMPLES: Rule[] = [
   { name: 'Example: email addresses',
     pattern: /(?<![\w.+-])(?!git@)[\w.+-]{1,64}(?<!:\/\/[^\s\/@:]{1,64}:[^\s\/@]{0,128})@(?![1-9]x\.)(?:[\w-]{1,63}\.){1,8}(?!(?:service|socket|target|mount|timer|slice|path|device|scope|swap|automount)(?![\w-]))[A-Za-z]{2,24}(?![\w-]|\.[\w-]|\()/.source,
     replacement: 'EMAIL', enabled: false },
+  // A country that has IBANs, two check digits, then 11 to 30 letters and digits, in groups of four or
+  // not. Nothing checks those digits, so a long number that starts with such letters matches too; an
+  // order number (`NL12345678`) or a VAT number is too short.
+  { name: 'Example: IBANs (bank account numbers)',
+    pattern: /(?<![A-Za-z0-9])(?:A[DELTZ]|B[AEGHIRY]|C[HRYZ]|D[EJKO]|E[EGS]|F[IKOR]|G[BEILRT]|H[NRU]|I[ELQST]|JO|K[WZ]|L[BCITUVY]|M[CDEKNRTU]|N[ILO]|OM|P[KLST]|QA|R[OSU]|S[ACDEIKMOTV]|T[LNR]|UA|V[AG]|XK|YE)\d{2}(?=(?: ?[A-Z0-9]){11})(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?(?![A-Za-z0-9])/.source,
+    replacement: 'IBAN', enabled: false },
+  // With a country code (`+31 6 12345678`, `+1 (415) 555-2671`, `0031 20 1234567`), 8 to 15 digits in
+  // all; or a national number written as one: a 0 and an area code apart (`020-1234567`), a mobile one
+  // of 06 or 07 (`0612345678`), an area code in brackets, or 415-555-2671. A bare row of digits is
+  // none, so an order number, a timestamp and an amount stay.
+  { name: 'Example: phone numbers (+31 6 12345678, 020-1234567, (415) 555-2671)',
+    pattern: /(?<![\w.+\/-])(?:(?:\+|00(?=[1-9]\d{0,2}[ -]))(?=(?:[ .()-]{0,3}\d){8,15}(?!\d))(?:[1-9]\d{7,14}|[1-9]\d{0,2}(?:[ -]?\(\d{1,4}\)[ -]?\d{1,8})?(?:[ -]\d{1,8}){1,6}|[1-9]\d{0,2}(?:[ -]?\(\d{1,4}\)[ -]?\d{4,12})|[1-9]\d{0,2}(?:\.\d{1,4}){2,5})|0[1-9]\d{0,2}[ -]\d{6,8}|0[67](?:[ -]?\d{2}){4}|\(0?[1-9]\d{1,3}\)[ -]?\d{3,4}[ -]?\d{3,4}|[2-9]\d{2}([-.])[2-9]\d{2}\1\d{4})(?![\w-]|[.:]\d)/.source,
+    replacement: 'PHONE', enabled: false },
 ]
 
 // A pattern: each match masked whole, or only its `v` (or `v2`) group when it has one, under
@@ -457,16 +471,17 @@ export const migrate = (t: string) => {
 // does not parse keeps the last rules (`broken` says why). The vault being loaded, and the queue
 // its saves wait in; whether the terminal draws placeholders (`raw`), the settings patterns that
 // did not compile and how many did (`extra`), and the status line last set. These helpers sit at
-// the top of the file because the engine only follows `$` into such functions. `rewritten` and
-// `asked` name the shell calls now running whose command redact changed, and those a permission rule
-// asks about with their values in them; `theirs` has every vault's values for a call that named the
+// the top of the file because the engine only follows `$` into such functions.
+// `loose` has the places of the rules that are on and can miss a match, `warned` the patterns the
+// person was told that of. `rewritten` and `asked` name the shell calls now running whose command
+// redact changed, and those a permission rule asks about with their values in them; `theirs` has every vault's values for a call that named the
 // store file, until its row is kept.
 type Tab = 'session' | 'rules'
 // help and guide open Session with its help shown: the Help tab became a toggle on each tab
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
 // A value from the rules file's `values`: its text, label, ignoreCase, and its index in the raw list
 type Val = { text: string; label: string; ci: boolean; at: number }
-type Kept = { rules: unknown[]; compiled: Pattern[]; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
+type Kept = { rules: unknown[]; compiled: Pattern[]; loose: number[]; warned: Set<string>; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
   vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; done: Promise<void> }; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; theirs: Map<string, string[]>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
@@ -522,6 +537,15 @@ const take = (k: Kept, t: string) => {
     return text !== undefined && text === x.text && typeof x?.label === 'string' && LABEL.test(x.label) ? [{ text, label: x.label, ci: x.ignoreCase === true, at }] : []
   })
   k.compiled = compile(rules, YOURS)
+  k.loose = rules.flatMap((r: any, i) => isOn(r) && !fault(r) && canMiss(r.pattern) ? [i] : [])
+}
+// Tells the person once of each rule that can miss a match: a miss is silent, so a value then goes to
+// Claude and nothing says so. `how` names the rule, by its place, as no text of a rule belongs in a toast.
+const MISSES = 'can miss a match in long text and give no error: a group in it repeats, with a repeat inside'
+const warn = ($: EngineInterface, k: Kept, found: { how: string; pattern: string }[]) => {
+  const fresh = found.filter(x => !k.warned.has(x.pattern))
+  for (const x of fresh) k.warned.add(x.pattern)
+  if (fresh.length) told($, `redact: ${fresh.map(x => x.how).join(' and ')} ${MISSES}. The README's Limits say how to write it (/redact rules)`)
 }
 // Every masked event comes through here (a row, an attachment, a tool's description), so the file is read only when its
 // time or size changed since the last read that took. A time of 0 is no time (a filesystem without one): read every time
@@ -532,6 +556,7 @@ const sync = async ($: EngineInterface, k: Kept) => {
   if (sig && sig === k.sig) return
   const t = await text($, k, path)
   if (t !== undefined) { take(k, t); k.sig = sig }
+  warn($, k, k.loose.map(i => ({ how: `rule ${i + 1}`, pattern: (k.rules[i] as Rule).pattern })))
 }
 // Writes the file's rules as `f` changes them, and the keys in `top`, its other keys kept; a file
 // that did not read or parse is left alone, never written over. Undefined when saved, else why not.
@@ -571,7 +596,9 @@ const addRule = async ($: EngineInterface, k: Kept, rule: Rule) => {
   await sync($, k)
   const at = k.rules.findIndex((r: any) => r?.pattern === rule.pattern && (r?.replacement ?? 'SECRET') === rule.replacement)
   if (at >= 0) return `already there, as rule ${at + 1}`
-  return await save($, k, rules => [...rules, rule]) ?? `added as rule ${k.rules.length}`
+  const isLoose = canMiss(rule.pattern)
+  if (isLoose) k.warned.add(rule.pattern) // the reply says it
+  return await save($, k, rules => [...rules, rule]) ?? `added as rule ${k.rules.length}${isLoose ? `. It ${MISSES}` : ''}`
 }
 // Turns seeding from env files on or off: `envFiles` in the rules file, on when absent. Off keeps
 // what it already put in the vault; on reads the files before the next prompt.
@@ -1300,7 +1327,7 @@ export const register: Register = (on, options) => {
   const fromSettings = compile(settings.flatMap(line => lineFault(line) ? [] : [read(line)]), 'pattern from settings')
   const skipped = settings.flatMap((src, i) => lineFault(src) ? [`#${i + 1}`] : [])
   // note: the pane's answer to its last add, remove or forget
-  const kept: Kept = { rules: [], compiled: [], note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), theirs: new Map(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
+  const kept: Kept = { rules: [], compiled: [], loose: [], warned: new Set(), note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), theirs: new Map(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
   // The tamper guard is off while redact is being developed (it refuses the work on its own
   // files); the tests turn it on with this undeclared option. Default it back to on before release.
   const guarded = options.guard === true
@@ -1309,6 +1336,7 @@ export const register: Register = (on, options) => {
     try { await $.command.register({ name: 'redact', description: 'See what redact hides from Claude and manage its rules.', argumentHint: USAGE, immediate: true }) }
     catch (err) { $.ui.log(`redact: /redact not registered: ${(err as Error)?.message ?? err}`, { to: 'debug' }) } // throws on hot reload (no session bound yet)
     try { await prune($) } catch (err) { $.ui.log(`redact: old vaults not pruned: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
+    warn($, kept, settings.flatMap((line, i) => lineFault(line) || !canMiss(read(line).pattern) ? [] : [{ how: `pattern #${i + 1} from settings`, pattern: line }]))
     try { await sync($, kept); badge($, kept, await hold($, kept)) } // a --resume starts with a vault
     catch (err) { $.ui.log(`redact: vault not loaded: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
     try { await touch($, kept) } catch (err) { $.ui.log(`redact: vault time not refreshed: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
@@ -1773,6 +1801,8 @@ export const register: Register = (on, options) => {
     // a long pattern is cut in the middle, so its row keeps the remove button on a narrow terminal
     const pattern = (text: string) => <Box flexShrink={1}><Text wrap="truncate-middle">{offTerminal(text)}</Text></Box>
     const skip = (f: string | undefined) => f ? <Text color="red">{offTerminal(` skipped: ${f}`)}</Text> : null
+    // under a rule that is on and can miss a match
+    const misses = (isLoose: boolean) => isLoose ? <Box paddingLeft={desk ? 0 : 5}><Text color="warning" wrap="wrap">⚠ {MISSES}</Text></Box> : null
     const broken = rules.filter(fault).length + settings.filter(lineFault).length + (kept.broken ? 1 : 0)
     // a placeholder as the pane writes it, `n` for its number: no digits, so no restore reads it as
     // one; `open` ESC writes the escaped form
@@ -2011,6 +2041,7 @@ export const register: Register = (on, options) => {
       let r: Rule | undefined, no = ''
       try { r = d.pattern.trim() ? fromDraft(d) : undefined } catch (err) { no = why(err) }
       const as = r?.replacement ?? (d.name.trim() ? toLabel(d.name) : 'SECRET')
+      if (r && canMiss(r.pattern)) no = MISSES
       if (no || !r || !sample) return { as, why: no, found: '' }
       // masked as the Test section masks, so min, mixed only, skip prose and a v group count
       const tried = fresh()
@@ -2092,6 +2123,7 @@ export const register: Register = (on, options) => {
                   {!f && <Text dimColor mono size="footnote" wrap="truncate-middle">{notation(spec(r).label)}</Text>}
                   {skip(f)}
                   {name && help && <Text dimColor mono size="footnote" wrap="truncate-middle">{offTerminal(src)}</Text>}
+                  {misses(kept.loose.includes(i))}
                 </Box>,
                 [toggle(`turn-${i}`, enabled, enabled ? 'turn off' : 'turn on', () => turnRule(i), f, i === ruleAt),
                   <Button key={`remove-${i}`} label={armed ? 'Remove?' : 'Remove'} dimColor={!armed} onPress={() => removeRule(i)} />])
@@ -2110,6 +2142,7 @@ export const register: Register = (on, options) => {
                   </Box>
                   {/* the regex under the cursor's row only, with help shown: a list of regexes hid the names */}
                   {name && help && (desk || atRow) && <Text dimColor wrap="truncate-middle">{offTerminal(desk ? src : `     ${src}`)}</Text>}
+                  {misses(kept.loose.includes(i))}
                 </Box>
               )
             })}
@@ -2160,7 +2193,12 @@ export const register: Register = (on, options) => {
           {settings.length > 0 && <Box flexDirection="column">
             {section('sec-settings', 'From settings', `${settings.length} on`)}
             {tip('Always on. Set by the patterns option in settings.json.')}
-            {settings.map((src, i) => <Box key={`set-${i}`}>{pattern(`${desk ? '' : '  '}${src}`)}{lineFault(src) ? null : label(read(src))}{skip(lineFault(src))}</Box>)}
+            {settings.map((src, i) => (
+              <Box key={`set-${i}`} flexDirection="column">
+                <Box>{pattern(`${desk ? '' : '  '}${src}`)}{lineFault(src) ? null : label(read(src))}{skip(lineFault(src))}</Box>
+                {misses(!lineFault(src) && canMiss(read(src).pattern))}
+              </Box>
+            ))}
           </Box>}
           {help && (
             <Box flexDirection="column">

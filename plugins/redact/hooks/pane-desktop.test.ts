@@ -27,7 +27,7 @@ test('desktop: sections are headings, with no rule of ─ drawn to a width of ce
   const all = await texts(m)
   expect(all.some(t => t.includes('─'))).toBe(false)
   expect((await m.findAll({ type: 'Text', text: 'Rules' })).some((t: any) => t.props.size === 'heading')).toBe(true)
-  expect(await m.find({ type: 'Text', text: '2 of 2 on' })).toBeDefined()
+  expect(await m.find({ type: 'Text', text: '4 of 4 on' })).toBeDefined()
 })
 
 test('desktop: no row cursor, no key line and no key hints; each row keeps its own buttons', async ($, on) => {
@@ -79,7 +79,7 @@ test('widget: a glance of the status and the count, no buttons, no value, no rul
   const all = (await texts(m)).join('\n')
   expect(all).toContain('● redact')
   expect(all).toContain('2 masked')
-  expect(all).toContain('2 rules')
+  expect(all).toContain('4 rules')
   expect(all).not.toContain(GH)
   expect(all).not.toContain(PASS)
   expect(all).not.toContain('chars')

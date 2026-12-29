@@ -63,13 +63,35 @@ test("the README's partial-masking rules keep an address's domain and a key's pr
   // the README's rules file, as it shows it
   const { rules } = JSON.parse(String.raw`{
   "rules": [
-    { "name": "Email, domain kept", "pattern": "(?<v>[\\w.%+-]+)@[\\w-]+(?:\\.[\\w-]+)*\\.[A-Za-z]{2,}", "replacement": "EMAIL" },
+    { "name": "Email, domain kept", "pattern": "(?<![\\w.%+-])(?!git@)(?<v>[\\w.%+-]+)@[\\w-]+(?:\\.[\\w-]+)*\\.[A-Za-z]{2,}", "replacement": "EMAIL" },
     { "name": "Keys, prefix kept", "pattern": "(?<pre>\\bsk_(?:test|live)_)(?<v>[A-Za-z0-9]{16,})", "replacement": "API_KEY" }
   ]
 }`)
   const rs = rules.map((r: any) => pat(r.pattern, r.replacement))
   expect(m1(`mail ${MAIL}.`, rs)).toBe(`mail ${ph('EMAIL')}@example.com.`)
   expect(m1('key ' + 'sk_' + 'test_' + 'a1B2'.repeat(6) + ' ok', rs)).toBe('key ' + 'sk_' + 'test_' + ph('API_KEY') + ' ok')
+  // a git remote leaves the word git readable; a common name before the @ is masked everywhere, as the README says
+  const h = fresh()
+  expect(mask('origin git' + '@github.com:o/r.git, run git status', h, rs)).toBe('origin git' + '@github.com:o/r.git, run git status')
+  expect(mask('from dev' + '@example.com', h, rs)).toBe(`from ${ph('EMAIL')}@example.com`)
+  expect(mask('npm run dev', h, rs)).toBe(`npm run ${ph('EMAIL')}`)
+})
+
+test('the IBAN example masks an account number, in groups or not, and leaves order numbers, hashes and timestamps alone', () => {
+  const iban = [pat(EXAMPLES[2]!.pattern, 'IBAN')]
+  // the examples of the IBAN registry
+  for (const v of ['NL91ABNA0417164300', 'NL91 ABNA 0417 1643 00', 'DE89370400440532013000', 'GB29NWBK60161331926819', 'BE68 5390 0754 7034', 'NO93 8601 1117 947', 'MT84MALT011000012345MTLCAST001S'])
+    expect(m1(`to ${v}, ok`, iban)).toBe(`to ${ph('IBAN')}, ok`)
+  for (const s of ['order NL12345678', 'VAT NL123456789B01', 'DE2026122800', 'ORD-2026-00012345', '20261228T070000Z', '2026-12-28T07:00:00Z', '1798500000000', '3F2A9C1E8B7D6A5F4E3D2C1B0A9F8E7D6C5B4A39', 'nl91abna0417164300x'])
+    expect(m1(s, iban)).toBe(s)
+})
+
+test('the phone example masks numbers written as one, and leaves order numbers, timestamps, addresses and amounts alone', () => {
+  const phone = [pat(EXAMPLES[3]!.pattern, 'PHONE')]
+  for (const v of ['+31 6 12345678', '+31612345678', '+31 6 12 34 56 78', '+31(0)20 1234567', '0031 20 1234567', '+1 (415) 555-2671', '+1-415-555-2671', '+44 20 7946 0958', '+33.6.12.34.56.78', '020-1234567', '06-12345678', '0612345678', '(020) 123 4567', '(415) 555-2671', '415-555-2671', '415.555.2671'])
+    expect(m1(`call ${v}, ok`, phone)).toBe(`call ${ph('PHONE')}, ok`)
+  for (const s of ['1798500000', '1798500000000', '20261228070000', '2026-12-28 07:00:00', '2026-12-28T07:00:00+01:00', '192.168.100.200', '212.200.10.55', 'v1.0.0+20130313144700', 'order 1000123456', 'ORD-0612345678', '2026-000123456', '0012345678', '978-3-16-148410-0', '123-45-6789', '4111 1111 1111 1111', '+100', '+52.370216', '12:30:45.123456', '0.612345678', 'a0612345678b', '1.234.567,89'])
+    expect(m1(s, phone)).toBe(s)
 })
 
 test('distinct values get distinct numbers, and a value keeps its placeholder', () => {
@@ -888,14 +910,14 @@ const light = async ($: any, props: object = {}) => {
   return t
 }
 
-test('a new rules file holds the two examples, off: no rule masks, env files alone do, and the indicator is on', async ($, on) => {
+test('a new rules file holds the four examples, off: no rule masks, env files alone do, and the indicator is on', async ($, on) => {
   const { files, entered } = world(on)
   const statuses = statusLine(on)
   const toasts = toasted(on)
   on('ui.open', () => ({ value: { isPlaced: true } }) as any)
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  expect(EXAMPLES.map(r => r.enabled)).toEqual([false, false])
+  expect(EXAMPLES.map(r => [r.replacement, r.enabled])).toEqual([['API_KEY', false], ['EMAIL', false], ['IBAN', false], ['PHONE', false]])
   expect(JSON.parse(files.get(RULES)!)).toEqual({ rules: EXAMPLES })
   expect(await entered($, `GITHUB_TOKEN=${GH} ${MAIL}`)).toBe(`GITHUB_TOKEN=${GH} ${MAIL}`)
   expect(await light($)).toBe('● redact')
@@ -904,7 +926,7 @@ test('a new rules file holds the two examples, off: no rule masks, env files alo
   expect(toasts.at(-1)).toBe('redact: no rule matched: none is on')
   const m = await mount($)
   await m.press({ key: 'tab-rules' })
-  expect(await m.find({ text: /0 of 2 on/ })).toBeDefined()
+  expect(await m.find({ text: /0 of 4 on/ })).toBeDefined()
   expect(await m.find({ text: /^1\. Example: API keys and tokens/ })).toBeDefined()
   expect(await m.find({ text: /^2\. Example: email addresses$/ })).toBeDefined()
   expect(await m.find({ text: / → \$\{REDACT_n:\?EMAIL\}/ })).toBeDefined()
@@ -972,17 +994,17 @@ test('/redact add keeps a rule, on, that masks from now on; /redact remove drops
   const opened: any[] = []
   on('ui.open', (_$: any, e: any) => { opened.push(e); return { value: { isPlaced: true } } as any })
   const run = runner($, toasted(on))
-  expect(await run('add ACME: acme_[a-z0-9]{8}')).toContain('added as rule 3')
-  expect(await run('add x_[0-9]+')).toBe('added as rule 4')
-  expect(rulesOf(files).slice(2)).toEqual([
+  expect(await run('add ACME: acme_[a-z0-9]{8}')).toContain('added as rule 5')
+  expect(await run('add x_[0-9]+')).toBe('added as rule 6')
+  expect(rulesOf(files).slice(4)).toEqual([
     { pattern: 'acme_[a-z0-9]{8}', replacement: 'ACME', enabled: true }, { pattern: 'x_[0-9]+', replacement: 'SECRET', enabled: true }])
   expect(await entered($, `id ${ACME} ok`)).toBe(`id ${ph('ACME')} ok`)
-  expect(await run('add ACME: acme_[a-z0-9]{8}')).toBe('already there, as rule 3')
+  expect(await run('add ACME: acme_[a-z0-9]{8}')).toBe('already there, as rule 5')
   expect(await run('add (')).toContain('not added')
   expect(await run('add X bogus: x')).toBe('not added: unknown option bogus')
-  expect(await run('remove 5')).toContain('no such rule')
-  expect(await run('remove 3')).toBe('removed rule 3')
-  expect(await run('remove x_[0-9]+')).toBe('removed rule 3')
+  expect(await run('remove 7')).toContain('no such rule')
+  expect(await run('remove 5')).toBe('removed rule 5')
+  expect(await run('remove x_[0-9]+')).toBe('removed rule 5')
   expect(await run('remove x_[0-9]+')).toContain('no such rule')
   expect(rulesOf(files)).toEqual(EXAMPLES)
   expect(await run('show')).toBeUndefined()
@@ -1040,7 +1062,7 @@ test('a patterns file of the version before moves into the rules file once: its 
   const { files, entered } = world(on, {}, { [OLD]: old })
   const toasts = toasted(on)
   expect(await entered($, `id=Ab12 ${GH} ${MAIL}`)).toBe(`id=${ph('ID', 2)} ${ph('API_KEY')} ${MAIL}`)
-  expect(rulesOf(files)).toEqual([{ ...EXAMPLES[0], enabled: true }, EXAMPLES[1],
+  expect(rulesOf(files)).toEqual([{ ...EXAMPLES[0], enabled: true }, ...EXAMPLES.slice(1),
     { name: 'mine', pattern: '(?<pre>id=)(?<v>\\w+)', replacement: 'ID', enabled: true, min: 4, ignoreCase: true }])
   expect(files.get(OLD)).toBe(old)
   expect(toasts).toEqual([expect.stringContaining('url-password, flag, assigned were on and mask nothing now. 1 line that did not read stayed behind.')])
@@ -1173,7 +1195,7 @@ test('/redact show clears the last note', async ($, on) => {
   await m.press({ key: 'tab-rules' })
   await m.press({ key: 'new-rule' })
   await m.input({ key: 'add', text: 'acme_[a-z0-9]{8}', kind: 'submit' })
-  expect(await m.find({ text: /added as rule 3/ })).toBeDefined()
+  expect(await m.find({ text: /added as rule 5/ })).toBeDefined()
   await $.command.run({ command: 'redact', args: 'show' } as any)
   await m.unmount()
   expect(await (await mount($)).find({ text: /added as rule/ })).toBeUndefined()

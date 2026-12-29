@@ -188,15 +188,38 @@ test('a rule that repeats a repeat misses behind a long sentence, where the rege
   expect(mask(`password = ${PW}`, fresh(), [pat(REPEATS)])).not.toContain(PW)
   expect(mask(`the quick brown fox jumps over the lazy dog again and again. password = ${PW}`, fresh(), [pat(REPEATS)])).toContain(PW)
 })
-gap('T-446', 'redact warns that such a rule can miss, in a toast or in the pane', async ($: any, on) => {
-  const { files } = world(on, {}, { [RULES]: file([]) }), said: string[] = []
+const warned = async ($: any, on: any, rules: object[]) => {
+  const { files } = world(on, {}, { [RULES]: file(rules) }), said: string[] = []
   on('ui.toast', (_: any, e: any) => { said.push(e.text); return { value: undefined } as any })
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }) as any)
+  const pane = async () => { const m = await mount($); await m.press({ key: 'tab-rules' }); const all = JSON.stringify(await m.drawn()); await m.unmount(); return all }
+  return { files, said, pane, start: () => $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true }) }
+}
+test('redact warns that such a rule can miss as it is added, once, and marks it in the pane', async ($: any, on) => {
+  const { files, said, pane, start } = await warned($, on, [{ pattern: 'x_[0-9]+' }])
   await $.command.run({ command: 'redact', args: `add ${REPEATS}` })
-  if (!files.get(RULES)!.includes(JSON.stringify(REPEATS))) throw new Error(`the rule was not added: ${said}`)
-  await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
-  const pane = await mount($)
-  await pane.press({ key: 'tab-rules' })
-  said.push(JSON.stringify(await pane.drawn()))
-  expect(said.join('\n')).toMatch(/\bmiss(es)?\b/i)
+  expect(files.get(RULES)).toContain(JSON.stringify(REPEATS))
+  expect(said).toEqual(['redact: added as rule 2. It can miss a match in long text and give no error: a group in it repeats, with a repeat inside'])
+  await start()
+  expect(said).toHaveLength(1)
+  expect((await pane()).split('can miss a match').length - 1).toBe(1)
+})
+test('it warns of one a session loads, by its number and no text of it, and not of one that is off', async ($: any, on) => {
+  const { said, pane, start } = await warned($, on, [{ pattern: 'x_[0-9]+' }, { pattern: REPEATS }, { pattern: `y${REPEATS}`, enabled: false }])
+  await start()
+  await $.prompt.submit({ text: 'go', origin: { kind: 'composer' } })
+  expect(said.filter(t => /miss/.test(t))).toEqual([expect.stringMatching(/^redact: rule 2 can miss a match in long text/)])
+  expect(said.join()).not.toContain('\\w')
+  expect((await pane()).split('can miss a match').length - 1).toBe(1)
+})
+test('it warns of one from settings too', { options: { patterns: ['ACME: acme_\\w+', `ASSIGNED: ${REPEATS}`] } }, async ($: any, on) => {
+  const { said, pane, start } = await warned($, on, [])
+  await start()
+  expect(said.filter(t => /miss/.test(t))).toEqual([expect.stringContaining('pattern #2 from settings can miss')])
+  expect((await pane()).split('can miss a match').length - 1).toBe(1)
+})
+test('no warning for a rule that has one way to split a text', async ($: any, on) => {
+  const { said, pane, start } = await warned($, on, [{ pattern: '(?:\\w+\\s)+=(?<v>\\S+)' }])
+  await start()
+  expect(said.join() + await pane()).not.toContain('miss')
 })

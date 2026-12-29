@@ -304,13 +304,19 @@ const scenarios = {
 
   // the README's own rules, copied from it into the rules file as a person would
   async readme(check) {
-    const shown = [...readme().matchAll(/```json\n([\s\S]*?)```/g)].map(m => m[1]).find(t => t.includes('"EMAIL"'))
+    const blocks = [...readme().matchAll(/```json\n([\s\S]*?)```/g)].map(m => m[1]), shown = blocks.find(t => t.includes('"EMAIL"'))
     if (!shown) throw new Error('the README shows no email rule')
     const w = world({}, { '.claude/redact-rules.json': shown })
     w.git('remote', 'add', 'origin', 'git' + '@github.com:o/r.git')
     const run = await w.run('go', [bash('echo jane' + '@example.com', 'an address'), bash('git remote -v', 'the remote'), bash('echo run git status', 'the word git'), say('done')], { args: BYPASS })
     check('its email rule masks the name and keeps the domain', /^\$\{REDACT_\d+:\?EMAIL\}@example\.com$/.test(run.result('an address').trim()))
-    check('with it on, a git remote leaves the word git readable', run.result('the word git').trim() === 'run git status', 'T-442')
+    check('with it on, a git remote leaves the word git readable', run.result('the word git').trim() === 'run git status')
+
+    const more = blocks.find(t => t.includes('"IBAN"')), source = fs.readFileSync(path.join(plugin.dir, 'hooks/redact.tsx'), 'utf8')
+    check('its IBAN and phone rules are the examples of a new rules file', JSON.parse(more).rules.filter(r => !source.includes(`pattern: /${r.pattern}/.source`)).map(r => r.name))
+    const lines = { iban: 'NL91 ABNA 0417 1643 00', phone: '+31 6 12345678', 'an order number': 'NL12345678', 'a timestamp': '1798500000' }
+    const numbers = await world({}, { '.claude/redact-rules.json': more }).run('go', [...Object.entries(lines).map(([k, v]) => bash(`echo '${v}'`, k)), say('done')], { args: BYPASS })
+    check('they mask an IBAN and a phone number, and leave an order number and a timestamp', /:\?IBAN\}$/.test(numbers.result('iban').trim()) && /:\?PHONE\}$/.test(numbers.result('phone').trim()) ? ['an order number', 'a timestamp'].filter(k => numbers.result(k).trim() !== lines[k]) : ['a number is not masked'])
   },
 
   // the interactive app: what the terminal draws, and what typing, pasting and ! leave behind
