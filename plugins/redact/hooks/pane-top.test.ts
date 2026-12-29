@@ -1,5 +1,5 @@
 import { test, expect } from 'claude-code/testing'
-import { EXAMPLES } from './redact'
+import { EXAMPLES } from './rules'
 import { DAY, RULES, file, mount, world } from './pane-helpers'
 
 // The pane's top bar: the status line, the tabs, the invalid-rules marker and the draw switch.

@@ -1,6 +1,8 @@
 import { test, expect, mock } from 'claude-code/testing'
 import type { TestBody, TestOptions } from 'claude-code/testing'
-import { EXAMPLES, envValues, fresh, isEnvSecret, mask, withhold } from './redact'
+import { envValues, isEnvSecret } from './env'
+import { fresh, mask, withhold } from './redact'
+import { EXAMPLES } from './rules'
 import { DAY, RULES, file, mount, world } from './pane-helpers'
 import { ENV, PW, SHAPES } from '../tests/data'
 
@@ -149,6 +151,11 @@ test('a call that names the store gets no value of another session in any shape;
   }
   // the values alone, as jq or a script prints them
   expect(await run(`jq -r '.[].ph[]' ${store}`, `${PW}\npin "7${'3'}"\n`)).toBe("(another session's value, withheld by redact)\n(another session's value, withheld by redact)\n")
+  // over the whole of Claude Code's folder, with no key and no path in what comes back: only what can be nothing else
+  for (const command of ["grep -rhoE 'Zx9[A-Za-z0-9]+' ~/.claude", `grep -rh OTHER_KEY /h/.claude/plugins | cut -d'"' -f4`, "grep -rhoE 'Zx9[A-Za-z0-9]+' ~", 'tail /tmp/claude-1000/x/tasks/b1.output', 'cat /h/.claude/projects/x/tool-results/a.txt'])
+    expect([command, await run(command, `${PW}\nspin`)]).toEqual([command, "(another session's value, withheld by redact)\nspin"])
+  // the path of the store in what was printed
+  expect(await run('x', `/h/.claude/plugins/store/redact_dboeter-1.json:${PW}`)).toBe("/h/.claude/plugins/store/redact_dboeter-1.json:(another session's value, withheld by redact)")
   // the folder's own listing holds pieces of other values (a short one: `pin`), and stays as it is
   const listing = 'agent-log_dboeter-eb158aa4eb3f.json  redact_dboeter-1.json  spinning_x.json'
   expect(await run('ls ~/.claude/plugins/store', listing)).toBe(listing)
@@ -159,6 +166,19 @@ test('looking for entries of the store in a long output takes no time to speak o
     const t = Date.now()
     expect(withhold(s)).toBe(s)
     expect([s.slice(0, 6), Date.now() - t < 1000]).toEqual([s.slice(0, 6), true])
+  }
+})
+test("a JSON file keyed by a value this session masks keeps what stands under that key", async ($: any, on) => {
+  const mail = 'ann' + '@example.com'
+  world(on, { ...STORED, 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('EMAIL')]: mail } } })
+  const rows = mock.session(on), text = `{"${mail}": "admin", "b": 2}`
+  on('tool.call', async (_: any, e: any) => ({ result: { stdout: text }, text, ref: 1 }) as any)
+  for (const command of ['cat users.json', 'cat ~/.claude/users.json']) {
+    // Claude Code makes the row from the record, once a hook changed that
+    const r = await $.tool.call({ tool: 'Bash', command, tool_use_id: 't1' })
+    expect(r.result.stdout).toBe(text.replace(mail, ph('EMAIL')))
+    await $.session.append({ door: 'tool-result', origin: { kind: 'tool', tool: 'Bash' }, uuid: 'u1', message: { type: 'user', role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: [{ type: 'text', text: r.result.stdout }] }] } })
+    expect((rows.appended() as any[]).at(-1).message.content[0].content[0].text).toBe(text.replace(mail, ph('EMAIL')))
   }
 })
 test("a JSON a subagent reports keeps a value whose key is one of this session's placeholders", async ($: any, on) => {

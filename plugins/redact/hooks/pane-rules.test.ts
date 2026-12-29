@@ -1,5 +1,5 @@
 import { test, expect } from 'claude-code/testing'
-import { EXAMPLES } from './redact'
+import { EXAMPLES } from './rules'
 import { RULES, file, mount, ring, world } from './pane-helpers'
 
 // The rules tab: what is on comes first, a rule shows the placeholder it writes, and the env

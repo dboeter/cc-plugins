@@ -1,5 +1,5 @@
 import { test, expect } from 'claude-code/testing'
-import { EXAMPLES } from './redact'
+import { EXAMPLES } from './rules'
 import { DAY, PROPS, RULES, file, mount, world } from './pane-helpers'
 
 // The desktop app: the pane laid out for a window rather than a grid of cells, its minimized

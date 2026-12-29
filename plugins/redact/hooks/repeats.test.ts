@@ -1,5 +1,6 @@
 import { test, expect } from 'claude-code/testing'
-import { EXAMPLES, fresh, mask } from './redact'
+import { fresh, mask } from './redact'
+import { EXAMPLES } from './rules'
 import { canMiss } from './repeats'
 
 const V = 'Zx9Qw3Lm' + '7Kp2Vb5N'

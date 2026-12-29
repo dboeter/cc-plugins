@@ -1,6 +1,6 @@
 import { test, expect } from 'claude-code/testing'
 import { DAY, RULES, file, mount, ring, world } from './pane-helpers'
-import { EXAMPLES } from './redact'
+import { EXAMPLES } from './rules'
 
 // The pane's Session tab: one line per vault entry under its source, the row cursor, and its empty states.
 // Fixtures split as in redact.test.ts, so no literal is secret-shaped.

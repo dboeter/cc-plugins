@@ -1,6 +1,8 @@
 import type { AgentInfo, EngineInterface, Register, ToolCallResult } from 'claude-code'
+import { COMPOSE, ENV_FILE, TEMPLATE, composeEnvFiles, envPathsIn, envPathsPrinted, envValues, foldersIn, isDotted, isEnvPath, isEnvSecret, looksThrough, printedValues, urlParts } from './env'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, baseOf, holdsPh, labelOf, numberOf, token } from './placeholder'
 import { canMiss } from './repeats'
+import { ALNUM, EXAMPLES, strong, type Rule } from './rules'
 import { giveBack, lend, type Vars } from './shell'
 
 // Swaps secret-shaped values for numbered placeholders (${REDACT_n:?API_KEY}) in what the model reads,
@@ -28,48 +30,6 @@ import { giveBack, lend, type Vars } from './shell'
 // before a value Claude's view draws unmasked, as the model read it in a row kept before it was masked
 const MARK = '⚠'
 const LABEL = /^[A-Z][A-Z0-9_]*$/
-
-// A rule of the rules file: a JavaScript regex, the label its placeholders take (`replacement`:
-// API_KEY masks as API_KEY_n), whether it is on, and its options (`ignoreCase`, and `min`,
-// `strong`, `prose` as Pattern below has them). `name` is what the pane and the vault call it.
-type Rule = { name?: string; pattern: string; replacement: string; enabled?: boolean; ignoreCase?: boolean; min?: number; strong?: boolean; prose?: boolean }
-
-// The rules a new rules file holds: four examples, all off, so nothing is masked until the person
-// turns one on or adds their own. Copied into the file once; a later version's change to them
-// does not reach it. Their repeats are bounded ({1,64}, {1,512}): unbounded, a crafted output
-// (thousands of `-eyJ`) takes time quadratic in its size, outruns the hook budget and gets the
-// row withheld. The speed test in redact.test.ts pins this. A real-looking token here would trip
-// the pre-push secret scan, so the names describe a match rather than show one.
-export const EXAMPLES: Rule[] = [
-  // JS copy of ~/dotagents/scripts/git-hooks/lib/secret-content.ere's vendor shapes (plus hf_, ya29.).
-  // Starts apart from letters and digits, so not in `disk-encryption-…`, or right after what ends in
-  // one but is no part of a word: a colour code, a JSON escape, a URL's `%3D`, mysql's `-p`.
-  { name: 'Example: API keys and tokens (sk-, ghp_, AKIA, xoxb-, JWTs and more)',
-    pattern: /(?:(?<![A-Za-z0-9])|(?<=\x1b\[[\d;]{0,20}m|\\(?:[bfnrt]|u[\dA-Fa-f]{4})|%[\dA-Fa-f]{2}|(?<![\w-])-p))(?:sk-[\w-]{20,}|gh[pousr]_\w{36,}|github_pat_\w{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[abprs]-[\w-]{10,}|AIza[\w-]{35}|[sr]k_(?:live|test)_[0-9A-Za-z]{24,}|glpat-[\w-]{20,}|npm_[A-Za-z0-9]{36}|dckr_pat_[\w-]{20,}|SG\.[\w-]{20,}\.[\w-]{20,}|hf_[A-Za-z0-9]{30,}|ya29\.[\w-]{20,}|eyJ[\w-]{1,512}\.[\w-]+\.[\w-]+)/.source,
-    replacement: 'API_KEY', enabled: false },
-  // Starts where a run of address characters does, so a local part past 64 is left whole rather
-  // than cut. Not `git@`, a git host's ssh user; a TLD of letters leaves `react@18.2.0` alone,
-  // `(?![1-9]x\.)` an image's `@2x.png`. Not the `pass@host` of `scheme://user:pass@host`, nor a
-  // systemd unit (`getty@tty1.service`) or a call (`obj@foo.bar()`): the TLD is no unit suffix and
-  // no `(` follows it. The domain ends where no `.label` follows, so a rejected TLD is not
-  // traded for a shorter domain.
-  { name: 'Example: email addresses',
-    pattern: /(?<![\w.+-])(?!git@)[\w.+-]{1,64}(?<!:\/\/[^\s\/@:]{1,64}:[^\s\/@]{0,128})@(?![1-9]x\.)(?:[\w-]{1,63}\.){1,8}(?!(?:service|socket|target|mount|timer|slice|path|device|scope|swap|automount)(?![\w-]))[A-Za-z]{2,24}(?![\w-]|\.[\w-]|\()/.source,
-    replacement: 'EMAIL', enabled: false },
-  // A country that has IBANs, two check digits, then 11 to 30 letters and digits, in groups of four or
-  // not. Nothing checks those digits, so a long number that starts with such letters matches too; an
-  // order number (`NL12345678`) or a VAT number is too short.
-  { name: 'Example: IBANs (bank account numbers)',
-    pattern: /(?<![A-Za-z0-9])(?:A[DELTZ]|B[AEGHIRY]|C[HRYZ]|D[EJKO]|E[EGS]|F[IKOR]|G[BEILRT]|H[NRU]|I[ELQST]|JO|K[WZ]|L[BCITUVY]|M[CDEKNRTU]|N[ILO]|OM|P[KLST]|QA|R[OSU]|S[ACDEIKMOTV]|T[LNR]|UA|V[AG]|XK|YE)\d{2}(?=(?: ?[A-Z0-9]){11})(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?(?![A-Za-z0-9])/.source,
-    replacement: 'IBAN', enabled: false },
-  // With a country code (`+31 6 12345678`, `+1 (415) 555-2671`, `0031 20 1234567`), 8 to 15 digits in
-  // all; or a national number written as one: a 0 and an area code apart (`020-1234567`), a mobile one
-  // of 06 or 07 (`0612345678`), an area code in brackets, or 415-555-2671. A bare row of digits is
-  // none, so an order number, a timestamp and an amount stay.
-  { name: 'Example: phone numbers (+31 6 12345678, 020-1234567, (415) 555-2671)',
-    pattern: /(?<![\w.+\/-])(?:(?:\+|00(?=[1-9]\d{0,2}[ -]))(?=(?:[ .()-]{0,3}\d){8,15}(?!\d))(?:[1-9]\d{7,14}|[1-9]\d{0,2}(?:[ -]?\(\d{1,4}\)[ -]?\d{1,8})?(?:[ -]\d{1,8}){1,6}|[1-9]\d{0,2}(?:[ -]?\(\d{1,4}\)[ -]?\d{4,12})|[1-9]\d{0,2}(?:\.\d{1,4}){2,5})|0[1-9]\d{0,2}[ -]\d{6,8}|0[67](?:[ -]?\d{2}){4}|\(0?[1-9]\d{1,3}\)[ -]?\d{3,4}[ -]?\d{3,4}|[2-9]\d{2}([-.])[2-9]\d{2}\1\d{4})(?![\w-]|[.:]\d)/.source,
-    replacement: 'PHONE', enabled: false },
-]
 
 // A pattern: each match masked whole, or only its `v` (or `v2`) group when it has one, under
 // `label`; `by` is what the pane says masked it. Its options: `strong` masks only a value that
@@ -194,8 +154,6 @@ const mint = (h: Held, value: string, label: string, by: string, ci = false, of?
   return p
 }
 
-// a value with no letter or digit (`**`, `...`) is markup or code, never a secret
-const ALNUM = /[A-Za-z0-9]/
 // An unquoted value after `name:` with a word after it is prose, a heading or a list (`TOKEN: a
 // token-shaped value`, the pane's own rows read back), not a setting.
 const PROSE = /^[ \t]+[A-Za-z]/
@@ -221,10 +179,6 @@ const swap = (part: string, h: Held, x: Pattern) => {
   return at ? out + part.slice(at) : part
 }
 
-// A value that looks like a secret on its own: 8 or more characters, of at least two kinds out
-// of letters, digits and symbols (whitespace is no symbol, so a misread phrase is not one). A
-// `strong` rule, which guesses from context alone, masks only such a value.
-const strong = (s: string) => s.length >= 8 && [/[A-Za-z]/, /[0-9]/, /[^A-Za-z0-9\s]/].filter(k => k.test(s)).length >= 2
 // Whether a value is long and mixed enough to be nothing else: 12 or more characters, with a letter
 // and a digit. Such a value matches inside a word too (`tok_` and the value, a colour code and the
 // value). Any other (`hunter2`, a PIN) matches as a whole word only.
@@ -386,6 +340,8 @@ export const withhold = (s: string, theirs?: Held) => {
 export const restore = (s: string, h: Held, missing?: Set<string>) =>
   holdsPh(s) ? s.replace(PH_OR_ESC, (p, esc: string, body: string) => esc ? '${' + body : h.v.ph[p] ?? (missing?.add(p), p)) : s
 
+// the tools that print a file as it is
+const PRINTS = /^(?:Bash|Monitor|Read|Grep|mcp__.*)$/
 // the tools whose `command` a shell reads
 const SHELLS: readonly string[] = ['Bash', 'Monitor']
 // A tool's fields that go to a model (WebFetch's prompt, to the model that reads the page) or a
@@ -497,14 +453,15 @@ export const migrate = (t: string) => {
 // `loose` has the places of the rules that are on and can miss a match, `warned` the patterns the
 // person was told that of. `rewritten` and `asked` name the shell calls now running whose command
 // redact changed, and those a permission rule asks about with their values in them; `theirs` has every
-// other vault's values for a call that named the store file, until its row is kept.
+// other vault's values for a call that may have printed them, until its row is kept, and `withheld`
+// names the calls whose record had them taken out.
 type Tab = 'session' | 'rules'
 // help and guide open Session with its help shown: the Help tab became a toggle on each tab
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
 // A value from the rules file's `values`: its text, label, ignoreCase, and its index in the raw list
 type Val = { text: string; label: string; ci: boolean; at: number }
 type Kept = { rules: unknown[]; compiled: Pattern[]; loose: number[]; warned: Set<string>; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; done: Promise<void> }; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; theirs: Map<string, Held>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen; walked: Map<string, { at: number; dirs: string[] }> }; envLoad?: { id: string; isDone: boolean; done: Promise<void> }; bang?: string; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; theirs: Map<string, Held>; withheld: Set<string>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -922,16 +879,25 @@ const storeVault = async ($: EngineInterface, id: string, v: Vault) => {
   }
   told($, `redact: its store was full (4 MiB), so it dropped the values of the ${gone === 1 ? 'session' : `${gone} sessions`} unused longest. Resumed, ${gone === 1 ? 'that one refuses its' : 'those refuse their'} placeholders.`)
 }
-// a call that names the store's folder or file
+// The values of every other session, as a vault that is never saved, for a call that may have printed
+// them off the store: every value where the call or what it printed names the store's folder or file.
+// Where it only reads Claude Code's own folder, a saved output or the whole home folder, those that
+// can be nothing else (`standsOut`), as a session's text there can hold any word that was once masked.
 const STORE_FILE = /plugins[\\/]+store\b|\bredact_[\w.*?-]*\.json\b|\bstore[\\/]+redact/i
-// Every value in the store but this session's own, as a vault that is never saved
-const inStore = async ($: EngineInterface, own: Held | undefined) => {
-  const theirs = fresh()
-  for (const key of await $.store.keys()) {
-    const v: any = key.startsWith(VAULT) ? await $.store.get(key) : undefined
-    for (const x of Object.values(v?.ph ?? {})) if (typeof x === 'string' && x.length >= 4 && !own?.byValue.has(x)) theirs.byValue.set(x, THEIRS)
+const NEAR_STORE = /\.claude(?![\w.-])|\bCLAUDE_CONFIG_DIR\b|\btool-results\b|[\\/]claude-\d+[\\/]|\b(?:[ezf]?grep|rg|ag|ack|find|fd)\s[^|;&\n]*\s(?:~|\$\{?HOME\}?|[\\/]|[\\/](?:home|Users)[\\/][^\s\\/]+|[\\/]root)[\\/]?(?=[\s;|&)'"]|$)/
+const storeRead = async ($: EngineInterface, k: Kept, said: string, printed: string): Promise<Held | undefined> => {
+  const isNamed = STORE_FILE.test(said) || /plugins[\\/]+store[\\/]+redact/i.test(printed)
+  if (!isNamed && !NEAR_STORE.test(said)) {
+    const dir = (await place($, k).catch(() => '')).replace(/[\\/][^\\/]*$/, '')
+    if (!dir || (!said.includes(dir) && !said.includes(dir.replace(/^.*[\\/](?=\.claude)/, '')))) return undefined
   }
-  return theirs
+  const theirs = fresh(), own = await hold($, k).catch(() => undefined)
+  for (const key of await $.store.keys().catch(() => [])) {
+    const v: any = key.startsWith(VAULT) && key !== VAULT + own?.id ? await $.store.get(key).catch(() => undefined) : undefined
+    for (const x of Object.values(v?.ph ?? {})) if (typeof x === 'string' && (isNamed ? x.length >= 4 : standsOut(x)) && !own?.byValue.has(x)) theirs.byValue.set(x, THEIRS)
+  }
+  if (k.theirs.size > 20) k.theirs.clear() // calls whose rows never came
+  return theirs.byValue.size ? theirs : undefined
 }
 // Marks the session's vault as used now, so `prune` goes by last use: a session resumed for weeks
 // that masks nothing new keeps its vault. In the save queue, so it never lands over a newer copy.
@@ -1004,154 +970,6 @@ const prune = async ($: EngineInterface) => {
   }
 }
 
-// The env files at the top of the folder a session starts in: `.env`, `.env.*` and `*.env`
-// (dotenv, Docker), `.envrc` (direnv: its `export KEY=value` lines read, the rest of its shell
-// passes), `.dev.vars` and `.dev.vars.*` (wrangler), `.flaskenv`; and the files a compose file's
-// `env_file:` names. Never a template's (`.env.example`, `example.env`): its values are `changeme`.
-const ENV_FILE = /^(?:\.env(?:\..+)?|[^.].*\.env|\.envrc|\.dev\.vars(?:\..+)?|\.flaskenv)$/i
-const TEMPLATE = /(?:^|\.)(?:example|sample|template|dist)(?:\.|$)/i
-const COMPOSE = /^(?:docker-)?compose(?:\.[\w-]+)?\.ya?ml$/i
-// The paths a compose file's `env_file:` names, as a scalar after it or a list below it (`- a.env`,
-// `- path: a.env`), quotes stripped. Read as lines, not as YAML: a key indented less ends the list.
-export const composeEnvFiles = (text: string) => {
-  const out: string[] = []
-  const lines = text.split(/\r?\n/)
-  const unquote = (s: string) => s.replace(/^(['"])(.*)\1$/, '$2')
-  lines.forEach((l, i) => {
-    const r = /^(\s*)env_file:[ \t]*([^#]*?)\s*(?:#.*)?$/.exec(l)
-    if (!r) return
-    const [, indent, rest] = r as unknown as [string, string, string]
-    if (rest.startsWith('[')) return void out.push(...rest.slice(1, rest.lastIndexOf(']')).split(',').map(s => unquote(s.trim())).filter(Boolean))
-    if (rest) return void out.push(unquote(rest))
-    for (const below of lines.slice(i + 1)) {
-      if (!below.trim() || /^\s*#/.test(below)) continue
-      const at = below.search(/\S/)
-      if (at < indent.length || (at === indent.length && !below.trimStart().startsWith('-'))) break
-      const p = /^\s*(?:-\s+(?!path:)([^\s#:]+|'[^']+'|"[^"]+")|(?:-\s+)?path:\s*([^\s#]+|'[^']+'|"[^"]+"))\s*(?:#.*)?$/.exec(below)
-      if (p) out.push(unquote(p[1] ?? p[2]!))
-    }
-  })
-  return out
-}
-// `KEY=value`, `export` before it allowed; a quoted value runs to its closing quote, whatever `;` or
-// `#` follows it, and an unquoted one to a ` #` comment (`a#b` is one value). A value with a line
-// break in its quotes is skipped, not half read.
-const ENV_LINE = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(?:(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\s*(?:[;#].*)?|([^\s"'#](?:.*?\S)?)?(?:\s+#.*)?)\s*$/
-// a value that only names another (`${OTHER}`, `$OTHER`) or runs a command (`$(cat key)`, an
-// `.envrc`'s) holds no secret of its own
-const REF = /^\$\{?\w+\}?$|^\$\(|^`/
-// The words of a key: DB_PASSWORD, db.password, dbPassword.
-const wordsOf = (key: string) => key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase().split(/[_.-]+/).filter(Boolean)
-// What a key's last word says of its value; the words after it that say which one it is
-// (DB_PASSWORD_PROD, API_KEY_2, SECRET_KEY_BASE) are passed over. KEY says it only where the word
-// before it does not make it a key of another kind. A word run together with another counts where
-// it can't be the end of an ordinary one (PGPASSWORD).
-const SECRET_WORD = /^(?:PASS|PASSWORDS?|PASSWD|PWD|PW|PASSPHRASE|PASSCODE|SECRETS?|TOKENS?|KEYS?|CREDENTIALS?|BEARER|PIN|SALT|PEPPER|MNEMONIC)$|(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|(?:API|SECRET|ACCESS|AUTH|PRIVATE)KEY)$/
-const WHICH = /^(?:V?\d+|DEV|DEVELOPMENT|TEST|TESTING|STAGING|STAGE|PROD|PRODUCTION|LOCAL|LIVE|SANDBOX|CI|OLD|NEW|PREVIOUS|CURRENT|NEXT|BACKUP|PRIMARY|SECONDARY|DEFAULT|MAIN|BASE|BASE64|B64|HEX|RAW|PLAIN|VALUE|ENCRYPTED)$/
-const OTHER_KEY = /^(?:PRIMARY|FOREIGN|PUBLIC|PUB|SORT|PARTITION|CACHE|ROUTING|INDEX|UNIQUE|COMPOSITE|RANGE|OBJECT|LOOKUP|GROUP|SHARD|TRANSLATION)$/
-const saysSecret = (words: readonly string[]) => {
-  const all = [...words]
-  while (all.length > 1 && WHICH.test(all.at(-1)!)) all.pop()
-  const last = all.at(-1) ?? ''
-  // PWD alone is the shell's folder
-  return SECRET_WORD.test(last) && !(/^KEYS?$/.test(last) && OTHER_KEY.test(all.at(-2) ?? '')) && !(all.length === 1 && last === 'PWD')
-}
-// A URL or a path under a key that names a webhook, or that calls the address itself a secret.
-const HOOK_WORD = /^(?:WEB)?HOOKS?$/
-const saysSecretPlace = (words: readonly string[]) => /^(?:URL|URI|ENDPOINT|LINK)$/.test(words.at(-1) ?? '') ? words.some(w => HOOK_WORD.test(w) || w === 'SECRET' || w === 'PRIVATE')
-  : words.some(w => HOOK_WORD.test(w)) && !/^(?:FILE|DIR)$/.test(words.at(-1) ?? '')
-// Safe DNS label: lowercase letters/hyphens, at most 24 chars, optional short trailing digit suffix (e.g. us-east-1, db1, s3).
-const SAFE_HOST_LABEL = /^[a-z](?:[a-z-]{0,21}[a-z])?(?:-[0-9]{1,2}|[0-9])?$/
-const SAFE_IPV4 = /^(?:\d{1,3}\.){3}\d{1,3}$/
-const SAFE_IPV6 = /^\[[0-9a-fA-F:]+\]$/
-const isSafeHost = (host: string, allowSingleLabel: boolean) => {
-  if (host === 'localhost' || SAFE_IPV4.test(host) || SAFE_IPV6.test(host)) return true
-  const labels = host.replace(/^\*\./, '').split('.')
-  if (!allowSingleLabel && labels.length < 2) return false
-  return labels.every(l => l.length <= 24 && SAFE_HOST_LABEL.test(l))
-}
-// Known web/db schemes only (excludes s3:// etc. where the authority may be a key id).
-const URL_PARTS = /^(https?|wss?|postgres(?:ql)?|mysql|mariadb|mongodb|redis|rediss|amqps?):\/\/([^/?#@:\s]+|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?(\/[^?#\s]*)?$/
-const DB_SCHEME = /^(?:postgres(?:ql)?|mysql|mariadb|mongodb|redis|rediss|amqps?)$/
-const isLocalHost = (host: string) =>
-  host === 'localhost' || /^127\./.test(host) || host === '0.0.0.0' || host === '[::1]' || /\.(?:local|localhost|internal)$/.test(host)
-// For local/private hosts and database schemes, ordinary short lowercase segments (e.g. /myapp_dev, /0) are safe.
-// For public web/ws hosts, a version or one plain word is (/v1, /customers), so capability paths like /private-alerts stay masked.
-const LOCAL_URL_SEG = /^(?:v\d{1,2}|[a-z][a-z_-]{0,14}|\d{1,4})$/
-const PUBLIC_URL_SEG = /^(?:v\d{1,2}|oauth2|[a-z]{2,12})$/
-const CAPABILITY_SEG = /^(?:hooks?|webhooks?|catch|callback|callbacks)$|secret|private/
-const isBenignUrl = (v: string) => {
-  const m = URL_PARTS.exec(v)
-  if (!m) return false
-  const [, scheme = '', host = '', , path = ''] = m
-  const isDb = DB_SCHEME.test(scheme)
-  if (!isSafeHost(host, isDb)) return false
-  if (!path || path === '/') return true
-  const segs = path.replace(/^\/+|\/+$/g, '').split('/')
-  const seg = isDb || isLocalHost(host) ? LOCAL_URL_SEG : PUBLIC_URL_SEG
-  return segs.length <= 3 && segs.every(s => seg.test(s) && !CAPABILITY_SEG.test(s))
-}
-const tokenLikeSegment = (seg: string) =>
-  !/^\d+$/.test(seg) && !/^(?:[A-Z][a-z]+){2,}V?\d{0,3}$/.test(seg) && !/^\d{8}T\d{4,6}Z?$/.test(seg) && (
-  /^[0-9a-f]{10,}$/i.test(seg)
-  || (seg.length >= 10 && /[a-z]/.test(seg) && /[A-Z]/.test(seg) && /[0-9]/.test(seg))
-  || (seg.length >= 12 && /[a-z]/.test(seg) && /[A-Z]/.test(seg) && !/^[A-Z][a-z]+$/.test(seg))
-  || (seg.length >= 16 && /[A-Za-z]/.test(seg) && /[0-9]/.test(seg)))
-const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
-// a commit's hex SHA under a key that names one
-const SHA_KEY = /^(?:SHA|COMMIT|REV|REVISION)$/
-// a profile or bucket name: lowercase words and digits (AWS_PROFILE=dev-admin2, BUCKET=my-bucket-2024)
-const NAME_KEY = /^(?:PROFILE|BUCKET)$/
-const PLAIN_NAME = /^[a-z0-9]+(?:[._-][a-z0-9]+){0,7}$/
-// Whether a value has the shape of a real secret, whatever its key: a vendor's token, a private key,
-// a URL that is no plain address, a password in a connection string or behind a user's name, a run
-// of characters no word or name has, or one with every kind of character in it.
-const looksSecret = (words: readonly string[], value: string): boolean => {
-  const v = value.replace(/@sha256:[0-9a-f]{64}$/, '') // a container image's digest
-  if (new RegExp(EXAMPLES[0]!.pattern).test(v) || /-----BEGIN [A-Z ]*PRIVATE KEY/.test(v)) return true
-  if (/^(?:https?|wss?|postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|amqps?):\/\//.test(v)) return v.includes(',') ? v.split(',').some(x => looksSecret(words, x.trim())) : !isBenignUrl(v)
-  if (CREDENTIALS.test(v) || /(?:password|passwd|pwd|secret|token|api_?key)=[^\s;&]{4,}/i.test(v)) return true
-  if (/^[\w.-]{2,}:(?=\S*\d)(?=\S*[A-Za-z])[A-Za-z][^\s:\/.-]{5,}$/.test(v)) return true
-  if (UUID.test(v)) return words.some(w => /^(?:SECRET|CREDENTIALS?)$/.test(w))
-  if (words.some(w => SHA_KEY.test(w)) && /^[0-9a-f]{7,40}$/i.test(v)) return false
-  if (words.some(w => NAME_KEY.test(w)) && PLAIN_NAME.test(v)) return false
-  return v.split(/[^A-Za-z0-9]+/).some(tokenLikeSegment) || (/^[A-Za-z0-9+\/]{12,}={0,2}$/.test(v) && /[+=]/.test(v) && tokenLikeSegment(v.replace(/[+\/=]/g, '')))
-    || (v.length >= 8 && !/[\s()[\]{}\\]/.test(v) && [/[a-z]/, /[A-Z]/, /[0-9]/, /[!#$%^&*?~`|<>;'"]/].every(k => k.test(v)))
-}
-// Words a dev setup uses as a password, which masked would vanish from the whole session.
-const COMMON = /^(?:development|production|postgresql|elasticsearch|administrator|application|environment|placeholder)$/i
-// Whether an env value goes in the vault: the key's name decides. Under one that says secret, any
-// value of 8 characters of two kinds (`strong`), and a weak one from this length up: shorter, a word
-// such as `postgres` would be masked everywhere. Under any other, one that looks like a secret.
-const WEAK_MIN = 10
-export const isEnvSecret = (key: string, value: string) => {
-  if (holdsPh(value) || REF.test(value) || !ALNUM.test(value)) return false
-  const words = wordsOf(key)
-  if (saysSecret(words)) return strong(value) || (value.length >= WEAK_MIN && !COMMON.test(value))
-  if (saysSecretPlace(words) && /^(?:[a-z][\w+.-]*:\/)?\//i.test(value)) return true
-  return looksSecret(words, value)
-}
-// a double-quoted value as a shell or most dotenv readers take it: an escaped quote or backslash is itself, a `\n` stays
-const unquoted = (s: string) => s.replace(/\\(["\\$`])/g, '$1')
-export const envValues = (text: string) => text.split(/\r?\n/).flatMap(l => {
-  const r = ENV_LINE.exec(l)
-  const value = r && (r[2] === undefined ? r[3] ?? (r[4] ?? '').replace(/;$/, '') : unquoted(r[2]))
-  return r && value ? [{ key: r[1]!, value }] : []
-})
-// The password in a URL, whatever parts its scheme has (`jdbc:mysql://`), in a DSN without one, or as
-// Oracle writes it (`jdbc:oracle:thin:user/password@…`).
-const CREDENTIALS = /^(?!mailto:)(?:(?:[a-z][a-z0-9+.-]*:)+\/\/)?[^\s\/?#:@]*:([^\s\/?#]+)@|^jdbc:oracle:\w+:[^\s\/@]+\/([^\s@]+)@/i
-// What a URL holds that is secret on its own, and comes back without the rest of it: the password in it (or in a DSN without
-// a scheme), one under a query parameter whose name says so, each as an app would print it, and the URL without its query.
-const urlParts = (v: string): { text: string; suffix: string }[] => {
-  const plain = (s: string) => { try { return decodeURIComponent(s) } catch { return s } }
-  const own = CREDENTIALS.exec(v)?.slice(1).find(Boolean)
-  const asked = [...v.matchAll(/[?&;]([\w.-]*(?:password|passwd|pwd|secret|token|api_?key))=([^\s&;#]+)/gi)]
-  const bare = /^[^?#]+(?=[?#])/.exec(v)?.[0]
-  return [...own ? [['PASSWORD', own]] : [], ...asked.map(m => [m[1]!.toUpperCase().replace(/[.-]/g, '_'), m[2]!])]
-    .flatMap(([name, x]) => [...new Set([plain(x!), x!])].map(text => ({ text, suffix: `_${name}` })))
-    .concat(own && bare ? [{ text: bare, suffix: '' }] : [])
-}
 // Puts each value of the env files at `dir` that is a secret (isEnvSecret) (and those its compose files name) in the vault, under its key as label
 // (`${REDACT_n:?GITHUB_TOKEN}`, ENV where the key is no label), so it is masked wherever it comes back
 // with no rule on. No other value: `PORT=3000` or `DEBUG=true`, vaulted, would mask every 3000 and
@@ -1201,65 +1019,87 @@ const put = (h: Held, { key, value }: { key: string; value: string }, file: stri
   }
   return isNew
 }
-// The env files a text names, as it spells them; no template, and not `process.env` in code. Walked
-// out from each `.env` in it, as a pattern for the whole path takes time quadratic in a long word.
-const envNamed = (s: string) => {
-  const all = new Set<string>(), ends = /[\s'"`<>|;&()=:,]/
-  let done = 0
-  for (const m of s.matchAll(/\.(?:env|dev\.vars|flaskenv)/gi)) {
-    if (m.index < done) continue // in the path before it
-    let from = m.index, to = from + m[0].length
-    while (from > 0 && m.index - from < 300 && !ends.test(s[from - 1]!)) from--
-    while (to < s.length && to - m.index < 100 && !ends.test(s[to]!)) to++
-    done = to
-    const path = s.slice(from, to).replace(/[.,!?*]+$/, ''), name = path.replace(/^.*[\\/]/, '')
-    if (ENV_FILE.test(name) && !TEMPLATE.test(name) && !/(?:^|\.)(?:process|meta|Deno|Bun)\.env$/.test(name)) all.add(path)
-  }
-  return [...all]
-}
-// what stands before `KEY=` on a line a tool prints: a file and a line number, or a diff's + or -
-const PRINTED = /^((?:.*?[:\t→])|\s*\d+-|[+-])(?=(?:export\s+)?[A-Za-z_][\w.-]*\s*=)/
-// Puts the values of an env file outside the folder the session starts in in the vault, once a call
-// or a row names it (`apps/web/.env`), before what was printed of it is masked: that folder's env
-// files as they are now, and each `KEY=value` line printed, which finds them after a `cd`, by a glob,
-// in another commit or on another machine. Nothing looks for such files before that. `bases` are the
-// folders a relative path may start from. A failure is logged, never thrown, as in seedHere.
-const envTouched = async ($: EngineInterface, k: Kept, said: readonly string[], printed: string, bases: readonly string[] = []) => {
+// Puts the values of an env file outside the folder the session starts in in the vault, once a call or
+// a row names it (`apps/web/.env`), before what was printed of it is masked: that folder's env files
+// as they are now, and the lines of one that were printed, which finds them on another machine or in
+// another commit too. A command that looks through folders itself (`grep -r`, `find`, a glob) has
+// redact look for the env files in them first. Nothing looks for such files before that. A failure is
+// logged, never thrown, as in seedHere.
+type Source = { said: readonly string[]; command?: string; prints: boolean }
+const envTouched = async ($: EngineInterface, k: Kept, { said, command = '', prints }: Source, printed: string) => {
   if (k.envOn === false) return
-  const named = envNamed([...said, printed].join('\n'))
-  if (!named.length) return
+  const paths = [...new Set(said.flatMap(s => envPathsIn(s)))], isLooking = looksThrough(command)
+  const shown = prints ? envPathsPrinted(printed) : []
+  if (!paths.length && !shown.length && !(isLooking && printed.trim())) return
   try {
     await sync($, k)
     const h = await hold($, k)
-    if (k.env?.id !== h.id) k.env = { id: h.id, seen: new Map() }
+    if (k.env?.id !== h.id) k.env = { id: h.id, seen: new Map(), walked: new Map() }
     const cwd = await $.session.cwd(), home = await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'
     const isAbsolute = (p: string) => /^(?:[\\/]|[A-Za-z]:)/.test(p)
-    const join = (a: string, b: string) => isAbsolute(b) ? b : `${a.replace(/[\\/]+$/, '')}/${b}`
-    const dirs = new Set<string>()
-    for (const p of named) for (const from of [cwd, ...bases.map(b => join(cwd, b))]) {
-      const dir = join(from, p.replace(/^~(?=[\\/])/, home)).replace(/[\\/][^\\/]*$/, '').replace(/[\\/]\.(?=[\\/]|$)/g, '')
-      if (!/[*?[{]/.test(dir)) dirs.add(dir || '/')
+    const join = (a: string, b: string) => { const p = b.replace(/^~(?=[\\/]|$)/, home); return (isAbsolute(p) ? p : `${a.replace(/[\\/]+$/, '')}/${p}`).replace(/[\\/]\.(?=[\\/]|$)/g, '') || '/' }
+    const { moves, words } = foldersIn(command), bases = [...new Set([cwd, ...moves.map(m => join(cwd, m))])]
+    const parent = (p: string) => p.replace(/[\\/][^\\/]*$/, '') || '/'
+    // a name that can be code too is a file's only where one is there
+    const isThere = async (p: string) => isDotted(p) || (await Promise.all(bases.map(b => $.fs.exists(join(b, p)).catch(() => false)))).some(Boolean)
+    const named: string[] = []
+    for (const p of paths) if (await isThere(p)) named.push(p)
+    const dirs = new Set<string>(), roots = new Set<string>()
+    for (const p of [...named, ...shown]) for (const b of bases) {
+      const full = join(b, p), open = full.search(/[*?[{$`]/)
+      if (open < 0) dirs.add(parent(full)); else roots.add(parent(full.slice(0, open)))
     }
+    if (isLooking) {
+      const found = (await Promise.all(words.flatMap(w => bases.map(async b => { const d = join(b, w); return (await $.fs.stat(d).catch(() => undefined))?.kind === 'dir' ? d : '' })))).filter(Boolean)
+      for (const d of found.length ? found : bases) roots.add(d)
+    }
+    for (const root of [...roots].slice(0, 5)) for (const d of await envFolders($, k.env, root)) dirs.add(d)
     let added = 0
-    for (const dir of [...dirs].slice(0, 50)) {
-      const from = dir === cwd ? '' : `${dir.startsWith(`${cwd}/`) ? dir.slice(cwd.length + 1) : dir}/`
-      added += await seed($, h, dir, k.env.seen, k.envSkip, from).catch(() => 0) // no such folder
+    const files = new Set<string>()
+    const relative = (d: string) => d === cwd ? '' : `${d.startsWith(`${cwd}/`) ? d.slice(cwd.length + 1) : d}/`
+    for (const dir of [...dirs].slice(0, 200)) {
+      const n = await seed($, h, dir, k.env.seen, k.envSkip, relative(dir)).catch(() => 0) // no such folder
+      if (n) files.add(`${relative(dir)}.env`)
+      added += n
     }
-    const file = named.length === 1 ? named[0]! : 'an env file'
-    for (const line of printed.split(/\r?\n|\\n/)) {
-      if (line.length > 20_000) continue // no line of an env file
-      const before = ENV_LINE.test(line) ? '' : PRINTED.exec(line)?.[1] ?? ''
-      if (TEMPLATE.test(before.replace(/[:\s]*\d*[:\s]*$/, '').replace(/^.*[\\/]/, ''))) continue
-      for (const x of envValues(line.slice(before.length))) if (put(h, x, file, k.envSkip)) added++
-    }
+    if (prints) for (const { file, ...x } of printedValues(printed, named[0], textsIn)) if (put(h, x, file, k.envSkip)) { added++; files.add(file) }
     await keep($, k, h)
     badge($, k, h)
-    if (added) told($, `redact: masked ${added} value${added > 1 ? 's' : ''} from ${file} (/redact)`)
-  } catch (err) { $.ui.log(`redact: ${named[0]} not read: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
+    if (added) told($, `redact: masked ${added} value${added > 1 ? 's' : ''} from ${files.size === 1 ? [...files][0] : `${files.size} env files`} (/redact)`)
+  } catch (err) { $.ui.log(`redact: env files a call named not read: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
 }
-// the text in a call's input or a row, and the folders a shell command moves to
+// The folders under `root` that hold an env file, looked for anew after a minute: at most 3,000
+// folders, none that a package manager, git or a build fills.
+const FILLED = /^(?:node_modules|\.git|\.hg|\.svn|vendor|dist|build|target|\.next|\.nuxt|\.venv|venv|__pycache__|\.cache|coverage)$/
+const envFolders = async ($: EngineInterface, env: NonNullable<Kept['env']>, root: string) => {
+  const now = await $.clock.now(), was = env.walked.get(root)
+  if (was && now - was.at < 60_000) return was.dirs
+  const dirs: string[] = [], queue = [root]
+  for (let left = 3000; queue.length && left > 0;) {
+    const batch = queue.splice(0, Math.min(40, left))
+    left -= batch.length
+    const lists = await Promise.all(batch.map(d => $.fs.list(d).catch(() => [])))
+    lists.forEach((entries, i) => {
+      if (entries.some(x => x.kind !== 'dir' && isEnvPath(x.name))) dirs.push(batch[i]!)
+      for (const x of entries) if (x.kind === 'dir' && !FILLED.test(x.name)) queue.push(`${batch[i]!.replace(/[\\/]+$/, '')}/${x.name}`)
+    })
+  }
+  env.walked.set(root, { at: now, dirs })
+  return dirs
+}
+// the text in a call's input, its record or a row
 const textsIn = (v: unknown) => { const all: string[] = []; deep(v, s => (all.push(s), s)); return all }
-const movesTo = (said: readonly string[]) => said.flatMap(s => [...s.matchAll(/(?:^|[\s;&|(])(?:cd|pushd|-C|--cwd|--prefix|--directory)[\s=]+(['"]?)([^\s'";&|()]+)\1/g)].map(m => m[2]!))
+// What a row that is no tool's answer says of an env file: a file mentioned with @, in Claude Code's
+// words for its Read; a ! command, whose output comes in a row after it; or a prompt or a hook's
+// text, which can name one and prints none.
+const rowSource = (k: Kept, s: string): { source: Source; printed: string } => {
+  const read = /Called the \w+ tool with the following input: (\{[^\n]*\})/.exec(s)
+  if (read) { let input: unknown = {}; try { input = JSON.parse(read[1]!) } catch {} return { source: { said: textsIn(input), prints: true }, printed: s.slice(read.index + read[0].length).replace(/<\/?system-reminder>/g, '') } }
+  const typed = /<bash-input>([\s\S]*?)<\/bash-input>/.exec(s)?.[1], out = /<bash-stdout>([\s\S]*?)<\/bash-stdout>/.exec(s)?.[1]
+  if (typed !== undefined) k.bang = typed
+  if (typed !== undefined || out !== undefined) return { source: { said: [k.bang ?? ''], command: k.bang, prints: true }, printed: out ?? '' }
+  return { source: { said: [s], prints: false }, printed: '' }
+}
 // Puts the rules file's values in this session's vault, as `value: LABEL`; again only when the
 // session id or the rules file's text changed, so a value forgotten in the pane stays out until then.
 const seedValues = async ($: EngineInterface, k: Kept) => {
@@ -1281,7 +1121,7 @@ const seedHere = async ($: EngineInterface, k: Kept, dir?: string) => {
     await sync($, k)
     if (k.envOn === false) return
     const h = await hold($, k)
-    if (k.env?.id !== h.id) k.env = { id: h.id, seen: new Map() }
+    if (k.env?.id !== h.id) k.env = { id: h.id, seen: new Map(), walked: new Map() }
     const n = await seed($, h, dir ?? await $.session.cwd(), k.env.seen, k.envSkip)
     await keep($, k, h)
     badge($, k, h)
@@ -1343,13 +1183,19 @@ const inRecord = (v: any, f: (s: string) => string): unknown => {
 // Read's is left out of the transcript by Claude Code where its row was masked. Failing, a call that
 // carried no placeholder keeps its answer as it is.
 const BESIDE = /^(?:Skill|ToolSearch|Read)$/
-const recorded = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], e: { tool: string }, r: ToolCallResult, isCarrying: boolean): Promise<ToolCallResult> => {
+// the tools that answer with what an agent wrote
+const BY_AGENT = /^(?:Agent|Task|SendMessage)$/
+const recorded = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], e: { tool: string; tool_use_id?: string }, r: ToolCallResult, isCarrying: boolean): Promise<ToolCallResult> => {
   if (r.deny !== undefined || r.isError || r.result === undefined || BESIDE.test(e.tool)) return r
   try {
     const { m, done } = await masker($, k, fixed)
-    const result = inRecord(r.result, m)
+    const theirs = k.theirs.get(e.tool_use_id ?? '')
+    const result = inRecord(r.result, BY_AGENT.test(e.tool) ? m : s => m(withhold(s, theirs)))
     await done()
-    return result === r.result ? r : { result, context: r.context } as ToolCallResult
+    if (result === r.result) return r
+    // the row is made from this record, so it holds this session's placeholders by now
+    if (e.tool_use_id) k.withheld.add(e.tool_use_id)
+    return { result, context: r.context } as ToolCallResult
   } catch (err) {
     if (isCarrying) throw err
     return r
@@ -1419,7 +1265,7 @@ export const register: Register = (on, options) => {
   const fromSettings = compile(settings.flatMap(line => lineFault(line) ? [] : [read(line)]), 'pattern from settings')
   const skipped = settings.flatMap((src, i) => lineFault(src) ? [`#${i + 1}`] : [])
   // note: the pane's answer to its last add, remove or forget
-  const kept: Kept = { rules: [], compiled: [], loose: [], warned: new Set(), note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), theirs: new Map(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
+  const kept: Kept = { rules: [], compiled: [], loose: [], warned: new Set(), note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), theirs: new Map(), withheld: new Set(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
   // The tamper guard is off while redact is being developed (it refuses the work on its own
   // files); the tests turn it on with this undeclared option. Default it back to on before release.
   const guarded = options.guard === true
@@ -1548,7 +1394,8 @@ export const register: Register = (on, options) => {
   on('prompt.attachment', async ($, e, next) => {
     const r = await next(e)
     if (typeof r.text !== 'string') return r
-    await envTouched($, kept, [], r.text) // an @apps/web/.env
+    const row = rowSource(kept, r.text)
+    if (row.source.prints) await envTouched($, kept, row.source, row.printed) // an @apps/web/.env
     const { m, done } = await masker($, kept, fromSettings)
     const text = m(withhold(r.text))
     await done()
@@ -1575,15 +1422,15 @@ export const register: Register = (on, options) => {
     const scrubbed = blocks(e.message.content, s => s.replace(REDACT_ARGS, '$1$2'))
     if (e.door === 'notice') return next(scrubbed === e.message.content ? e : { ...e, message: { ...e.message, content: scrubbed } })
     // a prompt that names an env file, or a ! command that prints one; a tool's answer had this at tool.call
-    if (e.origin.kind !== 'tool') { const texts = textsIn(scrubbed); await envTouched($, kept, [], texts.join('\n'), movesTo(texts)) }
+    if (e.origin.kind !== 'tool') { const row = rowSource(kept, textsIn(scrubbed).join('\n')); await envTouched($, kept, row.source, row.printed) }
     const { m, done } = await masker($, kept, fromSettings)
-    // Another session's vault in it, printed off the store. Not in what an agent or the model wrote:
-    // that was masked as it was read, and a placeholder of this session in it can be a JSON key.
-    const byAgent = e.door === 'delivery' || e.door === 'compaction' || (e.origin.kind === 'tool' && /^(?:Agent|Task|SendMessage)$/.test(e.origin.tool))
+    // Another session's vault in it, printed off the store. Not where a placeholder of this session
+    // can be a JSON key: in what an agent or the model wrote, and in a row made of a masked record.
     const ids = blockIds(scrubbed), theirs = ids.map(id => kept.theirs.get(id)).find(Boolean)
-    const content = blocks(scrubbed, byAgent ? m : s => m(withhold(s, theirs)))
+    const isMasked = e.door === 'delivery' || e.door === 'compaction' || (e.origin.kind === 'tool' && BY_AGENT.test(e.origin.tool)) || ids.some(id => kept.withheld.has(id))
+    const content = blocks(scrubbed, isMasked ? m : s => m(withhold(s, theirs)))
     await done()
-    for (const id of ids) kept.theirs.delete(id)
+    for (const id of ids) { kept.theirs.delete(id); kept.withheld.delete(id) }
     return next(content === e.message.content ? e : { ...e, message: { ...e.message, content } })
   }).catch(($, e, next) => {
     void failure($, kept, fromSettings, `a row (${e.door})`, next.error)
@@ -1625,15 +1472,14 @@ export const register: Register = (on, options) => {
     if (guarded && await tamper($, input, await place($, kept))) {
       return { deny: `this call would reach the redact plugin's own config (its rules file, its store of vaults, or its entries in a settings file), which decides what gets masked. Ask the user to make that change: they edit the file themselves, or use /redact show.` }
     }
-    if (e.tool_use_id && STORE_FILE.test(JSON.stringify(e))) {
-      if (kept.theirs.size > 20) kept.theirs.clear() // calls whose rows never came
-      kept.theirs.set(e.tool_use_id, await inStore($, await hold($, kept).catch(() => undefined)))
-    }
     const written: unknown = (e as any).command
-    // what the call prints of an env file is in the vault before its row and its record are masked
+    // what the call prints of an env file is in the vault, and what it prints of the store is known,
+    // before its record and its row are masked
     const answered = async (r: ToolCallResult) => {
-      const { tool: _tool, tool_use_id: _id, ...said } = input as any, texts = textsIn(said)
-      await envTouched($, kept, texts, r.deny ?? r.text ?? textsIn(r.result).join('\n'), movesTo(texts))
+      const { tool, tool_use_id: _id, ...given } = input as any, said = textsIn(given)
+      const printed = r.deny ?? r.text ?? textsIn(r.result).join('\n')
+      await envTouched($, kept, { said, command: SHELLS.includes(tool) ? given.command : undefined, prints: PRINTS.test(tool) }, printed)
+      if (e.tool_use_id) { const theirs = await storeRead($, kept, said.join('\n'), printed); if (theirs) kept.theirs.set(e.tool_use_id, theirs) }
       return recorded($, kept, fromSettings, e, r, !!h)
     }
     if (!h || !SHELLS.includes(e.tool) || typeof written !== 'string') return answered(await next(input))
