@@ -8,6 +8,8 @@ const PEM = ['-----BEGIN PRIVATE' + ' KEY-----', ...BODY, '-----END PRIVATE' + '
 const SLASHED = 'kJ8/sTq2+Lm9/Xw3Rt=='
 const QUOTED = 'Pa$$w0rd`x`"q7'
 const QUEUE_URL = 'amqp://app:Kd3%40Vn8Zb5@mq.internal:5672/'
+const PERCENT = 'Rf6/Ty3Gh8Bn1%'
+const PHRASE = 'my long secret 9x'
 
 export const ENV = `DB_PASSWORD=${PW}
 DATABASE_URL=${DB_URL}
@@ -15,6 +17,8 @@ SIGNING_KEY="${PEM.join('\\n')}\\n"
 QUOTED_PASSWORD='${QUOTED}'
 APP_KEY=base64:${SLASHED}
 QUEUE_URL=${QUEUE_URL}
+PERCENT_PASSWORD='${PERCENT}'
+PHRASE_PASSWORD='${PHRASE}'
 `
 
 // `raw` must not reach Claude. Where it still does, `gap` names what describes that: a Roadbook ticket or a file here.
@@ -44,6 +48,9 @@ export const SHAPES: Shape[] = [
   { name: 'as a private key in YAML that PyYAML writes', raw: BODY[1]!, text: `key: '${PEM.join('\n\n  ')}\n\n  '` },
   { name: 'with a part of it marked, as grep --color does', raw: PW.slice(6), text: `password is ${PW.slice(0, 3)}\u001b[01;31m\u001b[K${PW.slice(3, 6)}\u001b[m\u001b[K${PW.slice(6)}` },
   { name: 'with a %40 of its own, encoded once more', raw: 'Vn8Zb5', text: `GET /connect?url=${encodeURIComponent(QUEUE_URL)}` },
+  { name: 'with a % at its end, URL-encoded', raw: 'Ty3Gh8Bn1', text: `GET /login?password=${encodeURIComponent(PERCENT)}&x=1` },
+  { name: 'with a % at its end, in the URL of a database', raw: 'Ty3Gh8Bn1', text: `connecting to postgres://app:${encodeURIComponent(PERCENT)}@db.internal:5432/app` },
+  { name: 'with blanks, in a form within a URL', raw: 'secret%2B9x', text: `GET /sso?next=${encodeURIComponent(`/login?password=${PHRASE.replaceAll(' ', '+')}`)}` },
   { name: 'as a private key in JSON that PHP writes', raw: BODY[1]!, text: JSON.stringify({ key: PEM.join('\n') + '\n' }).replaceAll('/', '\\/') },
   { name: 'as the password of its URL alone', raw: URL_PW, text: `FATAL: password authentication failed, tried "${URL_PW}"` },
   { name: 'in the URL without its query', raw: URL_PW, text: `connecting to ${DB_URL.split('?')[0]}` },

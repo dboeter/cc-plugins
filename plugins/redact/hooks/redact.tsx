@@ -214,8 +214,8 @@ const bend = (s: string, src: (t: string) => string) => s.split(BENDS).map((t, i
 const unbend = (s: string) => s.replace(/'\\+''/g, "'").replace(/\\+u([0-9a-fA-F]{4})/g, (_, x) => String.fromCharCode(parseInt(x, 16))).replace(/\\+t/g, '\t').replace(/\\+/g, '')
 // a line break, or one written as `\n`
 const BREAK = /\r?\n|(?:\\r)?\\n/
-// a colour code, as it is or as JSON writes it
-const COLOR = '(?:\\x1b|\\\\{1,8}(?:u001[bB]|x1[bB]|033|e))\\[[\\d;]{0,60}[mK]'
+// a colour code, as it is, as JSON or a shell's trace writes it (`\\E[32m`), or as `cat -v` does
+const COLOR = '(?:\\x1b|\\^\\[|\\\\{1,8}(?:u001[bB]|x1[bB]|033|[eE]))\\[[\\d;]{0,60}[mK]'
 const CODES = new RegExp(COLOR, 'g')
 // Before the break, what a program puts there that quotes each line: the `\n` too, the quote and what
 // joins two strings (Node's `\n' +`, Python's `\n'`, a list's `",`). YAML has a blank line for one.
@@ -224,16 +224,18 @@ const LINE_GAP = `(?:${COLOR}){0,4}(?:\\\\{1,8}(?:r\\\\{1,8})?n)?["'\`]?[ \\t]{0
 const BENT_GAP = `${LINE_GAP}|(?:${COLOR}){0,4}\\\\{1,8}(?:r\\\\{1,8})?n(?:(?:[^\\\\\\n]|\\\\{1,8}t|${COLOR}){0,79}?(?:[^\\w\\\\\\n]|\\\\{1,8}t|${COLOR}))?`
 // Each character but a letter or a digit as it is, or percent-encoded in either case, once or more
 // (a URL in a URL): how much is encoded differs (`!`, `/` and `~` by some), and a form writes a blank
-// as `+`.
+// as `+`, which another URL has as `%2B`. The encoded form first, as a `%` is the start of its own.
 const URL_PLAIN = /([^A-Za-z0-9])/u
+const encoded = (t: string) => anyCase(encodeURIComponent(t).replace(/^[^%]$/, c => `%${c.charCodeAt(0).toString(16)}`)).replaceAll('%', '%(?:25){0,3}')
 const percent = (s: string, src: (t: string) => string) => s.split(URL_PLAIN).map((t, i) => {
   if (i % 2 === 0) return src(t)
-  try { return `(?:${escape(t)}|${anyCase(encodeURIComponent(t).replace(/^[^%]$/, c => `%${c.charCodeAt(0).toString(16)}`)).replaceAll('%', '%(?:25){0,3}')}${t === ' ' ? '|\\+' : ''})` } catch { return escape(t) } // a lone surrogate throws
+  try { return `(?:${encoded(t)}|${escape(t)}${t === ' ' ? `|\\+|${encoded('+')}` : ''})` } catch { return escape(t) } // a lone surrogate throws
 }).join('')
-// a text with all of that undone, the same for a value that holds a `%40` of its own and any way it is encoded again
+// A text with all of that undone, the same for a value that holds a `%40` of its own and any way it is encoded again. What is
+// no encoded character, as a `%` at the end, stays.
 const unpercent = (s: string) => {
   let was, now = s
-  try { do { was = now; now = decodeURIComponent(was) } while (now !== was && now.includes('%')) } catch {}
+  do { was = now; now = was.replace(/(?:%[0-9A-Fa-f]{2})+/g, x => { try { return decodeURIComponent(x) } catch { return x } }) } while (now !== was)
   return now.replace(/\+/g, ' ')
 }
 const knownOf = (h: Held) => {
@@ -338,7 +340,8 @@ const maskPlain = (s: string, h: Held, patterns: readonly Pattern[]) => {
   if (!holdsPh(ruled) && !h.byValue.size) return ruled
   const known = h.byValue.size ? knownOf(h) : null
   const placeholder = (p: string) => p.startsWith(ESC) || p in h.v.ph ? p : ESC + p.slice(OPEN.length)
-  const text = (t: string) => known ? t.replace(knownIn(known, t), m => knownPh(h, known, m) ?? m) : t
+  // what the pattern found is a held value in some spelling, so one it can't tell which it is gets a placeholder of its own
+  const text = (t: string) => known ? t.replace(knownIn(known, t), m => knownPh(h, known, m) ?? mint(h, m, 'SECRET', 'rule unknown')) : t
   return ruled.split(PH_SPLIT).map((part, i) => i % 2 ? placeholder(part) : text(part)).join('')
 }
 

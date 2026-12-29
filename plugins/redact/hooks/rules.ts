@@ -12,9 +12,9 @@ export type Rule = { name?: string; pattern: string; replacement: string; enable
 export const EXAMPLES: Rule[] = [
   // JS copy of ~/dotagents/scripts/git-hooks/lib/secret-content.ere's vendor shapes (plus hf_, ya29.).
   // Starts apart from letters and digits, so not in `disk-encryption-…`, or right after what ends in
-  // one but is no part of a word: a colour code, a JSON escape, a URL's `%3D`, mysql's `-p`.
+  // one but is no part of a word: a colour code, a JSON escape, a URL's `%3D` (`%253D` in another URL), mysql's `-p`.
   { name: 'Example: API keys and tokens (sk-, ghp_, AKIA, xoxb-, JWTs and more)',
-    pattern: /(?:(?<![A-Za-z0-9])|(?<=\x1b\[[\d;]{0,20}m|\\(?:[bfnrt]|u[\dA-Fa-f]{4})|%[\dA-Fa-f]{2}|(?<![\w-])-p))(?:sk-[\w-]{20,}|gh[pousr]_\w{36,}|github_pat_\w{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[abprs]-[\w-]{10,}|AIza[\w-]{35}|[sr]k_(?:live|test)_[0-9A-Za-z]{24,}|glpat-[\w-]{20,}|npm_[A-Za-z0-9]{36}|dckr_pat_[\w-]{20,}|SG\.[\w-]{20,}\.[\w-]{20,}|hf_[A-Za-z0-9]{30,}|ya29\.[\w-]{20,}|eyJ[\w-]{1,512}\.[\w-]+\.[\w-]+)/.source,
+    pattern: /(?:(?<![A-Za-z0-9])|(?<=\x1b\[[\d;]{0,20}m|\\(?:[bfnrt]|u[\dA-Fa-f]{4})|%(?:25){0,3}[\dA-Fa-f]{2}|(?<![\w-])-p))(?:sk-[\w-]{20,}|gh[pousr]_\w{36,}|github_pat_\w{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[abprs]-[\w-]{10,}|AIza[\w-]{35}|[sr]k_(?:live|test)_[0-9A-Za-z]{24,}|glpat-[\w-]{20,}|npm_[A-Za-z0-9]{36}|dckr_pat_[\w-]{20,}|SG\.[\w-]{20,}\.[\w-]{20,}|hf_[A-Za-z0-9]{30,}|ya29\.[\w-]{20,}|eyJ[\w-]{1,512}\.[\w-]+\.[\w-]+)/.source,
     replacement: 'API_KEY', enabled: false },
   // Starts where a run of address characters does, so a local part past 64 is left whole rather
   // than cut. Not `git@`, a git host's ssh user; a TLD of letters leaves `react@18.2.0` alone,

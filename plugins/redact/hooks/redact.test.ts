@@ -137,7 +137,8 @@ test('a held value is masked however much of it is percent-encoded, in either ca
     expect(restore(masked, h)).toBe(`?x=${s}&y=1`)
   }
   // as URLSearchParams writes it, a `~` encoded and a blank as `+`, with no `%` in the text too
-  for (const [value, s] of [['a~b c!d9*x', 'a%7Eb+c%21d9*x'], ['my long secret 9x', 'my+long+secret+9x'], ['p%40ssw0rd12x', 'p%2540ssw0rd12x'], ['p%40ss/w0rd12x', 'p%40ss%2Fw0rd12x'], ['p%40ss/w0rd12x', 'p%252540ss%252Fw0rd12x'], ['a/b=c9d8e7f6', 'a%252Fb%253Dc9d8e7f6']] as const) {
+  for (const [value, s] of [['a~b c!d9*x', 'a%7Eb+c%21d9*x'], ['my long secret 9x', 'my+long+secret+9x'], ['my long secret 9x', 'my%2Blong%2bsecret%252B9x'],
+    ['Zx9/Qw3Lm7Kp2%', 'Zx9%2FQw3Lm7Kp2%25'], ['Zx9/Qw3Lm7Kp2%', 'Zx9%252FQw3Lm7Kp2%2525'], ['Zx9/Qw3Lm7Kp2%', 'Zx9%2fQw3Lm7Kp2%'], ['Zx9/Qw3Lm7Kp2%25', 'Zx9%252FQw3Lm7Kp2%252525'], ['100%/Qw3Lm7Kp2%%', '100%25%2FQw3Lm7Kp2%25%25'], ['p%40ssw0rd12x', 'p%2540ssw0rd12x'], ['p%40ss/w0rd12x', 'p%40ss%2Fw0rd12x'], ['p%40ss/w0rd12x', 'p%252540ss%252Fw0rd12x'], ['a/b=c9d8e7f6', 'a%252Fb%253Dc9d8e7f6']] as const) {
     const w = fresh()
     mask(`PASS=${value};`, w, [pat('(?<=PASS=)[^;]+')])
     const masked = mask(`?x=${s}&y=1`, w, [])
