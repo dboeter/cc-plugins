@@ -88,7 +88,7 @@ A second shell reads the value again: in `ssh host "…"`, `bash -c "…"` or `e
 
 Auto mode has a model, its classifier, review a call. It reviews the call as Claude wrote it, with the placeholder, and refuses one a plugin changed since. A shell command with its placeholders in double quotes needs no change, so it runs without the classifier seeing the value and without a prompt. Auto mode asks you instead (or refuses, with nobody to ask) where:
 
-- the call is no shell command: a Write, an Edit, a WebFetch or an MCP call that carries a value and needs a review. redact looks for a value there the way it masks one, so a masked `dev` does not hold up a fetch from `developer.mozilla.org`
+- the call is no shell command: a Write, an Edit, a WebFetch or an MCP call that carries a value and needs a review. It asks for each one that redact filled a value in. In any other it looks for a value the way it masks one, your rules included, so a masked `dev` does not hold up a fetch from `developer.mozilla.org`
 - redact had to change the command: the quotes around a placeholder, or a spare variable
 
 ## Use

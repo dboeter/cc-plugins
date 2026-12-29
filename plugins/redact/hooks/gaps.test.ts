@@ -338,6 +338,29 @@ test('with a model in the vault, auto mode asks about an MCP call that names it'
   expect(await judged($, on, 'claude-opus-5-6', 'mcp__x__run', { model: 'claude-opus-5-6' })).toBe('ask')
 })
 
+// a rule can take a part of a longer run, where a short value, or one of digits or letters alone, is not looked for on its own
+for (const [name, pattern, whole, held] of [
+  ['a card number but for its last four digits', '\\b(?<v>\\d{12})\\d{4}\\b', '4111111111111111', '411111111111'], ["the README's rule that keeps a key's prefix", '(?<pre>\\bsk_(?:test|live)_)(?<v>[A-Za-z0-9]{16,})', 'sk_' + 'test_' + 'abcdefghijklmnopqrst', 'abcdefghijklmnopqrst'],
+] as const) test(`auto mode asks about a call with a value that a rule masks inside a longer one: ${name}`, async ($: any, on) => {
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('HELD')]: held } } }, { [RULES]: file([{ pattern, replacement: 'HELD' }]) })
+  on('tool.judge', () => ({ decision: 'allow' }) as any)
+  const asks = async (text: string) => (await $.tool.judge({ tool: 'mcp__x__post', input: { text }, tool_use_id: 't1' })).decision
+  expect([await asks(`note ${whole}`), await asks(`note x${held}`), await asks('nothing of it')]).toEqual(['ask', 'allow', 'allow'])
+  // one that the rule finds and this session never masked is Claude's own text
+  expect(await asks(`note ${whole.replaceAll('1', '2').replaceAll('abc', 'xyz')}`)).toBe('allow')
+})
+test('auto mode asks about a call that redact filled a value in, wherever it stands, and not about a shell command that holds a variable', async ($: any, on) => {
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('HELD')]: 'Pa5wd!xy' } } })
+  const said: string[] = []
+  on('env.set', () => ({ value: {} }) as any)
+  on('tool.judge', () => ({ decision: 'allow' }) as any)
+  on('tool.call', async (_: any, e: any) => { const { tool, tool_use_id, ...input } = e; said.push((await $.tool.judge({ tool, input, tool_use_id })).decision); return { result: {} } as any })
+  for (const [i, text] of [`x_${ph('HELD')}`, 'no value', `as text \${!REDACT_1:?HELD}`].entries()) await $.tool.call({ tool: 'mcp__x__post', text, tool_use_id: `t${i}` })
+  await $.tool.call({ tool: 'WebFetch', url: 'https://example.com/', prompt: `about ${ph('HELD')}`, tool_use_id: 't8' })
+  await $.tool.call({ tool: 'Bash', command: `echo "x_${ph('HELD')}"`, tool_use_id: 't9' })
+  expect(said).toEqual(['ask', 'allow', 'allow', 'allow', 'allow'])
+})
+
 const REPEATS = '(?:\\w+\\s?)+=\\s*(?<v>\\S+)'
 test('a rule that repeats a repeat misses behind a long sentence, where the regex engine gives up and reports no match', () => {
   expect(mask(`password = ${PW}`, fresh(), [pat(REPEATS)])).not.toContain(PW)

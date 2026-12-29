@@ -501,7 +501,7 @@ type Val = { text: string; label: string; ci: boolean; at: number }
 // The env files of the project that no call got to, by folder, with what an output would show of each, as last looked for
 type Waiting = { id: string; next: number; seen: Seen; dirs: Map<string, string[]> }
 type Kept = { rules: unknown[]; compiled: Pattern[]; loose: number[]; warned: Set<string>; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; isLate: boolean; done: Promise<void> }; bang?: string; again?: string[]; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; calls: Map<string, { source?: Source; isCarrying: boolean; at: number }>; preamble: Map<string, string>; plans: Map<string, string>; hosts: Set<string>; unread: Set<string>; isStuck?: boolean; start?: string; waiting?: Waiting; homes?: Promise<Homes>; others?: Others; withheld?: string; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; isLate: boolean; done: Promise<void> }; bang?: string; again?: string[]; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; calls: Map<string, { source?: Source; isCarrying: boolean; isFilled: boolean; at: number }>; preamble: Map<string, string>; plans: Map<string, string>; hosts: Set<string>; unread: Set<string>; isStuck?: boolean; start?: string; waiting?: Waiting; homes?: Promise<Homes>; others?: Others; withheld?: string; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -1098,6 +1098,14 @@ const cause = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], err
     const said = seen(mask(message, t, [...k.compiled, ...fixed]), t).replace(/\s+/g, ' ').slice(0, 200)
     return error.kind === 'timeout' ? `${what}: ${said}` : said
   } catch { return what }
+}
+// Whether masking would find a value of the vault in `v`, by a rule too: one can take a part of a longer run, where a short
+// value on its own is not looked for. On a copy of the vault, as nothing of it is kept.
+const wouldMask = (h: Held, patterns: readonly Pattern[], v: unknown) => {
+  const trial = trialOf(h)
+  let found = false
+  deep(v, s => { found ||= mask(s, trial, patterns).split(PH_SPLIT).some((p, i) => i % 2 === 1 && baseOf(p) in h.v.ph && !s.includes(p)); return s })
+  return found
 }
 const thrown = (err: unknown) => ({ kind: 'throw', message: String((err as Error)?.message ?? err) })
 const LOGGED = 'the debug log says why'
@@ -1839,10 +1847,11 @@ export const register: Register = (on, options) => {
     const file = h && e.tool === 'Edit' && holdsPh(e.old_string) ? await $.fs.read(at).then(t => String(t).replaceAll('\r\n', '\n'), () => '') : '', isStamped = file.search(STAMPED) >= 0
     // a question is only shown, so its values come back where the terminal alone shows it
     const isShown = !!h && e.tool === 'AskUserQuestion' && !await isTerminalOnly($)
+    let isFilled = false
     const field = (k: string, x: unknown) => {
       if (isShown || KEPT_FIELDS[e.tool]?.includes(k)) return x
       if (k === 'old_string' && typeof x === 'string' && (texts.length || isStamped)) { const old = keptIn(file, adopt(x, h!), h!); if (old !== undefined) return old }
-      return texts.includes(k) && typeof x === 'string' ? stamp(adopt(x, h!), h!) : deep(x, s => restore(s, h!, missing))
+      return texts.includes(k) && typeof x === 'string' ? stamp(adopt(x, h!), h!) : deep(x, s => { isFilled ||= [...s.matchAll(PH_OR_ESC)].some(m => !m[1]); return restore(s, h!, missing) })
     }
     const input = !h ? e : Object.fromEntries(Object.entries(e).map(([k, x]) => [k, field(k, x)])) as typeof e
     if (missing.size) {
@@ -1860,7 +1869,7 @@ export const register: Register = (on, options) => {
     const { tool, tool_use_id: id = '', agentId: _agent, ...given } = input as any, source = sourceOf(kept, tool, given)
     // the command can remove what it prints
     if (source) await envTouched($, kept, source)
-    kept.calls.set(id, { source, isCarrying: !!h, at: await $.clock.now().catch(() => 0) })
+    kept.calls.set(id, { source, isCarrying: !!h, isFilled, at: await $.clock.now().catch(() => 0) })
     let lent: string[] = []
     try {
       if (!h || !SHELLS.includes(tool) || typeof written !== 'string') return await next(input)
@@ -1908,10 +1917,13 @@ export const register: Register = (on, options) => {
   // where nobody can be asked). So does a command redact changed, which auto mode's server reviewed
   // as the model wrote it. Failing, it asks too.
   on('tool.judge', async ($, e, next) => {
+    await sync($, kept)
     const h = await hold($, kept)
     const hint = SHELLS.includes(e.tool) ? ' A placeholder in double quotes, not single quotes or a quoted heredoc, needs no approval of its own.' : ''
     if (kept.rewritten.has(e.tool_use_id)) return { decision: 'ask', reason: `redact: this command was changed so that the shell gets a masked value, after auto mode reviewed it.${hint}` }
-    return carries(h, e.input) ? { decision: 'ask', reason: `redact: this call carries a value it masks, so auto mode's classifier does not see it.${hint}` } : next(e)
+    // a call that redact filled a value in, wherever that stands in it, or that masking finds one in
+    const isFilled = !SHELLS.includes(e.tool) && !!kept.calls.get(e.tool_use_id)?.isFilled
+    return isFilled || wouldMask(h, [...kept.compiled, ...fromSettings], e.input) ? { decision: 'ask', reason: `redact: this call carries a value it masks, so auto mode's classifier does not see it.${hint}` } : next(e)
   }).catch(async ($, _e, next) => ({ decision: 'ask', reason: await failed($, kept, fromSettings, next.error, why => `redact: checking this call for masked values failed (${why}).`) }))
 
   // An "always allow" that would write a masked value to a settings file, as for a WebFetch from a
