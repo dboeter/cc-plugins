@@ -168,7 +168,7 @@ const wordsIn = (s: string) => (s.match(WORD) ?? []).map(w => w.replace(/'([^']*
 export const envPathsIn = (s: string, depth = 0): string[] => {
   if (!MAY_NAME.test(s)) return []
   const found = new Set<string>()
-  const take = (p: string) => { const path = p.replace(/[.,!?*]+$/, ''); if (path.length < 500 && isEnvPath(path)) found.add(path) }
+  const take = (p: string) => { const path = p.replace(/^-{0,2}[\w.-]+=/, '').replace(/[.,!?*]+$/, ''); if (path.length < 500 && isEnvPath(path)) found.add(path) }
   // with blanks in it, only one that starts as a path does
   if (!s.includes('\n') && (!/\s/.test(s) || /^(?:[\\/~.]|[A-Za-z]:)/.test(s))) take(s)
   for (const w of wordsIn(s)) {

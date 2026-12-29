@@ -18,7 +18,7 @@ const VALUES = ['W0rd-9x', "it's-4Secret", 'Pa$$w0rd9x', 'ab$HOME-12cd', 'ab"cd-
 const WORD = '.WORD.', BEHIND = '$.BEHIND.'
 const typed = (cmd, p) => cmd.split(p).reduce((a, b) => a + (/\\*$/.exec(a)[0].length % 2 ? BEHIND : WORD) + b)
 const swapped = (out, v) => out.replaceAll(BEHIND, () => v).replaceAll(WORD, () => v)
-const WORDS = ['a', 'b1', '-x', '=', 'k:', '#', 'a#b', '', ' ', '\\ ', '\\$', '\\\\', '\\"', "\\'", '\\\n', '$', '$$', '$x', '${x}', '${x:-"d e"}', "${x:-'d'}", '${x:-${HOME}}', '${HOME//\\//_}', "${x:-it's}", '$((1+2))', '{a,b}', '~', '%s', '\t', '!']
+const WORDS = ['a', 'b1', '-x', '=', 'k:', '#', 'a#b', '', ' ', '\\ ', '\\$', '\\\\', '\\"', "\\'", '\\\n', '$', '$$', '$x', '${x}', '${x:-"d e"}', "${x:-'d'}", '${x:-${HOME}}', '${HOME//\\//_}', "${x:-it's}", '$((1+2))', '$((1 << 4))', '\\', '{a,b}', '~', '%s', '\t', '!']
 
 // a linear congruential generator, so a seed gives the same commands every time
 const maker = seed => {
@@ -46,6 +46,10 @@ const maker = seed => {
       () => { const end = pick(["'E'", '"E"', '\\E', 'E', 'E']), dash = pick(['', '-']); return `; cat <<${dash}${end}\n${pick(['', '\t'])}${upTo(3) ? some(p, 3) : `a $(echo ${part(p, 3)}) b`}\n${dash && upTo(2) ? '\t' : ''}E\necho ` },
       () => ` ${word()} `,
       () => whole ? `"\`echo ${part(p, 3)}\`"` : `\`echo ${part(p, 3)}\``,
+      // as the word of another expansion, which bash uses or leaves out
+      () => { const of = pick([p, `a${p}`, `${p}b`, `"${p}"`, `"${some(p, 2).replaceAll('"', '')}"`, `\${y:-${p}}`, `"$(echo ${part(p, 3)})"`]), use = `\${${pick(['x:-', 'x-', whole ? 'x:-' : 'y:=', 'HOME:+', 'HOME:-'])}${of}}`; return upTo(2) ? `"${use}"` : use },
+      () => `; case ${pick(['a', p, `"${p}"`])} in ${pick(['', '('])}${pick(['b', "b|'a) c'", p, `"${p}"`, 'a'])}) echo ${part(p, depth + 1)}${pick([';;', ' ;;', '\n;;'])} ${pick(['*', '(*', 'a|b1'])}) echo ${part(p, depth + 1)}${pick(['', ';;', '\n'])}\n esac; echo `,
+      () => `; if ((1 << 2 > 3)); then echo ${part(p, depth + 1)}; fi; echo `,
     ]
     return kinds[upTo(depth > 2 ? 6 : kinds.length)]()
   }
@@ -76,8 +80,8 @@ export async function fuzz({ plugin, seed, count }) {
     const p = i % 4 === 3 ? ESC : PH, v = VALUES[i % VALUES.length], cmd = make(p, /[\s*?[\]]/.test(v))
     // a break put in the middle of a placeholder leaves another expansion of its variable
     if (!cmd.includes(p) || cmd.replaceAll(p, '').includes('REDACT_7')) continue
-    // bash 5.3 splits what a substitution prints otherwise with a bare `$` right after it, as the plain word has it
-    if (/[)`]\$+\{!?REDACT/.test(cmd)) continue
+    // bash 5.3 splits what a substitution prints otherwise with a bare `$` after it in the same word, as the plain word has it
+    if (/[)`]\S*\$\$+\{!?REDACT/.test(cmd)) continue
     if (p === ESC) {
       const text = asText(cmd)
       if (text === undefined) continue

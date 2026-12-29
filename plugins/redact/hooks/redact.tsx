@@ -1484,7 +1484,7 @@ export const register: Register = (on, options) => {
     }
     if (!h || !SHELLS.includes(e.tool) || typeof written !== 'string') return answered(await next(input))
     const { tool, tool_use_id: id, agentId: _agent, ...given } = input as any
-    const run = await lend($, kept.vars, h.v.ph, written, command => $.tool.check({ tool, input: { ...given, command } } as any).catch(() => undefined))
+    const run = await lend($, kept.vars, h.v, written, command => $.tool.check({ tool, input: { ...given, command } } as any).catch(() => undefined))
     try {
       if (run.deny !== undefined) return { deny: run.deny }
       if (run.command !== written) kept.rewritten.add(id)

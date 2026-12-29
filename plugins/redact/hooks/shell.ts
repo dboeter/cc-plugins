@@ -7,59 +7,108 @@ import { SPARES, VARS, setSpare, setVar } from './vars'
 
 // Where bash reads a placeholder: `sh` bare in a command, `dq` in double quotes, `doc` in a heredoc it expands, `sq` in
 // single quotes, `ansi` in $'…', `raw` in a heredoc with a quoted delimiter, `rem` in a comment. `slash`: a backslash
-// right before it keeps bash from expanding it. `lone`: a `$` right before it, which bash would pair with the
-// placeholder's own. `tick`: inside backticks, where a backslash means something else. `docs`: the heredocs around it.
+// right before it keeps bash from expanding it. `lone`: a `$` right before it, or before that backslash, which bash would
+// pair with the placeholder's own. `tick`: inside backticks, where a backslash means something else. `nest`: within another
+// expansion, `word` where a plain value reads as itself (`${x:-…}`, arithmetic), `part` where it may not (a pattern).
+// `docs`: the heredocs around it.
 type How = 'sh' | 'dq' | 'doc' | 'sq' | 'ansi' | 'raw' | 'rem'
 type Doc = { word: [from: number, to: number]; from: number; to: number; end: string; tabs: boolean; quoted: boolean }
-type Spot = { at: number; to: number; esc: boolean; how: How; slash: boolean; lone: boolean; tick: boolean; docs: Doc[] }
+type Spot = { at: number; to: number; esc: boolean; how: How; slash: boolean; lone: boolean; tick: boolean; nest: '' | 'word' | 'part'; docs: Doc[] }
+
+// a line that ends in a backslash of its own, not in an escaped one: bash joins it with the next
+const JOINED = /(?<!\\)(?:\\\\)*\\$/
+// the words that open and close a `case`, each a whole word
+const KEYWORD = /(?:case|in|esac)(?=[ \t\n;&|()<>]|$)/y
+// `x:-` and its kin at the start of a ${ }: what follows is a word, not a pattern or an index
+const WORD_OP = /\w+(?:\[[\w@*]+\])?:?[-=+?]/y
+// $'…' of plain characters and escapes
+const ANSI = /\$'(?:[^'"`\\{}$]|\\[^'"`{}$\n])*'/y
+// The last opening bracket of arithmetic, `[[`, an array (`x[0]=1`, `x=(1)`) or an extended glob (`+(a|b)`). There bash
+// expands within single quotes, takes a # into a word, or reads on past an error, so no quotes around text hold.
+const ODD = /(?<=\((?:\\\n)*|[=?*+@!])\(|(?<=[\w$[])\[/y
 
 // How bash reads the placeholders of a command, live and escaped ones, in order. Undefined where it can't tell: this is no
-// bash parser, and `case`, a quote left open, a placeholder within another ${ }, a backslash within backticks, a word split
-// over two lines by a backslash, and a line ending in a backslash in a heredoc are past it.
+// bash parser, and a backslash within backticks, single quotes within ${ } around more than plain characters, a quote or
+// heredoc left open, and operators within an array are past it. So is ODD in a command that holds an escaped one, whose
+// text has to stay text.
 const CANNOT = new Error('the command is past what redact reads')
 const unsure = (): never => { throw CANNOT }
 const spots = (cmd: string): Spot[] | undefined => {
-  const out: Spot[] = []
-  let tick = false
+  const out: Spot[] = [], isText = cmd.includes(ESC)
+  let tick = false, nest: Spot['nest'] = ''
+  const at = (re: RegExp, i: number) => { re.lastIndex = i; return re.test(cmd) }
   // the length of the placeholder at i, 0 when none is there
-  const phAt = (i: number) => PH_START.exec(cmd.slice(i, i + 300))?.[0].length ?? 0
-  const put = (at: number, how: How, more: Partial<Spot> = {}) => {
-    const to = at + phAt(at)
-    out.push({ at, to, esc: cmd.startsWith(ESC, at), how, slash: false, lone: false, tick, docs: [], ...more })
+  const phAt = (i: number) => cmd[i] === '$' ? PH_START.exec(cmd.slice(i))?.[0].length ?? 0 : 0
+  const put = (i: number, how: How, more: Partial<Spot> = {}) => {
+    const to = i + phAt(i), esc = cmd.startsWith(ESC, i)
+    if (esc && nest) unsure()
+    out.push({ at: i, to, esc, how, slash: false, lone: false, tick, nest, docs: [], ...more })
     return to - 1
   }
   // every placeholder of a stretch bash takes as it is
   const plain = (from: number, to: number, how: How) => {
     for (const m of cmd.slice(from, to).matchAll(PH_OR_ESC)) {
-      const at = from + m.index
-      put(at, how, { slash: how === 'ansi' && /(?<!\\)(?:\\\\)*\\$/.test(cmd.slice(from, at)) })
+      const i = from + m.index
+      put(i, how, { slash: how === 'ansi' && JOINED.test(cmd.slice(from, i)) })
     }
   }
   // Each of these reads from i and gives the index of the last character it took.
   const slash = (i: number, how: How) => phAt(i + 1) ? put(i + 1, how, { slash: true }) : i + 1
   const dollar = (i: number, end: number, how: How): number => {
     if (phAt(i)) return put(i, how)
-    if (cmd[i + 1] === '$') return phAt(i + 1) ? put(i + 1, how, { lone: true }) : i + 1
-    if (cmd[i + 1] === '(') return code(i + 2, end, ')')
-    if (cmd[i + 1] === '{') return braces(i + 2, end)
+    const c = cmd[i + 1]
+    if (c === '$') return phAt(i + 1) ? put(i + 1, how, { lone: true }) : i + 1
+    if (c === '\\' && phAt(i + 2)) return put(i + 2, how, { slash: true, lone: true })
+    // joined with the next line, it could open anything
+    if (c === '\\' && cmd[i + 2] === '\n' && !/[ \t\n]/.test(cmd[i + 3] ?? '\n')) unsure()
+    if (c === '(') return cmd[i + 2] === '(' ? math(i + 1, end) : code(i + 2, end, ')')
+    if (c === '{') return braces(i + 2, end, how)
     return i
   }
-  // Another expansion, `${x:-"y"}`: what quotes mean in it depends on what is around it, so it is passed over whole, and only
+  // Another expansion, `${x:-"y"}`. What single quotes mean in it depends on what is around it, so they are passed over only
   // where it ends in the same place either way.
-  const braces = (i: number, end: number): number => {
+  const braces = (i: number, end: number, how: How): number => {
+    const was = nest
+    nest = was !== 'part' && at(WORD_OP, i) ? 'word' : 'part'
     for (; i < end; i++) {
       const c = cmd[i]!
-      if (c === '}') return i
-      if (c === '\\') i++
-      else if (c === '$' && cmd[i + 1] === '{') { if (phAt(i)) unsure(); i = braces(i + 2, end) }
-      else if (c === '`' || (c === '$' && /[('$]/.test(cmd[i + 1] ?? ''))) unsure()
-      else if (c === "'" || c === '"') {
-        const to = cmd.indexOf(c, i + 1)
-        if (to < 0 || to >= end || /['"`\\{}$]/.test(cmd.slice(i + 1, to))) unsure()
+      if (c === '}') { nest = was; return i }
+      if (c === '\\') i = slash(i, how)
+      else if (c === '`') i = ticks(i, end)
+      else if (c === '"') i = quoted(i + 1, end)
+      else if (c === '$' && cmd[i + 1] === "'") { if (!at(ANSI, i)) unsure(); i = ANSI.lastIndex - 1 }
+      else if (c === '$') i = dollar(i, end, how)
+      else if (c === "'") {
+        const to = cmd.indexOf("'", i + 1)
+        if (to < 0 || to >= end || /["`\\{}$]/.test(cmd.slice(i + 1, to))) unsure()
         i = to
       }
     }
     return unsure()
+  }
+  // `((…))` from its first bracket on: arithmetic where the brackets pair up like that, with no comment or heredoc in it and
+  // what stands in it read as in double quotes. Else it is commands in brackets, though bash may still take it for
+  // arithmetic, so no placeholder can be in those.
+  const math = (i: number, end: number): number => {
+    if (isText) unsure()
+    let to = -1
+    for (let j = i, deep = 0; j < end; j++) {
+      const c = cmd[j]!
+      if (c === '(') deep++
+      else if (c === ')') { if (--deep === 1) { if (cmd[j + 1] === ')') to = j + 1; break } }
+      else if (c === '$') { const n = phAt(j) || /^\$\{\w+\}/.exec(cmd.slice(j, j + 80))?.[0].length; if (n) j += n - 1; else if (/[({'"$]/.test(cmd[j + 1] ?? '')) break }
+      else if (/['"\\`]/.test(c)) break
+    }
+    if (to < 0) {
+      const had = out.length, last = code(i + 1, end, ')')
+      if (cmd[last - 1] === ')' && out.length > had) unsure()
+      return last
+    }
+    const was = nest
+    nest = was || 'word'
+    plain(i, to, 'dq')
+    nest = was
+    return to
   }
   // bash takes the text up to the next backtick first, whatever quotes stand in it
   const ticks = (i: number, end: number) => {
@@ -70,17 +119,11 @@ const spots = (cmd: string): Spot[] | undefined => {
     tick = false
     return to
   }
-  // a backslash at the end of a line: bash drops both and joins the lines
-  const joins = (i: number, isFresh: boolean) => {
-    // past a blank nothing joins, else a #, << or $( might
-    if (!isFresh && !/[ \t\n]/.test(cmd[i + 2] ?? '\n')) unsure()
-    return i + 1
-  }
   const quoted = (i: number, end: number): number => {
     for (; i < end; i++) {
       const c = cmd[i]!
       if (c === '"') return i
-      if (c === '\\') i = cmd[i + 1] === '\n' ? joins(i, /[ \t\n;&|(]/.test(cmd[i - 1]!)) : slash(i, 'dq')
+      if (c === '\\') i = slash(i, 'dq')
       else if (c === '`') i = ticks(i, end)
       else if (c === '$') i = dollar(i, end, 'dq')
     }
@@ -89,9 +132,10 @@ const spots = (cmd: string): Spot[] | undefined => {
   // a heredoc's body, from the line start at i, and the line that ends it: the index of the line end after that
   const body = (i: number, end: number, d: Doc): number => {
     d.from = i
+    const lineEnd = (from: number) => { const nl = cmd.indexOf('\n', from); return nl < 0 || nl > end ? end : nl }
     for (let from = i; from <= end;) {
-      const nl = cmd.indexOf('\n', from), to = nl < 0 || nl > end ? end : nl
-      const line = cmd.slice(from, to)
+      let to = lineEnd(from), part = cmd.slice(from, to), line = part
+      while (!d.quoted && to < end && JOINED.test(part)) { const next = lineEnd(to + 1); part = cmd.slice(to + 1, next); line = line.slice(0, -1) + part; to = next }
       if ((d.tabs ? line.replace(/^\t+/, '') : line) === d.end) {
         d.to = from
         if (d.quoted) plain(i, from, 'raw')
@@ -104,26 +148,35 @@ const spots = (cmd: string): Spot[] | undefined => {
         for (const s of out) if (s.at >= i) s.docs.push(d)
         return to
       }
-      // bash joins such a line with the next, which then can't be the delimiter
-      if (!d.quoted && /(?<!\\)(?:\\\\)*\\$/.test(line)) unsure()
       from = to + 1
     }
     return unsure()
   }
-  // Commands, up to `close` or the end.
-  const code = (start: number, end: number, close?: ')'): number => {
+  // Commands, up to `close` or the end. `isList`: an array's words, among which an operator is an error bash reads on past.
+  const code = (start: number, end: number, close?: ')', isList = false): number => {
+    const was = nest
+    nest = ''
     // where the last escaped character stands: an escaped blank or `;` ends no word
     let lit = -1
     // whether a word would start at i; only bash's own blanks count, not a \r
     const fresh = (i: number) => i === start || (lit !== i - 1 && /[ \t\n;&|(]/.test(cmd[i - 1]!))
+    // whether bash looks for a keyword at i: a command starts there
+    const isFirst = (i: number) => /(?:^|[;&|(){\n]|(?:^|[\s;&|(){}])(?:then|do|else|elif|if|while|until|!|time))$/.test(cmd.slice(start, i).replace(/(?:[ \t]|\\\n)+$/, ''))
     let docs: Doc[] = []
+    // the `case`s open here: what each waits for, its `in`, the `)` of a pattern or the `;;` or `esac` after a list, from `at` on
+    const cases: { waits: 'in' | ')' | ';;'; at: number }[] = []
     let i = start
     for (; i < end; i++) {
-      const c = cmd[i]!
-      if (c === '\\') {
-        if (cmd[i + 1] === '\n') i = joins(i, fresh(i))
-        else { lit = i + 1; i = slash(i, 'sh') }
-      } else if (c === '`') i = ticks(i, end)
+      const c = cmd[i]!, open = cases.at(-1)
+      if (isText && at(ODD, i)) unsure()
+      if (c === '\\' && cmd[i + 1] === '\n') {
+        // bash drops both and joins the lines: past a blank that changes nothing, else both sides must be plain
+        const isNew = fresh(i), after = cmd[i + 2] ?? '\n', word = /[a-z]*$/.exec(cmd.slice(Math.max(start, i - 4), i))![0] + /^[a-z]*/.exec(cmd.slice(i + 2, i + 6))![0]
+        if (isNew ? cmd[i - 1] === '(' && after === '(' : !/[ \t\n]/.test(after) && (!/[\w./:@%+=,"'}-]/.test(cmd[i - 1]!) || !/[\w./:@%+=,"'$-]/.test(after) || /^(?:case|in|esac)$/.test(word))) unsure()
+        i++
+        if (!isNew) lit = i
+      } else if (c === '\\') { lit = i + 1; i = slash(i, 'sh') }
+      else if (c === '`') i = ticks(i, end)
       else if (c === '"') i = quoted(i + 1, end)
       else if (c === "'" || (c === '$' && cmd[i + 1] === "'")) {
         const ansi = c === '$'
@@ -134,10 +187,28 @@ const spots = (cmd: string): Spot[] | undefined => {
         plain(from, j, ansi ? 'ansi' : 'sq')
         i = j
       } else if (c === '$') i = dollar(i, end, 'sh')
-      else if (c === '(') i = code(i + 1, end, ')')
-      else if (c === ')') { if (!close || docs.length) unsure(); return i }
-      else if (c === 'c' && /^case\b/.test(cmd.slice(i, i + 5)) && !/\w/.test(cmd[i - 1] ?? '')) unsure()
-      else if (c === '#' && cmd[i - 1] === ')') unsure() // a comment after ( ), part of the word after $( )
+      else if (isList && /[;&|<>(]/.test(c)) unsure()
+      else if (c === '(') {
+        // the bracket a pattern may open with
+        if (open?.waits === ')' && !cmd.slice(open.at, i).trim()) continue
+        i = cmd[i + 1] === '(' ? math(i, end) : code(i + 1, end, ')', cmd[i - 1] === '=')
+      } else if (c === ')') {
+        if (open?.waits === ')') { open.waits = ';;'; continue }
+        if (!close || docs.length || open) unsure()
+        nest = was
+        return i
+      } else if (c === ';' && open?.waits === ';;' && /[;&]/.test(cmd[i + 1] ?? '')) {
+        i += cmd.startsWith(';;&', i) ? 2 : 1
+        open.waits = ')'; open.at = i + 1
+      } else if (/[cei]/.test(c) && (i === start || (lit !== i - 1 && /[ \t\n;&|()]/.test(cmd[i - 1]!))) && at(KEYWORD, i)) {
+        const word = cmd.slice(i, KEYWORD.lastIndex)
+        if (word === 'case') {
+          if (isFirst(i)) cases.push({ waits: 'in', at: i + 4 })
+          else if (/\besac\b/.test(cmd.slice(i, end))) unsure()
+        } else if (word === 'in' && open?.waits === 'in' && cmd.slice(open.at, i).trim()) { open.waits = ')'; open.at = i + 2 }
+        else if (word === 'esac' && open && open.waits !== 'in' && (open.waits === ')' || isFirst(i))) cases.pop()
+        i += word.length - 1
+      } else if (c === '#' && /[)|(]/.test(cmd[i - 1] ?? '')) unsure() // a comment after ( ), part of the word after $( ) or in a pattern
       else if (c === '#' && fresh(i)) {
         const nl = cmd.indexOf('\n', i), to = nl < 0 || nl > end ? end : nl
         plain(i, to, 'rem')
@@ -149,11 +220,12 @@ const spots = (cmd: string): Spot[] | undefined => {
         i += m[0].length - 1
       } else if (c === '\n' && docs.length) {
         // that line end is read again, as a plain one
-        i = docs.reduce((at, d) => body(at + 1, end, d), i) - 1
+        i = docs.reduce((from, d) => body(from + 1, end, d), i) - 1
         docs = []
       }
     }
-    if (close || docs.length) unsure()
+    if (close || docs.length || cases.length) unsure()
+    nest = was
     return i
   }
   try { code(0, cmd.length) } catch (e) { if (e === CANNOT) return undefined; throw e }
@@ -168,6 +240,8 @@ const INERT = /^[\w./:@%+-][\w./:@%+=-]*$/
 const ends = (v: string, d: Doc) => v.split('\n').some(l => l.replace(/^\t+/, '') === d.end) || (d.tabs && v.includes('\t'))
 // the variable whose name bash would read on into a word typed right after it, as `$x` in `a$x`
 const nameBefore = (s: string) => /(?<![\\$])(?:\\\\)*(?:\$\$)*\$([A-Za-z_]\w*)$/.exec(s)?.[1]
+// a text with each line that ends in a backslash joined with the next
+const joined = (s: string) => s.replace(/(?<!\\)((?:\\\\)*)\\\n/g, '$1')
 const word = (v: string) => !v.includes("'") ? `'${v}'` : !LIVE.test(v) ? `"${v}"` : `'${v.replaceAll("'", "'\\''")}'`
 
 // A command with each escaped placeholder as the text it stands for, quoted so bash prints it, and each live one as `live`
@@ -193,7 +267,7 @@ const render = (cmd: string, all: Spot[], live: Live): string | undefined => {
       if (!got) return undefined
       put = (s.slash && s.how === 'ansi' ? '\\\\' : '') + got.text; from = got.from ?? from; to = got.to ?? to
     }
-    if (s.lone) { from--; put = `\\$${put}` }
+    if (s.lone && !(s.esc && s.slash)) { from--; put = `\\$${put}` }
     if (s.tick && put !== p && /[\\`]/.test(put)) return undefined
     edits.push({ from, to, text: put })
   }
@@ -237,23 +311,26 @@ export const filledIn = (cmd: string, held: (p: string) => string | undefined): 
     if (s.how === 'raw') return { text: v }
     if (s.how === 'sq') return { text: v.replaceAll("'", "'\\''") }
     if (s.how === 'ansi') return { text: v.replace(/[\\']/g, '\\$&') }
-    const name = nameBefore(before)
+    const near = before.slice(-500), name = nameBefore(near)
+    if (name !== nameBefore(joined(near))) return undefined
+    if (s.nest) return s.nest === 'word' && INERT.test(v) && !name && !near.endsWith('~') ? { text: v } : undefined
     if (s.how === 'doc') {
       const text = v.replace(/[$`\\]/g, '\\$&')
       return name ? { text: `{${name}}${text}`, from: before.length - name.length } : { text }
     }
-    if (s.how === 'sh') return { text: INERT.test(v) && !name && !/~$|\{\S*$/.test(before) ? v : word(v) }
+    if (s.how === 'sh') return { text: INERT.test(v) && !name && !/~$|\{\S*$/.test(near) ? v : word(v) }
     if (!LIVE.test(v) && !name) return { text: v }
     return { text: v.includes("'") ? `${name ? '""' : ''}${v.replace(/[$`"\\]/g, '\\$&')}` : `"'${v}'"` }
   })
 }
-// A command redact can't read, its values typed in as they are: only where each reads as itself in any place.
+// A command redact can't read, its values typed in as they are: only where each reads as itself in any place. In a brace
+// expansion (`{a,b}`) it may not, nor in a ${ } but as its word.
 export const typedIn = (cmd: string, held: (p: string) => string | undefined): string | undefined => {
   if (spots(cmd) || cmd.includes(ESC)) return undefined
   let isInert = true
   const out = cmd.replace(PLAIN_PH, (p, _n, _label, at: number) => {
-    const v = held(p) ?? ''
-    isInert &&= INERT.test(v) && !/[$~\\]$|\$\w+$|\{\S*$/.test(cmd.slice(0, at))
+    const v = held(p) ?? '', near = joined(cmd.slice(Math.max(0, at - 500), at))
+    isInert &&= INERT.test(v) && !/[$~\\]$|\$\w+$|(?<!\$)\{\S*$|\$\{(?!\w+:?[-=+?])[^}]*$/.test(near)
     return v
   })
   return isInert ? out : undefined
@@ -285,24 +362,30 @@ async function take($: EngineInterface, vars: Vars, name: string, value: string,
   lent.push(name)
   return !await vars.out.get(name)!.set.then(r => r.deny, () => 'failed')
 }
-// A placeholder the model shortened to a plain variable, `$REDACT_n` or `${REDACT_n}`.
-const SHORT = /\$(?:REDACT_(\d+)(?!\w)|\{REDACT_(\d+)(?!\w|:\?[A-Z]))/g
+// A placeholder the model shortened to a plain variable, `$REDACT_n` or `${REDACT_n}`, its letters kept.
+const SHORT = /\$(?:REDACT_(\d+[a-z]*)(?!\w)|\{[#!]?REDACT_(\d+[a-z]*)(?!\w|:\?[A-Z][A-Z0-9_]*\}))/g
 
 // Gives a command its values, and says which command to run. Its values go in the environment where they can, so nothing
 // that reads the command, a permission request or a saved rule, sees one, and where it was written so that bash expands
 // each placeholder it runs as the model wrote it: auto mode's server reviewed that text. `Bash(curl:*)` does not match a
 // command that holds a variable, though, so where the permission rules allow the command only with its values typed in, it
 // runs like that. `check` asks those rules. `isHeld`: a rule asks about the command as it will run, which the one with
-// variables may hide.
+// variables may hide. A shortened placeholder whose variable would be empty, or hold another value, refuses the command.
 type Check = (command: string) => Promise<{ decision?: string; rule?: string } | undefined>
 type Lent = { lent: string[] } & ({ command: string; isHeld?: boolean; deny?: undefined } | { deny: string })
-export async function lend($: EngineInterface, vars: Vars, ph: Record<string, string>, cmd: string, check: Check): Promise<Lent> {
-  const lent: string[] = [], held = (p: string): string | undefined => ph[p]
+export async function lend($: EngineInterface, vars: Vars, vault: { n: number; ph: Record<string, string> }, cmd: string, check: Check): Promise<Lent> {
+  const lent: string[] = [], held = (p: string): string | undefined => vault.ph[p]
   const live = [...new Set(cmd.match(PLAIN_PH) ?? [])]
-  for (const n of new Set([...cmd.matchAll(SHORT)].map(m => m[1] ?? m[2]!))) {
-    const value = held(Object.keys(ph).find(p => baseOf(p) === p && numberOf(p) === Number(n)) ?? ''), now = vars.out.get(n)
-    if (value !== undefined && Number(n) <= VARS && (!now || now.value === value)) await take($, vars, n, value, lent)
+  const short = new Set([...cmd.matchAll(SHORT)].map(m => m[1] ?? m[2]!)), unset: string[] = []
+  const plain = new Map(short.size ? Object.entries(vault.ph).filter(([p]) => baseOf(p) === p).map(([p, v]) => [`${numberOf(p)}`, v]) : [])
+  for (const name of short) {
+    const n = parseInt(name, 10), now = vars.out.get(`${n}`), value = plain.get(name)
+    if (n > vault.n && !now) continue // a name of the command's own: no value had this number
+    // no value to give (another spelling, one forgotten or left behind by a fork), or another under the number: a /clear
+    // while a call of the session before still runs
+    if (value === undefined || n > VARS || (now && now.value !== value) || !await take($, vars, name, value, lent)) unset.push(`$REDACT_${name}`)
   }
+  if (unset.length) return { lent, deny: `redact can't set ${unset.join(', ')} for this command, so it would run with nothing there, or with another value. Write the placeholder in full, exactly as it appears in the conversation: then the command gets its value.` }
   if (!live.length) {
     const command = cmd.includes(ESC) ? asText(cmd) : cmd
     return command === undefined ? { lent, deny: UNSURE_TEXT } : { lent, command }
@@ -341,11 +424,10 @@ export async function lend($: EngineInterface, vars: Vars, ph: Record<string, st
     // where nothing may set a variable, the value stands in the command, and in the question about it
     return typed !== undefined ? { lent, command: typed } : { lent, deny: 'redact could not set the variables this command takes its values from.' }
   }
-  return canType ? { lent, command: typed! } : { lent, deny: UNSURE }
+  return canType ? { lent, command: typed! } : { lent, deny: cmd.includes(ESC) ? UNSURE_TEXT : UNSURE }
 }
-const WHERE = 'without backticks around a backslash, `case`, a word split over two lines by a backslash or a placeholder within another ${ } in the command'
-const UNSURE = `redact can't tell how the shell reads the placeholder in this command, so the real value could run as code or show in a permission request. Put the placeholder in double quotes, ${WHERE}.`
-const UNSURE_TEXT = `redact can't tell how the shell reads the escaped placeholder in this command, so it could print a real value instead of the text. Put the escaped placeholder in single quotes or a heredoc with a quoted delimiter, ${WHERE}, or write the text to a file with the Write tool.`
+const UNSURE = `redact can't tell how the shell reads the placeholder in this command, so the real value could run as code or show in a permission request. Put the placeholder in double quotes, and leave out what redact can't read: a backslash within backticks, single quotes within \${ }, or a quote or heredoc that isn't closed.`
+const UNSURE_TEXT = `redact can't tell how the shell reads the escaped placeholder in this command, so it could print a real value instead of the text. Put the escaped placeholder in single quotes or a heredoc with a quoted delimiter, without \`[[ ]]\`, arithmetic, an array, an extended glob, a backslash within backticks or a quote that isn't closed in the command, or write the text to a file with the Write tool.`
 
 // The names whose variable could not be unset are returned, for the person to be told.
 export async function giveBack($: EngineInterface, vars: Vars, lent: readonly string[]): Promise<string[]> {
@@ -355,7 +437,8 @@ export async function giveBack($: EngineInterface, vars: Vars, lent: readonly st
     if (!v || --v.uses) continue
     vars.out.delete(name)
     const not = await putVar($, vars, name, undefined).then(r => r.deny, () => 'failed')
-    if (not) stuck.push(name)
+    // one that was refused its value holds none to read
+    if (not && !await v.set.then(r => r.deny, () => 'failed')) stuck.push(name)
   }
   return stuck
 }
