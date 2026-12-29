@@ -1302,8 +1302,14 @@ export const register: Register = (on, options) => {
       return { deny: `this call would reach the redact plugin's own config (its rules file, its store of vaults, or its entries in a settings file), which decides what gets masked. Ask the user to make that change: they edit the file themselves, or use /redact show.` }
     }
     if (!h || e.tool !== 'Bash' || typeof e.command !== 'string') return next(input)
-    const { lent, asIs } = await lend($, kept.vars, h.v.ph, e.command, input)
-    try { return await next(asIs ? e : input) } finally { for (const n of await giveBack($, kept.vars, lent)) told($, `redact could not unset REDACT_${n}: commands started from now on can read its value`) }
+    const { lent, asIs, unset } = await lend($, kept.vars, h.v.ph, e.command, input)
+    try {
+      if (unset.length) {
+        const names = unset.map(n => `$REDACT_${n}`).join(', ')
+        return { deny: `this command would run with ${names} empty or holding another value, as redact can't set ${unset.length > 1 ? 'those variables' : 'that variable'} now. Write the placeholder in full, exactly as it appears in the conversation: its value is then put in the command itself.` }
+      }
+      return await next(asIs ? e : input)
+    } finally { for (const n of await giveBack($, kept.vars, lent)) told($, `redact could not unset REDACT_${n}: commands started from now on can read its value`) }
   }).catch(async (_, e, next) => ({
     // No work here, the grace is 1 s. `called`: the tool ran, so retrying repeats it.
     deny: next.called

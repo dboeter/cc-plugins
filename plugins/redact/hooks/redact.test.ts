@@ -254,15 +254,16 @@ test('a pattern that can match empty inserts no placeholders', () => {
   expect(m1('a xx b', [{ re: /x*/g, label: 'SECRET' }])).toBe(`a ${ph('SECRET')} b`)
 })
 
-// The world beneath the plugin in a test: one session, a clock, a store and files whose contents
-// a test reads, HOME at /h, and the prompt as it entered (`entered()`). Registered before the
-// test's first call on `$`. `links` maps a path to where it lands.
+// The world beneath the plugin in a test: one session (a new `session.id` is a /clear), a clock, a
+// store and files whose contents a test reads, HOME at /h, and the prompt as it entered
+// (`entered()`). Registered before the test's first call on `$`. `links` maps a path to where it lands.
 const world = (on: any, entries: Record<string, unknown> = {}, given: Record<string, string> = {}, links: Record<string, string> = {}) => {
   const store = new Map(Object.entries(entries))
   const files = new Map(Object.entries(given))
   let last = ''
   const clock = mock.clock(on, { now: 40 * DAY })
-  on('session.id', () => ({ value: 's1' }))
+  const session = { id: 's1' }
+  on('session.id', () => ({ value: session.id }))
   on('store.get', (_$: any, e: any) => ({ value: store.get(e.key) }))
   on('store.set', (_$: any, e: any) => { store.set(e.key, e.value); return { value: undefined } })
   on('store.delete', (_$: any, e: any) => { store.delete(e.key); return { value: undefined } })
@@ -276,7 +277,7 @@ const world = (on: any, entries: Record<string, unknown> = {}, given: Record<str
   on('fs.stat', (_$: any, e: any) => ({ value: { kind: 'file', size: files.get(e.path)?.length ?? 0, mtimeMs: mtimes.get(e.path) ?? 0, isLink: e.path in links, realPath: links[e.path] ?? e.path } }))
   on('prompt.submit', (_$: any, e: any) => { last = e.text; return { text: e.text } })
   const entered = async ($: any, text: string) => { await $.prompt.submit({ text, origin: { kind: 'composer' } }); return last }
-  return { store, files, entered, mtimes, reads, clock }
+  return { store, files, entered, mtimes, reads, clock, session }
 }
 const DAY = 24 * 3600 * 1000
 // the rules file, a rules file of these rules, and the rules a file holds
@@ -432,6 +433,9 @@ test('a value numbered past the last variable is filled in', async ($, on) => {
   await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY', VARS)}"` } as any)
   await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY', VARS + 1)}"` } as any)
   expect(ran).toEqual([{ command: `a "${ph('API_KEY', VARS)}"`, env: { ['REDACT_' + VARS]: GH } }, { command: `a "${ANT}"`, env: {} }])
+  const no: any = await $.tool.call({ tool: 'Bash', command: `a "$REDACT_${VARS + 1}"` } as any)
+  expect(no.deny).toContain(`$REDACT_${VARS + 1}`)
+  expect(ran.length).toBe(2)
 })
 
 test('a placeholder shortened to a plain variable has it set, whatever the permission rules say; one not held is left alone', async ($, on) => {
@@ -439,6 +443,32 @@ test('a placeholder shortened to a plain variable has it set, whatever the permi
   const { ran, env } = shell(on, 'allow')
   await $.tool.call({ tool: 'Bash', command: 'a "$REDACT_1" "${REDACT_1}" "$REDACT_2"' } as any)
   expect(ran).toEqual([{ command: 'a "$REDACT_1" "${REDACT_1}" "$REDACT_2"', env: { REDACT_1: GH } }])
+  expect(env.size).toBe(0)
+})
+
+// filling in leaves `$REDACT_n` as it is, so the command would run with whatever the variable holds
+test("a shortened placeholder is refused while a call of the session before holds its variable; written in full it gets its own value", async ($, on) => {
+  const { session } = world(on, { 'vault:s1': { at: 39 * DAY, n: 2, ph: { [ph('API_KEY')]: GH, [ph('EMAIL', 2)]: MAIL } }, 'vault:s2': { at: 39 * DAY, n: 1, ph: { [ph('API_KEY')]: ANT } } })
+  const env = new Map<string, string>(), ran: { command: string; key?: string }[] = []
+  let end = () => {}
+  on('tool.check', (_$: any, e: any) => ({ decision: e.tool_use_id ? 'allow' : 'ask' }) as any)
+  on('env.set', (_$: any, e: any) => { if (e.value === undefined) env.delete(e.name); else env.set(e.name, e.value); return { value: {} } as any })
+  on('tool.call', async (_$: any, e: any) => { ran.push({ command: e.command, key: env.get('REDACT_1') }); if (e.command.startsWith('slow')) await new Promise<void>(r => { end = r }); return { result: {} } as any })
+  const slow = $.tool.call({ tool: 'Bash', command: `slow "${ph('API_KEY')}" "${ph('EMAIL', 2)}"` } as any)
+  for (let i = 0; !ran.length && i < 100; i++) await new Promise<void>(r => (globalThis as any).setTimeout(r, 5))
+  expect(ran).toEqual([{ command: `slow "${ph('API_KEY')}" "${ph('EMAIL', 2)}"`, key: GH }])
+  session.id = 's2'
+  // the second number is one this session does not hold at all
+  for (const name of ['$REDACT_1', '${REDACT_1}', '$REDACT_2']) {
+    const no: any = await $.tool.call({ tool: 'Bash', command: `a "${name}"` } as any)
+    expect([name, no.deny]).toEqual([name, expect.stringContaining('in full')])
+  }
+  await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY')}"` } as any)
+  expect(ran.slice(1)).toEqual([{ command: `a "${ANT}"`, key: GH }])
+  // the variable is free again once that call ends
+  end(); await slow
+  await $.tool.call({ tool: 'Bash', command: 'a "$REDACT_1"' } as any)
+  expect(ran.at(-1)).toEqual({ command: 'a "$REDACT_1"', key: ANT })
   expect(env.size).toBe(0)
 })
 
@@ -458,7 +488,7 @@ test('calls running at once share a variable until the last one ends', async ($,
   expect(env.size).toBe(0)
 })
 
-test('a variable that cannot be set has the value filled in; a tool that throws still unsets it', async ($, on) => {
+test('a variable that cannot be set has the value filled in, and a command that names it short is refused; a tool that throws still unsets it', async ($, on) => {
   world(on, HOLDS_GH)
   const ran: string[] = [], set: unknown[] = []
   let deny: string | undefined = 'held by the organization'
@@ -467,6 +497,9 @@ test('a variable that cannot be set has the value filled in; a tool that throws 
   on('tool.call', async (_$: any, e: any) => { ran.push(e.command); if (e.command.startsWith('b')) throw new Error('boom'); return { result: {} } as any })
   await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY')}"` } as any)
   expect(ran).toEqual([`a "${GH}"`])
+  const no: any = await $.tool.call({ tool: 'Bash', command: 'rm -r "/srv/$REDACT_1"' } as any)
+  expect(no.deny).toContain('$REDACT_1')
+  expect(ran.length).toBe(1)
   deny = undefined
   await $.tool.call({ tool: 'Bash', command: `b "${ph('API_KEY')}"` } as any).catch(() => {})
   expect(ran.at(-1)).toBe(`b "${ph('API_KEY')}"`)
