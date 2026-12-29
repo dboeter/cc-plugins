@@ -485,8 +485,8 @@ export const migrate = (t: string) => {
 // about with their values in them; `reach` says how near a call came to the store, until its row is kept, `recorded` names
 // the calls whose row is made of a masked record, `tasks` has the command of an output that comes back later, by its id,
 // and `calls` what tool.call knew of a call now running. `again` has the folders whose env files are to be read again after
-// "forget all". `preamble` has the shell commands of a skill that is loading, by its name. `withheld` is what the person
-// was last told of a row that was left out.
+// "forget all". `preamble` has the shell commands of a skill that is loading, by its name. `withheld` is why the person was
+// last told that a row was left out.
 type Tab = 'session' | 'rules'
 // help and guide open Session with its help shown: the Help tab became a toggle on each tab
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
@@ -1072,15 +1072,17 @@ const draw = async ($: EngineInterface, k: Kept, surface: string, v: unknown): P
 const ownCause = (error: { kind: string; message?: string }) => [FULL_OWN, TOO_MANY].find(x => error.message?.includes(x)) ?? (error.kind === 'timeout' && !error.message ? 'it took too long' : undefined)
 // Why something failed, for the person, Claude or the debug log. The cause can quote a value: what the
 // vault holds, a rule matches or the person picked (`also`) is hidden in it before it is cut, as a part of
-// a value is not known for one. With no vault to hide it with it is not given, nor where that could take
-// the second that a .catch has: past it, what the hook was to mask goes out. Never throws, as a .catch calls it.
-const cause = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], error: { kind: string; message?: string }, also?: string) => {
+// a value is not known for one. With no vault to hide it with it is not given. `isQuick`: undefined where
+// hiding could take the second that a .catch has: past it, what the hook was to mask goes out. Never throws,
+// as a .catch calls it.
+const cause = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], error: { kind: string; message?: string }, also?: string, isQuick = false): Promise<string | undefined> => {
   const what = error.kind === 'timeout' ? 'it took too long' : 'it failed', message = error.message
   const own = ownCause(error)
-  if (own || !message || message.length > 5000) return own ?? what
+  if (own || !message || message.length > 100_000) return own ?? what
+  if (isQuick && message.length > 5000) return undefined
   const h = await hold($, k).catch(() => undefined)
   if (!h) return 'the vault could not be read'
-  if (h.byValue.size > 3000) return what
+  if (isQuick && h.byValue.size > 3000) return undefined
   try {
     const t = trialOf(h)
     if (also) mint(t, also, 'SECRET', PICKED)
@@ -1089,12 +1091,17 @@ const cause = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], err
   } catch { return what }
 }
 const thrown = (err: unknown) => ({ kind: 'throw', message: String((err as Error)?.message ?? err) })
-// The same in a line that says what was not masked, logged too.
-const failure = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], where: string, error: { kind: string; message?: string }) => {
-  const said = `redact could not mask ${where} (${await cause($, k, fixed, error)})`
-  try { $.ui.log(said, { to: 'debug' }) } catch {}
-  return said
+const LOGGED = 'the debug log says why'
+// What a .catch says of a failure, `say` giving the sentence around the cause, and the same in the debug log. A cause that takes
+// longer than a .catch has is in the log alone, which nothing waits for.
+const failed = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], error: { kind: string; message?: string }, say: (why: string) => string) => {
+  const log = (why: string) => { try { $.ui.log(say(why), { to: 'debug' }) } catch {} }
+  const quick = await cause($, k, fixed, error, undefined, true)
+  if (quick === undefined) void cause($, k, fixed, error).then(why => log(why!))
+  else log(quick)
+  return say(quick ?? LOGGED)
 }
+const failure = ($: EngineInterface, k: Kept, fixed: readonly Pattern[], where: string, error: { kind: string; message?: string }) => failed($, k, fixed, error, why => `redact could not mask ${where} (${why})`)
 // drops the vaults of sessions not used for KEEP_MS (a session's start marks it used); a --resume of one finds its placeholders gone
 const prune = async ($: EngineInterface) => {
   const now = await $.clock.now()
@@ -1684,10 +1691,10 @@ export const register: Register = (on, options) => {
     return next(content === e.message.content ? e : { ...e, message: { ...e.message, content } })
   }).catch(($, e, next) => {
     // Nothing here waits or takes time: past its second the row would go on as it is. The log has a cause that has to be masked.
-    const what = e.origin.kind === 'tool' ? `${e.origin.tool}'s answer` : `a row (${e.door})`, said = `redact could not mask ${what} (${ownCause(next.error) ?? 'the debug log says why'}), so it was withheld`
+    const what = e.origin.kind === 'tool' ? `${e.origin.tool}'s answer` : `a row (${e.door})`, why = ownCause(next.error) ?? LOGGED, said = `redact could not mask ${what} (${why}), so it was withheld`
     void failure($, kept, fromSettings, what, next.error)
-    // the rows of a turn mostly fail for the same reason, so the person is told once
-    if (kept.withheld !== said) told($, kept.withheld = said)
+    // the rows of a turn mostly fail for the same reason, so the person is told of each reason once
+    if (kept.withheld !== why) { kept.withheld = why; told($, said) }
     return next({ ...e, message: { ...e.message, content: blocks(e.message.content, () => `${said}. Tell the user.`) } })
   })
 
@@ -1748,8 +1755,7 @@ export const register: Register = (on, options) => {
     }
   }).catch(async ($, e, next) => {
     // `called`: the tool ran, so retrying repeats it
-    const why = await cause($, kept, fromSettings, next.error)
-    return { deny: next.called ? `${e.tool} ran, but its output is withheld: the redact plugin failed after it (${why}).` : `${e.tool} did not run: the redact plugin failed before it (${why}).` }
+    return { deny: await failed($, kept, fromSettings, next.error, why => next.called ? `${e.tool} ran, but its output is withheld: the redact plugin failed after it (${why}).` : `${e.tool} did not run: the redact plugin failed before it (${why}).`) }
   })
 
   // What a call printed, before a settings hook, the transcript or Claude gets it: what it holds of an env file goes in the
@@ -1768,7 +1774,7 @@ export const register: Register = (on, options) => {
       if (reach && id) note(kept.reach, id, reach)
     }
     return recorded($, kept, fromSettings, { tool, tool_use_id: id }, r, !!call?.isCarrying, reach)
-  }).catch(async ($, e, next) => ({ deny: `${e.tool} ran, but its output is withheld: the redact plugin failed after it (${await cause($, kept, fromSettings, next.error)}).` }))
+  }).catch(async ($, e, next) => ({ deny: await failed($, kept, fromSettings, next.error, why => `${e.tool} ran, but its output is withheld: the redact plugin failed after it (${why}).`) }))
 
   // A rule that asks about a command as its values make it still asks, though the command itself
   // now holds variables in their place.
@@ -1784,7 +1790,7 @@ export const register: Register = (on, options) => {
     const hint = SHELLS.includes(e.tool) ? ' A placeholder in double quotes, not single quotes or a quoted heredoc, needs no approval of its own.' : ''
     if (kept.rewritten.has(e.tool_use_id)) return { decision: 'ask', reason: `redact: this command was changed so that the shell gets a masked value, after auto mode reviewed it.${hint}` }
     return carries(h, e.input) ? { decision: 'ask', reason: `redact: this call carries a value it masks, so auto mode's classifier does not see it.${hint}` } : next(e)
-  }).catch(async ($, _e, next) => ({ decision: 'ask', reason: `redact: checking this call for masked values failed (${await cause($, kept, fromSettings, next.error)}).` }))
+  }).catch(async ($, _e, next) => ({ decision: 'ask', reason: await failed($, kept, fromSettings, next.error, why => `redact: checking this call for masked values failed (${why}).`) }))
 
   // An "always allow" that would write a masked value to a settings file, as for a WebFetch from a
   // host that is one. No hook can take it out of what the person is offered, so they are told as
@@ -2030,7 +2036,9 @@ export const register: Register = (on, options) => {
     const notation = (label: string, open = OPEN) => `${open}n:?${label}}`
     const label = (r: unknown) => fault(r) ? null : <Text dimColor>{` → ${notation(spec(r).label)}`}</Text>
     const lit = kept.compiled.length
-    const tried = sample ? tryOn(sample, held, [...kept.compiled, ...fromSettings]) : undefined
+    // With more values than can be looked for no sample can be tried, and the pane draws all the same: it has "forget all".
+    let tried: ReturnType<typeof tryOn> | undefined, untried = ''
+    if (sample && tab === 'rules') try { tried = tryOn(sample, held, [...kept.compiled, ...fromSettings]) } catch (err) { untried = ownCause(thrown(err)) ?? 'it failed' }
     const preview = tried?.out ?? '', hits = tried?.hits ?? []
     // Off the terminal the field is never filled: the sample shows, hidden, in the line under it.
     // Filled, the surface draws it its own way (a one-line field joins lines, which can form a held
@@ -2392,12 +2400,13 @@ export const register: Register = (on, options) => {
           </Box>}
           <Box flexDirection="column">
             <Box gap={1}>
-              <Box flexShrink={1} flexGrow={desk ? 1 : undefined}>{section('sec-test', 'Test', sample ? `${hits.length} matched` : undefined)}</Box>
+              <Box flexShrink={1} flexGrow={desk ? 1 : undefined}>{section('sec-test', 'Test', tried ? `${hits.length} matched` : undefined)}</Box>
               {sample && <Box flexShrink={0}><Button key="clear-test" label={cap('clear')} plain onPress={() => { disarm(); kept.sample = ''; $.ui.invalidate('ui.render') }}><Text dimColor>✗</Text></Button></Box>}
             </Box>
             {testField}
             {tip('Shows what Claude gets from your sample with the rules that are on and the values already masked this session. Nothing is saved.')}
-            {sample && (
+            {untried && para(`not tested: ${untried}`, 'warning')}
+            {tried && (
               <Box flexDirection="column">
                 {para(e.surface === 'terminal' ? clean(lf(`Claude gets: ${preview}`)) : seen(`Claude gets: ${preview}`, tried!.trial), 'ink')}
                 {inside(preview, tried!.trial) && para(INSIDE, 'warning')}

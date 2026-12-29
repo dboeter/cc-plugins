@@ -1141,8 +1141,8 @@ test('a store that fills up during a turn says so in what is withheld, and to th
   listed(on, files)
   on('session.cwd', () => ({ value: '/p' }))
   const session = mock.session(on), toasts = toasted(on)
-  const answered = async (text: string, uuid: string) => {
-    await $.session.append({ door: 'tool-result', origin: { kind: 'tool', tool: 'Bash' }, uuid, message: { type: 'user', role: 'user', content: [{ type: 'tool_result', tool_use_id: uuid, content: [{ type: 'text', text }] }] } } as any)
+  const answered = async (text: string, uuid: string, tool = 'Bash') => {
+    await $.session.append({ door: 'tool-result', origin: { kind: 'tool', tool }, uuid, message: { type: 'user', role: 'user', content: [{ type: 'tool_result', tool_use_id: uuid, content: [{ type: 'text', text }] }] } } as any)
     return (session.appended() as any[]).at(-1).message.content[0].content[0].text
   }
   expect(await answered('plain words', 't1')).toBe('plain words')
@@ -1150,7 +1150,8 @@ test('a store that fills up during a turn says so in what is withheld, and to th
   ops.set = limited(store, sizeOf(store))
   const said = `redact could not mask Bash's answer (${OWN_FULL}), so it was withheld`
   expect(await answered(`mail ${MAIL}`, 't2')).toBe(`${said}. Tell the user.`)
-  expect(await answered('other words', 't3')).toBe(`${said}. Tell the user.`)
+  // the rows of other tools fail for the same reason, which is told once
+  for (const tool of ['Read', 'Grep', 'Bash']) expect(await answered('other words', 't3', tool)).toBe(`${said.replace('Bash', tool)}. Tell the user.`)
   expect(toasts).toEqual([said])
   // one value less is too little room: said, and it can be forgotten no second time
   const m = await mount($)
@@ -1198,6 +1199,18 @@ test('a row that fails is withheld at once, whatever the cause: nothing it waits
   const said = "redact could not mask Bash's answer (the debug log says why), so it was withheld"
   expect((session.appended() as any[])[0].message.content[0].content[0].text).toBe(`${said}. Tell the user.`)
   expect(toasts).toEqual([said])
+})
+
+test('with thousands of values in the vault the debug log has the cause, and the message says so', async ($, on) => {
+  const { ops } = world(on, { 'vault:s1': { ...vaultOf(39 * DAY, 3500), ph: { ...vaultOf(39 * DAY, 3500).ph, [ph('API_KEY', 3501)]: GH } } }, BOTH)
+  const logs: string[] = []
+  on('ui.log', (_$: any, e: any) => { logs.push(e.text); return { value: undefined } as any })
+  ops.set = () => ({ deny: `EACCES: permission denied near ${GH}` })
+  const r: any = await $.prompt.submit({ text: `mail ${MAIL}`, origin: { kind: 'composer' } } as any)
+  expect(r.drop).toBe('redact could not mask this prompt (the debug log says why), so it was not sent.')
+  const denied = () => logs.filter(l => l.includes('EACCES'))
+  for (let i = 0; !denied().length && i < 200; i++) await new Promise<void>(go => (globalThis as any).setTimeout(go, 10))
+  expect(denied()).toEqual([expect.stringContaining(`permission denied near ${ph('API_KEY', 3501)}`)])
 })
 
 test('a value too long for a message is hidden in the cause as a whole, no part of it left', async ($, on) => {

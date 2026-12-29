@@ -138,6 +138,21 @@ for (const surface of ['terminal', 'desktop']) test(`a full vault is drawn a pag
   expect(await shows(1)).toBe(true)
 })
 
+test('with more values than redact can look for and a test sample, the pane still draws, with forget all', async ($, on) => {
+  const all = Array.from({ length: 16_000 }, (_, i) => ph('EMAIL', i + 1))
+  const { store } = world(on, { 'vault:s1': { at: 39 * DAY, n: all.length, ph: Object.fromEntries(all.map((p, i) => [p, `user${i}` + '@example.com'])), by: Object.fromEntries(all.map(p => [p, 'rule: Email'])) } })
+  on('ui.open', () => ({ value: { isPlaced: true } }) as any)
+  const toasts: string[] = []
+  on('ui.toast', (_$: any, e: any) => { toasts.push(e.text); return { value: undefined } as any })
+  await $.command.run({ command: 'redact', args: 'test mail ann' + '@example.com' } as any)
+  expect(toasts.at(-1)).toMatch(/^redact: not done \(this session holds more values than redact can look for/)
+  const m = await mount($)
+  expect(await m.find({ text: /^not tested: this session holds more values than redact can look for/ })).toBeDefined()
+  await m.press({ key: 'tab-session' })
+  await m.press({ key: 'forget-all' })
+  expect((store.get('vault:s1') as any).ph).toEqual({})
+})
+
 test('the Session tab carries the count; forget all shows with more than one value', async ($, on) => {
   world(on, TWO)
   const m = await mount($)
