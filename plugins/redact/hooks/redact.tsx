@@ -499,7 +499,7 @@ const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'se
 // A value from the rules file's `values`: its text, label, ignoreCase, and its index in the raw list
 type Val = { text: string; label: string; ci: boolean; at: number }
 // The env files of the project that no call got to, by folder, with what an output would show of each, as last looked for
-type Waiting = { id: string; at: number; seen: Seen; dirs: Map<string, string[]> }
+type Waiting = { id: string; next: number; seen: Seen; dirs: Map<string, string[]> }
 type Kept = { rules: unknown[]; compiled: Pattern[]; loose: number[]; warned: Set<string>; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
   vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; isLate: boolean; done: Promise<void> }; bang?: string; again?: string[]; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; calls: Map<string, { source?: Source; isCarrying: boolean; at: number }>; preamble: Map<string, string>; plans: Map<string, string>; hosts: Set<string>; unread: Set<string>; isStuck?: boolean; start?: string; waiting?: Waiting; homes?: Promise<Homes>; others?: Others; withheld?: string; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
@@ -1188,9 +1188,9 @@ const put = (h: Held, { key, value }: { key: string; value: string }, file: stri
   return isNew
 }
 // Where a call or a row comes from, as far as a file goes: the texts that can name one, the shell command, the env file whose
-// text it is as a whole, whether it ran something that can read files by itself (`isRun`), and a text it wrote to a file, which
-// can be a script that names one (`code`).
-type Source = { names: readonly string[]; command?: string; whole?: string; isRun?: boolean; code?: string }
+// text it is as a whole, whether it ran something that can read files by itself (`isRun`), a text it wrote to a file, which can
+// be a script that names one (`code`), and whether it is a tool's call, whose output waits for what redact reads (`isCall`).
+type Source = { names: readonly string[]; command?: string; whole?: string; isRun?: boolean; code?: string; isCall?: boolean }
 const FILE_TOOLS = /^(?:Read|Edit|Write|NotebookEdit|Grep|Glob|LSP)$/
 // those that print nothing of a file here: an agent's words, a page, an answer. Any other may, an MCP server's too.
 const NO_READER = /^(?:Agent|Task(?:Create|Update|List|Get|Stop)?|SendMessage|ListAgents|AskUserQuestion|E(?:nter|xit)(?:PlanMode|Worktree)|Skill|ToolSearch|WebFetch|WebSearch|Todo\w*|Cron\w*|ScheduleWakeup|PushNotification)$/
@@ -1202,11 +1202,11 @@ const sourceOf = (k: Kept, tool: string, input: Record<string, unknown>): Source
   const names = isOther ? textsIn(input).filter(s => s.length < 2000 || s === command) : command !== undefined ? [command] : paths.length ? paths : ['.']
   // the output of a command that ran before, read from the file Claude Code keeps it in or by the command's id
   const before = [...names.flatMap(savedIds), ...isOther ? names : []].map(id => k.tasks.get(id)).find(Boolean)
-  if (before !== undefined) return { names: [...names, before], command: command === undefined ? before : `${command}\n${before}`, isRun: true }
+  if (before !== undefined) return { names: [...names, before], command: command === undefined ? before : `${command}\n${before}`, isRun: true, isCall: true }
   // the file such a tool reads, by the field that names it: one to search for, or to leave out, is none
   const whole = isOther ? Object.entries(input).find(([key, x]) => typeof x === 'string' && !x.includes('\n') && isEnvPath(x) && !/pattern|glob|exclude|include|ignore|query|search|regex|filter|match/i.test(key))?.[1] as string | undefined : undefined
   const code = isOther ? '' : ['content', 'new_string', 'new_source'].map(x => input[x]).filter(x => typeof x === 'string').join('\n')
-  return { names, command, whole, isRun: command !== undefined || isOther || !!code, code: code || undefined }
+  return { names, command, whole, isRun: command !== undefined || isOther || !!code, code: code || undefined, isCall: true }
 }
 // The same for a row that is no tool's answer, and what was printed: a file mentioned with @, in Claude Code's words for its
 // Read; a ! command, whose output comes in a row after it; a line a Monitor saw; lines selected in an editor. Any other text,
@@ -1242,11 +1242,12 @@ const envTouched = async ($: EngineInterface, k: Kept, s: Source, printed?: stri
   const how = command !== undefined && isOut ? looksThrough(command) : undefined
   if (!shown.length && !how && !texts.some(n => envPathsIn(n).length) && !(command !== undefined && /[*?[{]/.test(command))) return
   await envRead($, k)
-  if (k.envLoad?.isLate || (!s.isRun && k.isStuck)) return
+  const isWaiting = s.isCall || s.isRun
+  if (k.envLoad?.isLate || (!isWaiting && k.isStuck)) return
   let isDone = false
   const run = envGotTo($, k, s, how, isSaved, isOut, shown, printed, since).then(() => { isDone = true; k.isStuck = false })
   // what a call printed waits for this; a prompt or a hook's text no longer than for the env files at the start, and once
-  if (s.isRun) return run
+  if (isWaiting) return run
   await Promise.race([run, $.clock.sleep(ENV_WAIT_MS).then(() => { if (!isDone) { k.isStuck = true; told($, LATE) } }, () => run)])
 }
 const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnType<typeof looksThrough>, isSaved: boolean, isOut: boolean, shown: readonly string[], printed?: string, since?: number) => {
@@ -1324,18 +1325,18 @@ const writtenSince = async ($: EngineInterface, paths: readonly string[], bases:
 }
 // Whatever way a call took, what it printed shows a value: each env file of the project that no call got to is held against
 // it, and one that a value of is from goes in the vault. They are looked for once the output holds what looks like a secret and
-// is none that redact knows, and not again for this long. Nothing is hidden for it but values of files that are there.
-const LOOK_MS = 30_000
+// is none that redact knows, and not again for a hundred times what that took: a second in most projects, half a minute in the
+// largest. Nothing is hidden for it but values of files that are there.
 const envShown = async ($: EngineInterface, k: Kept, printed: string) => {
   if (k.envOn === false || !printed.trim() || k.envLoad?.isLate) return
   try {
     const h = await hold($, k), now = await $.clock.now()
     const plain = [printed.slice(0, 1_000_000)].flatMap(t => [t, t.replace(CODES, '')]).map(t => mask(t, h, []).split(PH_SPLIT).filter((_, i) => i % 2 === 0).join('\n'))
     const cwd = join(await $.session.cwd().catch(() => '/'), '.'), start = k.start ?? cwd
-    if ((k.waiting?.id !== h.id || now - k.waiting.at > LOOK_MS) && hasSecretLike(plain[1]!)) {
+    if ((k.waiting?.id !== h.id || now >= k.waiting.next) && hasSecretLike(plain[1]!)) {
       const seen = k.waiting?.seen ?? new Map(), dirs = new Map<string, string[]>()
       for (const d of await envFolders($, [start, cwd].filter(x => x !== '/'))) dirs.set(d, await valuesAt($, k, d, seen))
-      k.waiting = { id: h.id, at: now, seen, dirs }
+      k.waiting = { id: h.id, next: now + Math.min(30_000, Math.max(1000, 100 * (await $.clock.now() - now))), seen, dirs }
     }
     if (k.waiting?.id !== h.id) return
     const got = [...k.waiting.dirs].filter(([, values]) => values.some(v => plain.some(t => t.includes(v)))).map(([d]) => d)
@@ -1348,14 +1349,18 @@ const envShown = async ($: EngineInterface, k: Kept, printed: string) => {
     if (n) told($, `redact: masked ${n} value${n > 1 ? 's' : ''} from ${got.length === 1 ? `${relativeTo(cwd, got[0]!)}.env` : `${got.length} env files`} (/redact)`)
   } catch (err) { $.ui.log(`redact: env files not held against an output: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
 }
-// What an output would show of the env files in a folder: each value that is a secret and its parts, as it is, as JSON or a URL
-// has it, and a private key by its lines.
+// What an output would show of the env files in a folder: each value that can be nothing else and its parts, as it is, as JSON
+// or a URL has it, and a private key by its lines. Any other, a word say, counts behind its key alone, as code can hold it too.
+const VENDOR = new RegExp(EXAMPLES[0]!.pattern)
 const valuesAt = async ($: EngineInterface, k: Kept, dir: string, seen: Seen) => {
   const all = new Set<string>()
   for (const f of await $.fs.list(dir).catch(() => [])) {
     if (f.kind === 'dir' || !isEnvPath(f.name)) continue
     const { got } = await reread($, k, seen, join(dir, f.name), envValues)
-    for (const { key, value } of got) if (!k.envSkip.includes(key) && isEnvSecret(key, value)) for (const v of [value, ...partsOf(value).map(x => x.text)]) for (const t of [...spellings(v), encodeURIComponent(v), ...v.includes('-----BEGIN ') ? v.split(BREAK).filter(standsOut) : []]) all.add(t)
+    for (const { key, value } of got) if (!k.envSkip.includes(key) && isEnvSecret(key, value)) {
+      for (const v of [value, ...partsOf(value).map(x => x.text)]) if (standsOut(v) || VENDOR.test(v) || (strong(v) && /[0-9]/.test(v) && /[^\w./:-]/.test(v))) for (const t of [...spellings(v), encodeURIComponent(v), ...v.includes('-----BEGIN ') ? v.split(BREAK).filter(standsOut) : []]) all.add(t)
+      for (const t of ['=', '="', "='", ': ', ': "', '":"', '": "', '\\":\\"', '\\": \\"']) all.add(key + t + value)
+    }
   }
   return [...all]
 }

@@ -2118,12 +2118,21 @@ test('an env file whose values nothing shows stays out of the vault, and the fol
   const looked = async (text: string) => { lists.length = 0; expect(await run({ tool: 'Bash', command: 'npm test' }, text)).toBe(text); return lists.length > 0 }
   expect([await looked('all 12 tests pass'), await looked(`id ${T}`), await looked(`id ${T}8`)]).toEqual([false, true, false])
   expect(Object.values((store.get('vault:s1') as any).ph)).toEqual([ACME])
-  await clock.advance(31_000)
+  await clock.advance(1001)
   expect(await looked(`id ${T}7`)).toBe(true)
   // one made since the last look is found by a later one
   files.set('/p/apps/new/.env', `NEW_SECRET=${T}5`)
-  await clock.advance(31_000)
+  await clock.advance(1001)
   expect(await run({ tool: 'Bash', command: 'npm run config' }, `${T}5`)).toMatch(/^\$\{REDACT_\d+:\?NEW_SECRET\}$/)
+})
+
+test('a word that an env file elsewhere has for a password is one behind its key alone', async ($, on) => {
+  const word = 'customer' + 'service', odd = 'Pa$' + 'w0rd!x', T = 'k3yQQQQQQ' + 'abcdef9'
+  const { run } = await monorepo($, on, { '/p/apps/api/.env': `DB_PASSWORD=${word}`, '/p/apps/jobs/.env': `JOB_PASSWORD='${odd}'` })
+  const prints = (text: string) => run({ tool: 'Bash', command: 'npm test' }, text)
+  expect(await prints(`id ${T}: the ${word} page`)).toBe(`id ${T}: the ${word} page`)
+  expect(await prints(`login with ${odd} failed`)).toMatch(/^login with \$\{REDACT_\d+:\?JOB_PASSWORD\} failed$/)
+  expect(await prints(`{"DB_PASSWORD": "${word}"}`)).toMatch(/^\{"DB_PASSWORD": "\$\{REDACT_\d+:\?DB_PASSWORD\}"\}$/)
 })
 
 test('a folder called vendor or build is looked in too, after the others', async ($, on) => {
