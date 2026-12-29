@@ -71,8 +71,34 @@ const scenarios = {
 
     const again = await w.run('edit it', [use('Edit', { file_path: w.at('new.yml'), old_string: `a: ${ONE_PH}`, new_string: `a: ${ONE_PH}\nafter: resume` }, 'Edit'), say('done')], { args: [...BYPASS, '--resume', run.id] })
     check('after --resume, an Edit works without a new Read', w.text('new.yml').startsWith(`a: ${PW}\nafter: resume\n`))
+    check('after an Edit of a file with a value in it, Claude is told that it may not have the file as it is', [run, again].filter(r => !r.sent('This file holds a masked value').length).map(r => r.result('Edit').slice(0, 200)))
     const fork = await w.run('go on', [say('done')], { args: ['--resume', run.id, '--fork-session'] })
     check('a resumed and a forked session send no value', [again, fork].flatMap(r => [...r.sent(PW), ...r.sent(PW2)]))
+  },
+
+  // settings hooks that speak to Claude about a call whose record redact masks
+  async hooks(check) {
+    const out = o => `cat > /dev/null; echo '${JSON.stringify(o)}'`, more = (hookEventName, x) => out({ hookSpecificOutput: { hookEventName, ...x } })
+    const cases = {
+      'an exit code of 2': ['PostToolUse', 'cat > /dev/null; echo "HOOK SPOKE: fix the lint error" >&2; exit 2'], 'additionalContext': ['PostToolUse', more('PostToolUse', { additionalContext: 'HOOK SPOKE' })],
+      'a block with a reason': ['PostToolUse', out({ decision: 'block', reason: 'HOOK SPOKE' })], 'additionalContext before the call': ['PreToolUse', more('PreToolUse', { additionalContext: 'HOOK SPOKE' })],
+    }
+    const calls = w => ({ Edit: use('Edit', { file_path: w.at('c.yml'), old_string: 'a: 1', new_string: 'a: 2' }, 'call'), Write: use('Write', { file_path: w.at('new.yml'), content: `pw: ${ONE_PH}\n` }, 'call'), Bash: bash('cat c.yml', 'call'), mcp__lab__echo: use('mcp__lab__echo', { text: `hi ${ONE_PH}` }, 'call') })
+    const all = Object.entries(cases).flatMap(([name, hook]) => Object.keys(calls(world())).map(tool => ({ name, hook, tool })))
+    const deaf = await Promise.all(all.map(async ({ name, hook: [event, command], tool }) => {
+      const w = world({ ...TWO, 'c.yml': `a: 1\npw: ${PW}\n` }, { '.claude/settings.json': JSON.stringify({ hooks: { [event]: [{ matcher: tool, hooks: [{ type: 'command', command }] }] } }) })
+      const run = await w.run('go', [use('Read', { file_path: w.at('c.yml') }, 'Read'), calls(w)[tool], say('done')], { args: [...BYPASS, ...mcp('none', 'none', 'none')] })
+      return [...run.sent('HOOK SPOKE').length ? [] : [`${name} on ${tool}`], ...run.sent(PW).length ? [`${name} on ${tool} sent the value`] : [], ...w.records().some(r => JSON.stringify(r).includes(PW)) ? [`${name} on ${tool} left the value in the record`] : []]
+    }))
+    check('what a settings hook tells Claude of a call arrives, and the call\'s record holds no value', deaf.flat())
+  },
+
+  // plan mode, where Claude Code copies the plan's file into the next request
+  async plan(check) {
+    const w = world(TWO), allow = { args: ['--permission-mode', 'plan'], host: q => ({ behavior: 'allow', updatedInput: q.input }) }
+    const run = await w.run('plan it', [use('Write', t => ({ file_path: (/\/\S+\/plans\/[\w-]+\.md/.exec(t) ?? ['/nope'])[0], content: `# Plan\nset it to ${ONE_PH}\n` }), 'Write'), use('ExitPlanMode', {}, 'Exit'), say('done')], allow)
+    const plans = path.join(w.home, '.claude/plans'), text = fs.existsSync(plans) ? fs.readdirSync(plans).map(f => fs.readFileSync(path.join(plans, f), 'utf8')).join('') : ''
+    check('a plan keeps its placeholders, in its file and in the request that carries it', text === `# Plan\nset it to ${ONE_PH}\n` && run.requests.length > 2 ? run.sent(PW) : [`the plan reads: ${text}`])
   },
 
   // the values of an env file, printed the ways logs and tools print them

@@ -455,15 +455,16 @@ export const migrate = (t: string) => {
 // `loose` has the places of the rules that are on and can miss a match, `warned` the patterns the
 // person was told that of. `rewritten` and `asked` name the shell calls now running whose command
 // redact changed, and those a permission rule asks about with their values in them; `reach` says how
-// near a call came to the store, until its row is kept, `recorded` names the calls whose row is made of
-// a masked record, and `tasks` has the command of an output that comes back later, by its id.
+// near a call came to the store, until its row is kept, `recorded` names the calls whose row is made of a
+// masked record, `tasks` has the command of an output that comes back later, by its id, and `calls` what
+// tool.call knew of a call now running.
 type Tab = 'session' | 'rules'
 // help and guide open Session with its help shown: the Help tab became a toggle on each tab
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
 // A value from the rules file's `values`: its text, label, ignoreCase, and its index in the raw list
 type Val = { text: string; label: string; ci: boolean; at: number }
 type Kept = { rules: unknown[]; compiled: Pattern[]; loose: number[]; warned: Set<string>; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; done: Promise<void> }; bang?: string; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; homes?: Promise<Homes>; others?: Others; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; done: Promise<void> }; bang?: string; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; calls: Map<string, { source?: Source; isCarrying: boolean }>; homes?: Promise<Homes>; others?: Others; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -1263,15 +1264,18 @@ const inRecord = (v: any, f: (s: string) => string): unknown => {
   const out = v.map(x => inRecord(x, f))
   return out.some((x, i) => x !== v[i]) ? out : v
 }
-// What a tool answered, its own record masked. The transcript file and other apps get that record as
-// the tool made it, with values its row does not show: an Edit's old and new text and the file before
-// it, a Write's text, an agent's prompt. The terminal puts the values back as it draws. An errored
-// answer holds no record, and one of redact's own would drop what these tools send beside theirs; a
-// Read's is left out of the transcript by Claude Code where its row was masked. Failing, a call that
-// carried no placeholder keeps its answer as it is.
+// What a tool answered, its own record masked. The transcript file, other apps and the settings hooks
+// get that record as the tool made it, with values its row does not show: an Edit's old and new text and
+// the file before it, a Write's text, an agent's prompt. The terminal puts the values back as it draws.
+// An errored answer holds no record, and one of redact's own would drop what these tools send beside
+// theirs; a Read's is left out of the transcript by Claude Code where its row was masked. Failing, a call
+// that carried no placeholder keeps its answer as it is.
 const BESIDE = /^(?:Skill|ToolSearch|Read)$/
 // the tools that answer with what an agent wrote
 const BY_AGENT = /^(?:Agent|Task|SendMessage)$/
+// After an Edit the engine tells Claude that it has the file as it is now, unless the record says otherwise beside its fields,
+// which an answer of redact's own loses. A row that says it differently would cost the terminal the record, and so the diff.
+export const REREAD = 'This file holds a masked value, so the note that you have its current state may be wrong. Read a part of it that you have not read before you rely on it.'
 const recorded = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], e: { tool: string; tool_use_id?: string }, r: ToolCallResult, isCarrying: boolean, reach: Reach): Promise<ToolCallResult> => {
   if (r.deny !== undefined || r.isError || r.result === undefined || BESIDE.test(e.tool)) return r
   try {
@@ -1281,11 +1285,18 @@ const recorded = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], 
     if (result === r.result) return r
     // the row is made from this record, so it holds this session's placeholders by now
     if (e.tool_use_id) k.recorded.add(e.tool_use_id)
-    return { result, context: r.context } as ToolCallResult
+    return { result, context: e.tool === 'Edit' ? [...r.context ?? [], REREAD] : r.context } as ToolCallResult
   } catch (err) {
     if (isCarrying) throw err
     return r
   }
+}
+// Whether a path is a plan's, in the folder Claude Code keeps them in or the one the settings name. A plan is Claude's own
+// text: Claude Code copies it into a request, so what Claude writes there keeps its placeholders.
+const isPlan = async ($: EngineInterface, k: Kept, path: unknown) => {
+  if (typeof path !== 'string' || !path.endsWith('.md')) return false
+  const cwd = join(await $.session.cwd().catch(() => '/'), '.'), at = join(cwd, path), own = await $.settings.read({ key: 'plansDirectory' }).catch(() => undefined)
+  return [...(await homes($, k)).config.map(c => `${c}/plans`), ...typeof own === 'string' && own ? [join(cwd, own)] : []].some(folder => at.startsWith(`${folder}/`))
 }
 
 // Tamper guard: what decides this plugin's masking, kept out of the model's reach. The patterns
@@ -1351,7 +1362,7 @@ export const register: Register = (on, options) => {
   const fromSettings = compile(settings.flatMap(line => lineFault(line) ? [] : [read(line)]), 'pattern from settings')
   const skipped = settings.flatMap((src, i) => lineFault(src) ? [`#${i + 1}`] : [])
   // note: the pane's answer to its last add, remove or forget
-  const kept: Kept = { rules: [], compiled: [], loose: [], warned: new Set(), note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), reach: new Map(), recorded: new Set(), tasks: new Map(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
+  const kept: Kept = { rules: [], compiled: [], loose: [], warned: new Set(), note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), reach: new Map(), recorded: new Set(), tasks: new Map(), calls: new Map(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
   // The tamper guard is off while redact is being developed (it refuses the work on its own
   // files); the tests turn it on with this undeclared option. Default it back to on before release.
   const guarded = options.guard === true
@@ -1552,7 +1563,7 @@ export const register: Register = (on, options) => {
     deep(e, s => { open ||= s.includes('REDACT_'); return s })
     const h = open ? await hold($, kept) : undefined
     const missing = new Set<string>()
-    const masked = KEPT_FIELDS[e.tool] ?? []
+    const masked = KEPT_FIELDS[e.tool] ?? (h && WRITES[e.tool] && await isPlan($, kept, (e as any).file_path) ? WRITES[e.tool]! : [])
     const input = !h ? e : Object.fromEntries(Object.entries(e).map(([k, x]) => [k, masked.includes(k) ? x : deep(x, s => restore(s, h, missing))])) as typeof e
     if (missing.size) {
       const names = [...missing].join(', ')
@@ -1566,39 +1577,45 @@ export const register: Register = (on, options) => {
       return { deny: `this call would reach the redact plugin's own config (its rules file, its store of vaults, or its entries in a settings file), which decides what gets masked. Ask the user to make that change: they edit the file themselves, or use /redact show.` }
     }
     const written: unknown = (e as any).command
-    const { tool: _tool, tool_use_id: _id, agentId: _agentId, ...said } = input as any, source = sourceOf(kept, e.tool, said)
+    const { tool, tool_use_id: id = '', agentId: _agent, ...given } = input as any, source = sourceOf(kept, tool, given)
+    // the command can remove what it prints
     if (source) await envTouched($, kept, source)
-    // what the call prints of an env file is in the vault, and how near it came to the store is known, before its record and
-    // its row are masked
-    const answered = async (r: ToolCallResult) => {
-      const printed = r.deny ?? r.text ?? textsIn(r.result).join('\n')
-      let reach: Reach
-      if (source) {
-        await envTouched($, kept, source, printed)
-        reach = await reached($, kept, source, printed)
-        if (source.command) for (const id of [(r.result as any)?.taskId, (r.result as any)?.backgroundTaskId, ...savedIds(printed)]) if (typeof id === 'string') note(kept.tasks, id, source.command)
-        if (reach && e.tool_use_id) note(kept.reach, e.tool_use_id, reach)
-      }
-      return recorded($, kept, fromSettings, e, r, !!h, reach)
-    }
-    if (!h || !SHELLS.includes(e.tool) || typeof written !== 'string') return answered(await next(input))
-    const { tool, tool_use_id: id, agentId: _agent, ...given } = input as any
-    const run = await lend($, kept.vars, h.v, written, command => $.tool.check({ tool, input: { ...given, command } } as any).catch(() => undefined))
+    kept.calls.set(id, { source, isCarrying: !!h })
+    let lent: string[] = []
     try {
+      if (!h || !SHELLS.includes(tool) || typeof written !== 'string') return await next(input)
+      const run = await lend($, kept.vars, h.v, written, command => $.tool.check({ tool, input: { ...given, command } } as any).catch(() => undefined))
+      lent = run.lent
       if (run.deny !== undefined) return { deny: run.deny }
       if (run.command !== written) kept.rewritten.add(id)
       if (run.isHeld) kept.asked.add(id)
-      return await answered(await next(run.command === written ? e : { ...input, command: run.command } as typeof e))
+      return await next(run.command === written ? e : { ...input, command: run.command } as typeof e)
     } finally {
-      kept.rewritten.delete(id)
-      kept.asked.delete(id)
-      for (const name of await giveBack($, kept.vars, run.lent)) told($, `redact could not unset REDACT_${name}: commands started from now on can read its value`)
+      for (const all of [kept.calls, kept.rewritten, kept.asked]) all.delete(id)
+      for (const name of await giveBack($, kept.vars, lent)) told($, `redact could not unset REDACT_${name}: commands started from now on can read its value`)
     }
   }).catch(async ($, e, next) => {
     // `called`: the tool ran, so retrying repeats it
     const why = await cause($, kept, fromSettings, next.error)
     return { deny: next.called ? `${e.tool} ran, but its output is withheld: the redact plugin failed after it (${why}).` : `${e.tool} did not run: the redact plugin failed before it (${why}).` }
   })
+
+  // What a call printed, before a settings hook, the transcript or Claude gets it: what it holds of an env file goes in the
+  // vault, how near it came to the store is told, and its record is masked. Here rather than at tool.call, where an answer of
+  // redact's own would drop what the settings hooks say to Claude of the call.
+  on('tool.run', async ($, e, next) => {
+    const r = await next(e)
+    const { tool, tool_use_id: id, agentId: _agent, ...given } = e as any, call = kept.calls.get(id ?? ''), source = call ? call.source : sourceOf(kept, tool, given)
+    const printed = r.deny ?? r.text ?? textsIn(r.result).join('\n')
+    let reach: Reach
+    if (source) {
+      await envTouched($, kept, source, printed)
+      reach = await reached($, kept, source, printed)
+      if (source.command) for (const x of [(r.result as any)?.taskId, (r.result as any)?.backgroundTaskId, ...savedIds(printed)]) if (typeof x === 'string') note(kept.tasks, x, source.command)
+      if (reach && id) note(kept.reach, id, reach)
+    }
+    return recorded($, kept, fromSettings, { tool, tool_use_id: id }, r, !!call?.isCarrying, reach)
+  }).catch(async ($, e, next) => ({ deny: `${e.tool} ran, but its output is withheld: the redact plugin failed after it (${await cause($, kept, fromSettings, next.error)}).` }))
 
   // A rule that asks about a command as its values make it still asks, though the command itself
   // now holds variables in their place.
