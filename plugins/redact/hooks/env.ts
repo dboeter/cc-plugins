@@ -32,21 +32,52 @@ export const composeEnvFiles = (text: string) => {
   })
   return out
 }
-// `KEY=value`, `export` before it allowed; a quoted value runs to its closing quote, whatever `;` or
-// `#` follows it, and an unquoted one to a ` #` comment (`a#b` is one value). A value with a line
-// break in its quotes is skipped, not half read.
-const ENV_LINE = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(?:(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\s*(?:[;#].*)?|([^\s"'#](?:.*?\S)?)?(?:\s+#.*)?)\s*$/
+// The keys and values of a line: `KEY=value`, `export` before it allowed, another behind a quoted one or a `;`, and dotenv's
+// `KEY: value`. An unquoted value runs to a ` #` comment (`a#b` is one value). A quoted one runs to its closing quote: the
+// first with nothing, a `;`, a `#` or another key after it and no backslash before it, else, as dotenv reads `"a\"`, the
+// first with one. A value with a line break in its quotes is skipped, not half read. Read by hand, as one pattern for all of
+// this took a minute on a crafted line; 200 at most, and past a quote that may close it a better one is not looked for long.
+const KEY = /\s*(?:export\s+)?([A-Za-z_][\w.-]*)(?:\s*=\s*|:\s+)/y
+const AFTER = /\s*(?:$|[;#]|(?<=\s)(?=[A-Za-z_][\w.-]*=))/y
+const NEXT = /\s*;?/y
+const lineValues = (l: string) => {
+  const all: { key: string; value: string }[] = []
+  for (KEY.lastIndex = 0; all.length < 200;) {
+    const key = KEY.exec(l)?.[1]
+    if (key === undefined) break
+    const from = KEY.lastIndex, q = l[from]
+    if (q !== '"' && q !== "'") { all.push({ key, value: q === '#' ? '' : l.slice(from).replace(/\s#.*$/, '').trimEnd().replace(/;$/, '') }); break }
+    let end = 0, isSlashed = false
+    for (let i = from + 1; i < l.length && !(end && i > end + 5000); i++) {
+      if (l[i] === '\\') { isSlashed = !isSlashed; continue }
+      AFTER.lastIndex = i + 1
+      if (l[i] === q && (!isSlashed || !end) && AFTER.test(l)) { end = i; if (!isSlashed) break }
+      isSlashed = false
+    }
+    if (!end) break
+    // as a shell or most dotenv readers take it: an escaped quote or backslash is itself, a `\n` stays
+    all.push({ key, value: q === '"' ? l.slice(from + 1, end).replace(/\\(["\\$`])/g, '$1') : l.slice(from + 1, end).replaceAll("\\'", "'") })
+    NEXT.lastIndex = end + 1
+    NEXT.test(l)
+    KEY.lastIndex = NEXT.lastIndex
+  }
+  return all
+}
 // a value that only names another (`${OTHER}`, `$OTHER`) or runs a command (`$(cat key)`, an
 // `.envrc`'s) holds no secret of its own
 const REF = /^\$\{?\w+\}?$|^\$\(|^`/
-// The words of a key: DB_PASSWORD, db.password, dbPassword.
-const wordsOf = (key: string) => key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase().split(/[_.-]+/).filter(Boolean)
+// The words of a key: DB_PASSWORD, db.password, dbPassword, and a number at a word's end apart (DB_PASSWORD2).
+const wordsOf = (key: string) => key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase().split(/[_.-]+/).flatMap(w => /^(?:BASE|B|SHA|MD|S|H|V)\d+$/.test(w) ? [w] : w.split(/(?<=[A-Z])(?=\d+$)/)).filter(Boolean)
 // What a key's last word says of its value; the words after it that say which one it is
-// (DB_PASSWORD_PROD, API_KEY_2, SECRET_KEY_BASE) are passed over. KEY says it only where the word
-// before it does not make it a key of another kind. A word run together with another counts where
-// it can't be the end of an ordinary one (PGPASSWORD).
+// (DB_PASSWORD_PROD, API_KEY_2, SECRET_KEY_BASE) are passed over. Any other word may say that too
+// (DB_PASSWORD_ACME) or make it a setting (TOKEN_URL): ABOUT has those, and behind the rest a value
+// has to look like a password (`saysMaybe`). KEY says it only where the word before it does not
+// make it a key of another kind. A word run together with another counts where it can't be the end
+// of an ordinary one (PGPASSWORD).
 const SECRET_WORD = /^(?:PASS|PASSWORDS?|PASSWD|PWD|PW|PASSPHRASE|PASSCODE|SECRETS?|TOKENS?|KEYS?|CREDENTIALS?|BEARER|PIN|SALT|PEPPER|MNEMONIC)$|(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|(?:API|SECRET|ACCESS|AUTH|PRIVATE)KEY)$/
-const WHICH = /^(?:V?\d+|DEV|DEVELOPMENT|TEST|TESTING|STAGING|STAGE|PROD|PRODUCTION|LOCAL|LIVE|SANDBOX|CI|OLD|NEW|PREVIOUS|CURRENT|NEXT|BACKUP|PRIMARY|SECONDARY|DEFAULT|MAIN|BASE|BASE64|B64|HEX|RAW|PLAIN|VALUE|ENCRYPTED)$/
+const WHICH = /^(?:V?\d+|DEV|DEVELOPMENT|TEST|TESTING|QA|UAT|E2E|STAGING|STAGE|STG|PREPROD|PREVIEW|DEMO|BETA|CANARY|ACC|ACCEPTANCE|INT|INTEGRATION|PROD|PRD|PRODUCTION|LOCAL|LIVE|SANDBOX|CI|OLD|NEW|PREVIOUS|CURRENT|NEXT|BACKUP|PRIMARY|SECONDARY|REPLICA|READONLY|RO|RW|ADMIN|ROOT|MASTER|DEFAULT|MAIN|BASE|BASE64|B64|HEX|RAW|PLAIN|VALUE|ENCRYPTED|[A-H]|EU|US|UK)$/
+// what follows a word for a secret in the name of a setting about one
+const ABOUT = /^(?:URLS?|URI|ENDPOINT|HOST|PORT|NAMES?|IDS?|TYPES?|PREFIX|SUFFIX|LEN|LENGTH|SIZE|BITS|BYTES|MIN|MAX|TTL|EXP|EXPIRY|EXPIRES|EXPIRATION|LIFETIME|AGE|DAYS|HOURS|MINUTES|SECONDS|TIMEOUT|FILES?|PATHS?|DIR|FOLDER|ARN|HEADERS?|ISSUER|ISS|AUDIENCE|AUD|ALGORITHM|ALGO|ALG|CURVE|FORMAT|POLICY|MODE|ENABLED?|DISABLED?|REQUIRED|OPTIONAL|COUNT|LIMITS?|BUDGET|WINDOW|VERSION|ALIAS|FIELDS?|COLUMNS?|PARAMS?|QUERY|MANAGER|PROVIDER|STORES?|STORAGE|STRATEGY|BACKEND|SERVICE|SERVER|DRIVER|ENGINE|CLASS|HASHERS?|HASHING|ROUNDS|COST|ITERATIONS|ROTATION|REFRESH|INTERVAL|METHODS?|SCOPES?|CLAIMS?|REGION|KIND|USER|USERNAME|EMAIL|HINT|PATTERN|REGEX|CASE|ENCODING|LEEWAY|SEPARATOR|DELIMITER|RESET|LOGIN|AUTH|FLOW|ENV|VAR|LABELS?|TAGS?|STATUS|STATE|LEVEL|USAGE|OPS|ALLOWED|SOURCE|TARGET|TOPIC|QUEUE|TABLE|INDEX|MAP|LIST|ICON|COLOR|TEXT|MESSAGE|TITLE|PLACEHOLDER|GROUPS?|NAMESPACE|PROJECT|CLUSTER|BUCKET|DOMAIN|ORG|REALM|SCHEMA|ADDRESS|CONTRACT|SYMBOL|PLAN|TIER|SDK|JOB|TASK|FUNCTION|LAMBDA|ROLES?|RULES?|CONFIG|OPTIONS|SETTINGS|PAGE|ROUTE|FORM|INPUT)$/
 const OTHER_KEY = /^(?:PRIMARY|FOREIGN|PUBLIC|PUB|SORT|PARTITION|CACHE|ROUTING|INDEX|UNIQUE|COMPOSITE|RANGE|OBJECT|LOOKUP|GROUP|SHARD|TRANSLATION)$/
 const saysSecret = (words: readonly string[]) => {
   const all = [...words]
@@ -55,6 +86,14 @@ const saysSecret = (words: readonly string[]) => {
   // PWD alone is the shell's folder
   return SECRET_WORD.test(last) && !(/^KEYS?$/.test(last) && OTHER_KEY.test(all.at(-2) ?? '')) && !(all.length === 1 && last === 'PWD')
 }
+// Whether a name may say it: a word for a password, a token or an API key with one behind it that no setting has.
+const OWN_WORD = /^(?:PASSWORDS?|PASSWD|PASSPHRASE|SECRETS?|TOKENS?|CREDENTIALS?)$|(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|(?:API|SECRET|ACCESS|AUTH|PRIVATE)KEY)$/
+const saysMaybe = (words: readonly string[]) => {
+  const at = words.findLastIndex((w, i) => OWN_WORD.test(w) || (w === 'KEY' && /^(?:API|SECRET|ACCESS|AUTH|PRIVATE|ENCRYPTION|SIGNING|LICENSE)$/.test(words[i - 1] ?? '')))
+  return at >= 0 && at < words.length - 1 && !words.slice(at + 1).some(w => ABOUT.test(w))
+}
+// letters and digits, or a symbol no name or address has
+const looksPassword = (s: string) => s.length >= 8 && !/\s/.test(s) && /[A-Za-z]/.test(s) && (/[0-9]/.test(s) || /[^\w./:,@+-]/.test(s))
 // A URL or a path under a key that names a webhook, or that calls the address itself a secret.
 const HOOK_WORD = /^(?:WEB)?HOOKS?$/
 const saysSecretPlace = (words: readonly string[]) => /^(?:URL|URI|ENDPOINT|LINK)$/.test(words.at(-1) ?? '') ? words.some(w => HOOK_WORD.test(w) || w === 'SECRET' || w === 'PRIVATE')
@@ -90,8 +129,10 @@ const isBenignUrl = (v: string) => {
   const seg = isDb || isLocalHost(host) ? LOCAL_URL_SEG : PUBLIC_URL_SEG
   return segs.length <= 3 && segs.every(s => seg.test(s) && !CAPABILITY_SEG.test(s))
 }
+// a name in camelCase or PascalCase (customerPortal, UserProfileV2), its words longer than those of a random run of letters
+const isCamel = (seg: string) => { const m = /^([A-Z]?[a-z]+(?:[A-Z][a-z]+)+)V?\d{0,3}$/.exec(seg); return !!m && m[1]!.length / m[1]!.match(/[A-Z]?[a-z]+/g)!.length >= 2.6 }
 const tokenLikeSegment = (seg: string) =>
-  !/^\d+$/.test(seg) && !/^(?:[A-Z][a-z]+){2,}V?\d{0,3}$/.test(seg) && !/^\d{8}T\d{4,6}Z?$/.test(seg) && (
+  !/^\d+$/.test(seg) && !/^(?:[A-Z][a-z]+){2,}V?\d{0,3}$/.test(seg) && !isCamel(seg) && !/^\d{8}T\d{4,6}Z?$/.test(seg) && (
   /^[0-9a-f]{10,}$/i.test(seg)
   || (seg.length >= 10 && /[a-z]/.test(seg) && /[A-Z]/.test(seg) && /[0-9]/.test(seg))
   || (seg.length >= 12 && /[a-z]/.test(seg) && /[A-Z]/.test(seg) && !/^[A-Z][a-z]+$/.test(seg))
@@ -110,7 +151,8 @@ const looksSecret = (words: readonly string[], value: string): boolean => {
   if (new RegExp(EXAMPLES[0]!.pattern).test(v) || /-----BEGIN [A-Z ]*PRIVATE KEY/.test(v)) return true
   if (/^(?:https?|wss?|postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|amqps?):\/\//.test(v)) return v.includes(',') ? v.split(',').some(x => looksSecret(words, x.trim())) : !isBenignUrl(v)
   if (CREDENTIALS.test(v) || /(?:password|passwd|pwd|secret|token|api_?key)=[^\s;&]{4,}/i.test(v)) return true
-  if (/^[\w.-]{2,}:(?=\S*\d)(?=\S*[A-Za-z])[A-Za-z][^\s:\/.-]{5,}$/.test(v)) return true
+  // user:password, where the name says so or the second part can't be an image's tag or a port
+  if (/^(?:AUTH|LOGIN|USERPASS|USERPWD|HTPASSWD)$/.test(words.at(-1) ?? '') ? /^[^\s:\/]+:[^\s\/]{4,}$/.test(v) && !/:\d{1,5}$/.test(v) : /^[\w.-]{2,}:(?=\S*\d)(?=\S*[A-Za-z])[A-Za-z][^\s:\/.-]{5,}$/.test(v)) return true
   if (UUID.test(v)) return words.some(w => /^(?:SECRET|CREDENTIALS?)$/.test(w))
   if (words.some(w => SHA_KEY.test(w)) && /^[0-9a-f]{7,40}$/i.test(v)) return false
   if (words.some(w => NAME_KEY.test(w)) && PLAIN_NAME.test(v)) return false
@@ -127,16 +169,11 @@ export const isEnvSecret = (key: string, value: string) => {
   if (holdsPh(value) || REF.test(value) || !ALNUM.test(value)) return false
   const words = wordsOf(key)
   if (saysSecret(words)) return strong(value) || (value.length >= WEAK_MIN && !COMMON.test(value))
+  if (saysMaybe(words) && looksPassword(value)) return true
   if (saysSecretPlace(words) && /^(?:[a-z][\w+.-]*:\/)?\//i.test(value)) return true
   return looksSecret(words, value)
 }
-// a double-quoted value as a shell or most dotenv readers take it: an escaped quote or backslash is itself, a `\n` stays
-const unquoted = (s: string) => s.replace(/\\(["\\$`])/g, '$1')
-export const envValues = (text: string) => text.split(/\r?\n/).flatMap(l => {
-  const r = ENV_LINE.exec(l)
-  const value = r && (r[2] === undefined ? r[3] ?? (r[4] ?? '').replace(/;$/, '') : unquoted(r[2]))
-  return r && value ? [{ key: r[1]!, value }] : []
-})
+export const envValues = (text: string) => text.split(/\r?\n/).flatMap(l => lineValues(l).filter(x => x.value))
 // The password in a URL, whatever parts its scheme has (`jdbc:mysql://`), in a DSN without one, or as
 // Oracle writes it (`jdbc:oracle:thin:user/password@…`).
 const CREDENTIALS = /^(?!mailto:)(?:(?:[a-z][a-z0-9+.-]*:)+\/\/)?[^\s\/?#:@]*:([^\s\/?#]+)@|^jdbc:oracle:\w+:[^\s\/@]+\/([^\s@]+)@/i

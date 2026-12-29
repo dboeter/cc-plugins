@@ -1549,6 +1549,17 @@ test('envValues reads KEY=value lines: export, quotes and comments', () => {
     { key: 'A', value: 'one' }, { key: 'B', value: 'two # kept' }, { key: 'C', value: 'three' },
     { key: 'D', value: 'four' }, { key: 'E', value: 'a#b' },
   ])
+  // more than one on a line
+  expect(envValues(`export A="one"; export B='two' C=three four # five`)).toEqual([{ key: 'A', value: 'one' }, { key: 'B', value: 'two' }, { key: 'C', value: 'three four' }])
+  expect(envValues('A="one" and more')).toEqual([])
+})
+
+test('a crafted line of an env file takes no time to speak of', () => {
+  for (const line of [`A="x"${' '.repeat(300_000)}y`, `A="${'x" '.repeat(100_000)}`, `A="${'\\"'.repeat(150_000)}`, `${'A="x\\" '.repeat(50_000)}`, `A=${' #'.repeat(150_000)}`, `A${' '.repeat(300_000)}`, `export${' '.repeat(300_000)}`]) {
+    const t = Date.now()
+    envValues(line)
+    expect([line.slice(0, 12), Date.now() - t < 1500]).toEqual([line.slice(0, 12), true])
+  }
 })
 
 // fs.list over the world's files: the entries right under a folder
@@ -2123,8 +2134,10 @@ test("the key's name decides: a value under one that says secret is masked, what
     ['PGPASSWORD', 'blue-horse-9'], ['MYSQL_PWD', 'blue-horse-9'], ['DB_PASSWORD_PROD', 'blue-horse-9'], ['API_KEY_2', 'blue-horse-9'], ['dbPassword', 'blue-horse-9'], ['spring.datasource.password', 'blue-horse-9'], ['TF_VAR_db_password', 'blue-horse-9'],
     ['GOOGLE_CREDENTIALS_BASE64', 'c2VydmljZQ' + 'c2VydmljZQ'], ['API_KEYS', 'key1abc,key2def'], ['GITHUB_APP_PRIVATE_KEY', '-----BEGIN RSA ' + 'PRIV' + 'ATE KEY-----'], ['DISCORD_WEBHOOK', 'https://discord.com/api/webhooks/1/x'],
     ['VAULT_SECRET_ID', '8f1c2d3e-1111-2222-3333-444455556666'], ['WALLET_MNEMONIC', 'abandon ability able about above absent'],
+    // which one it is, by a number, an environment or a name of its own
+    ...['DB_PASSWORD2', 'API_KEY1', 'DB_PASSWORD_QA', 'dbPassword3', 'PASSWORD_ACME', 'API_KEY_ACME', 'TOKEN_GITHUB'].map(k => [k, 'P@ssw' + '0rd123'] as const),
     // weak ones, from 10 characters up
-    ['ADMIN_PASSWORD', 'correct' + 'horsebattery'], ['LICENSE_KEY', 'QWERTY' + 'UIOPAS'], ['UNLOCK_PIN', '8392' + '017465'],
+    ['ADMIN_PASSWORD2', 'correct' + 'horsebattery'], ['ADMIN_PASSWORD', 'correct' + 'horsebattery'], ['LICENSE_KEY', 'QWERTY' + 'UIOPAS'], ['UNLOCK_PIN', '8392' + '017465'],
   ] as const) expect([key, isEnvSecret(key, value)]).toEqual([key, true])
 })
 
@@ -2137,7 +2150,7 @@ test('a name that holds a secret word but says something else leaves an ordinary
   for (const [key, value] of [
     ['PRIMARY_KEY', 'customer_id'], ['PARTITION_KEY', 'tenant-id-2'], ['CACHE_KEY', 'app:users:v2'], ['KEY_PREFIX', 'portal-cache'], ['API_KEY_HEADER', 'X-Api-Key-2'], ['SSH_KEY_NAME', 'my-laptop-key1'], ['HOTKEY', 'ctrl+shift+k'],
     ['TOKEN_ENDPOINT_AUTH_METHOD', 'client_secret_post'], ['TOKEN_URL', 'https://auth.example.com/oauth/token'], ['TOKEN_EXPIRES_IN', '7-days-max'], ['PASSWORD_MIN_LENGTH', '12-characters'], ['PASSWORD_RESET_URL', 'https://app.example.com/reset'],
-    ['SECRET_MANAGER', 'aws-secrets-manager'], ['SECRET_NAME', 'prod/db-creds'], ['JWT_ALGORITHM', 'RS256-default'], ['PWD', '/home/me/some-project2'],
+    ['SECRET_MANAGER', 'aws-secrets-manager'], ['SECRET_NAME', 'prod/db-creds'], ['SECRET_GROUP', 'team-a2-secrets'], ['PASSWORD_LOGIN', 'enabled-for-all'], ['TOKENS_PER_MINUTE', '200000'], ['TOKEN_BUCKET', 'my-bucket-2024'], ['MAP_PIN_ICON', 'marker-icon-2x.png'], ['JWT_ALGORITHM', 'RS256-default'], ['PWD', '/home/me/some-project2'],
   ] as const) expect([key, isEnvSecret(key, value)]).toEqual([key, false])
 })
 
@@ -2145,11 +2158,11 @@ test('under any other name only a value with the shape of a secret is masked', (
   for (const [key, value] of [
     ['AWS_ACCESS_KEY_ID', 'AK' + 'IA' + 'A'.repeat(16)], ['TWILIO_ACCOUNT_SID', 'AC' + HEX], ['SENTRY_DSN', 'https://' + HEX + '@o1.ingest.sentry.io/12'], ['MONGODB_URI', 'mongodb+srv://app:hunter22x@cluster0.example.net/db'],
     ['CLOUDINARY_URL', 'cloudinary://1234:' + MIXED + '@demo'], ['JDBC_URL', 'jdbc:postgresql://db:5432/app?user=x&password=abcd1234'], ['ADO', 'Server=db;User=sa;Password=blue-horse;'], ['MYSQL_DSN', 'app:hunter22@tcp(db:3306)/app'],
-    ['PASSWORD_HASH', '$2b$12$' + MIXED], ['ADMIN_LOGIN', 'Tr0ub4' + 'dor&3'], ['BASIC_AUTH', 'admin:hunter22'], ['AUTH', 'dXNlcjpw' + 'YXNz'], ['BLOB', 'aB3dE6+gH9j' + 'K2mN=='],
+    ['PASSWORD_HASH', '$2b$12$' + MIXED], ['ADMIN_LOGIN', 'Tr0ub4' + 'dor&3'], ['BASIC_AUTH', 'admin:hunter22'], ['BASIC_AUTH', 'admin:blue-horse-9'], ['AUTH', 'dXNlcjpw' + 'YXNz'], ['BLOB', 'aB3dE6+gH9j' + 'K2mN=='],
   ] as const) expect([key, isEnvSecret(key, value)]).toEqual([key, true])
   for (const [key, value] of [
     ['TWILIO_PHONE_NUMBER', '+15005550006'], ['ADMIN_EMAIL', 'admin@example.com'], ['VERCEL_URL', 'my-app-git-main-team.vercel.app'], ['AUTH0_DOMAIN', 'dev-abc12345.us.auth0.com'], ['KAFKA_BROKERS', 'broker1:9092,broker2:9092'],
-    ['SLACK_CHANNEL', '#deploys-2'], ['LOG_FORMAT', '%(asctime)s %(levelname)s'], ['DATE_FORMAT', '%Y-%m-%d'], ['PYTHONPATH', '/app/src:/app/lib'], ['ROLE_ARN', 'arn:aws:iam::123456789012:role/deploy-2'], ['MAIN_CLASS', 'com.example.MyBigApplicationV2'],
+    ['SLACK_CHANNEL', '#deploys-2'], ['APP_NAME', 'customerPortal'], ['MODULE', 'myAppUiKitDemo'], ['AUTH_HOST', 'auth-service:8080'], ['HTTP_AUTH', 'localhost:8080'], ['LOG_FORMAT', '%(asctime)s %(levelname)s'], ['DATE_FORMAT', '%Y-%m-%d'], ['PYTHONPATH', '/app/src:/app/lib'], ['ROLE_ARN', 'arn:aws:iam::123456789012:role/deploy-2'], ['MAIN_CLASS', 'com.example.MyBigApplicationV2'],
     ['RUNTIME', 'node:20-alpine'], ['PINNED', 'node:20@sha256:' + HEX + HEX], ['CONTACT', 'mailto:ops@example.com'], ['JDBC_PLAIN', 'jdbc:postgresql://db:5432/app'], ['MODEL', 'meta-llama/Meta-Llama-3.1-8B-Instruct'], ['CORS_ORIGIN', 'https://*.example.com'], ['STARTED_AT', '20261228T070000Z'], ['AZURE_TENANT_ID', '8f1c2d3e-1111-2222-3333-444455556666'],
   ] as const) expect([key, isEnvSecret(key, value)]).toEqual([key, false])
 })
