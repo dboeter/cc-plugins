@@ -1926,6 +1926,45 @@ test('isEnvSecret leaves benign config values readable while still masking secre
   }
 })
 
+// lines as common frameworks and services have them in their env files; values made up, split where a scanner would stop
+const HEX = '3f2a9c1e8b7d6a5f' + '4e3d2c1b0a9f8e7d', MIXED = 'aB3dE6gH9j' + 'K2mN5pQ8rS'
+test("the key's name decides: a value under one that says secret is masked, whatever it looks like", () => {
+  for (const [key, value] of [
+    ['STRIPE_SECRET_KEY', 'sk_test_' + MIXED], ['STRIPE_WEBHOOK_SECRET', 'whsec_' + MIXED], ['RAILS_MASTER_KEY', HEX], ['SECRET_KEY_BASE', HEX + HEX], ['SECRET_KEY', 'django-insecure-abc'], ['AWS_SECRET_ACCESS_KEY', MIXED + MIXED],
+    ['PGPASSWORD', 'blue-horse-9'], ['MYSQL_PWD', 'blue-horse-9'], ['DB_PASSWORD_PROD', 'blue-horse-9'], ['API_KEY_2', 'blue-horse-9'], ['dbPassword', 'blue-horse-9'], ['spring.datasource.password', 'blue-horse-9'], ['TF_VAR_db_password', 'blue-horse-9'],
+    ['GOOGLE_CREDENTIALS_BASE64', 'c2VydmljZQ' + 'c2VydmljZQ'], ['API_KEYS', 'key1abc,key2def'], ['GITHUB_APP_PRIVATE_KEY', '-----BEGIN RSA ' + 'PRIV' + 'ATE KEY-----'], ['DISCORD_WEBHOOK', 'https://discord.com/api/webhooks/1/x'],
+    ['VAULT_SECRET_ID', '8f1c2d3e-1111-2222-3333-444455556666'], ['WALLET_MNEMONIC', 'abandon ability able about above absent'],
+    // weak ones, from 10 characters up
+    ['ADMIN_PASSWORD', 'correct' + 'horsebattery'], ['LICENSE_KEY', 'QWERTY' + 'UIOPAS'], ['UNLOCK_PIN', '8392' + '017465'],
+  ] as const) expect([key, isEnvSecret(key, value)]).toEqual([key, true])
+})
+
+test('a weak value stays readable when it is short or a word a dev setup shares with everything else', () => {
+  for (const [key, value] of [['DB_PASSWORD', 'postgres'], ['REDIS_PASSWORD', 'null'], ['PIN_SECRET', '8392' + '0174'], ['DB_PASSWORD', 'Pa5' + 'wd!x'], ['SECRET_KEY', 'development'], ['POSTGRES_PASSWORD', 'postgresql'], ['USE_TOKEN', 'true']] as const)
+    expect([key, value, isEnvSecret(key, value)]).toEqual([key, value, false])
+})
+
+test('a name that holds a secret word but says something else leaves an ordinary value readable', () => {
+  for (const [key, value] of [
+    ['PRIMARY_KEY', 'customer_id'], ['PARTITION_KEY', 'tenant-id-2'], ['CACHE_KEY', 'app:users:v2'], ['KEY_PREFIX', 'portal-cache'], ['API_KEY_HEADER', 'X-Api-Key-2'], ['SSH_KEY_NAME', 'my-laptop-key1'], ['HOTKEY', 'ctrl+shift+k'],
+    ['TOKEN_ENDPOINT_AUTH_METHOD', 'client_secret_post'], ['TOKEN_URL', 'https://auth.example.com/oauth/token'], ['TOKEN_EXPIRES_IN', '7-days-max'], ['PASSWORD_MIN_LENGTH', '12-characters'], ['PASSWORD_RESET_URL', 'https://app.example.com/reset'],
+    ['SECRET_MANAGER', 'aws-secrets-manager'], ['SECRET_NAME', 'prod/db-creds'], ['JWT_ALGORITHM', 'RS256-default'], ['PWD', '/home/me/some-project2'],
+  ] as const) expect([key, isEnvSecret(key, value)]).toEqual([key, false])
+})
+
+test('under any other name only a value with the shape of a secret is masked', () => {
+  for (const [key, value] of [
+    ['AWS_ACCESS_KEY_ID', 'AK' + 'IA' + 'A'.repeat(16)], ['TWILIO_ACCOUNT_SID', 'AC' + HEX], ['SENTRY_DSN', 'https://' + HEX + '@o1.ingest.sentry.io/12'], ['MONGODB_URI', 'mongodb+srv://app:hunter22x@cluster0.example.net/db'],
+    ['CLOUDINARY_URL', 'cloudinary://1234:' + MIXED + '@demo'], ['JDBC_URL', 'jdbc:postgresql://db:5432/app?user=x&password=abcd1234'], ['ADO', 'Server=db;User=sa;Password=blue-horse;'], ['MYSQL_DSN', 'app:hunter22@tcp(db:3306)/app'],
+    ['PASSWORD_HASH', '$2b$12$' + MIXED], ['ADMIN_LOGIN', 'Tr0ub4' + 'dor&3'], ['BASIC_AUTH', 'admin:hunter22'], ['AUTH', 'dXNlcjpw' + 'YXNz'], ['BLOB', 'aB3dE6+gH9j' + 'K2mN=='],
+  ] as const) expect([key, isEnvSecret(key, value)]).toEqual([key, true])
+  for (const [key, value] of [
+    ['TWILIO_PHONE_NUMBER', '+15005550006'], ['ADMIN_EMAIL', 'admin@example.com'], ['VERCEL_URL', 'my-app-git-main-team.vercel.app'], ['AUTH0_DOMAIN', 'dev-abc12345.us.auth0.com'], ['KAFKA_BROKERS', 'broker1:9092,broker2:9092'],
+    ['SLACK_CHANNEL', '#deploys-2'], ['LOG_FORMAT', '%(asctime)s %(levelname)s'], ['DATE_FORMAT', '%Y-%m-%d'], ['PYTHONPATH', '/app/src:/app/lib'], ['ROLE_ARN', 'arn:aws:iam::123456789012:role/deploy-2'], ['MAIN_CLASS', 'com.example.MyBigApplicationV2'],
+    ['RUNTIME', 'node:20-alpine'], ['MODEL', 'meta-llama/Meta-Llama-3.1-8B-Instruct'], ['CORS_ORIGIN', 'https://*.example.com'], ['STARTED_AT', '20261228T070000Z'], ['AZURE_TENANT_ID', '8f1c2d3e-1111-2222-3333-444455556666'],
+  ] as const) expect([key, isEnvSecret(key, value)]).toEqual([key, false])
+})
+
 test('env seeding leaves benign URLs, addresses, paths and timezones readable in a session', async ($, on) => {
   const env = [
     'GITHUB_TOKEN=' + GH,

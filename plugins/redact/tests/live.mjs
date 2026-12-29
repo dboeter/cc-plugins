@@ -85,15 +85,15 @@ const scenarios = {
     ], { args: BYPASS })
     // a placeholder has to stand there too: a command that printed nothing holds no value either
     for (const s of SHAPES) check(`a value is masked ${s.name}`, !run.result(s.name).includes(s.raw) && run.result(s.name).includes('REDACT_'), s.gap)
-    check('an ordinary setting stays readable', run.result('cat .env').includes('APP_NAME=customer-portal'), 'T-434')
-    check('a weak password is masked where the key says it is one', !run.result('cat .env').includes(weak), 'T-434')
+    check('an ordinary setting stays readable', run.result('cat .env').includes('APP_NAME=customer-portal'))
+    check('a weak password is masked where the key says it is one', !run.result('cat .env').includes(weak) && run.result('cat .env').includes(':?ADMIN_PASSWORD}'))
     check("a subfolder's .env is masked", ['cut in apps/web', 'cat apps/web/.env', 'Read apps/web/.env'].filter(n => run.result(n).includes(deeper) || !run.result(n).includes(':?WEB_SECRET}')))
     check('and no request holds its value', run.sent(deeper))
   },
 
   // passwords that hold shell characters, in every place of a command
   async passwords(check) {
-    const words = { PW_PLAIN: PW, PW_APOS: "it's-4Secret", PW_DOLLAR: 'Pa$$w0rd9x', PW_VAR: 'ab$HOME-12cd', PW_QUOTE: 'ab"cd-12ef', PW_BACKSLASH: 'ab\\\\cd-12ef', PW_SUBST: 'x$(touch PWNED)9a' }
+    const words = { PLAIN_PW: PW, APOS_PW: "it's-4Secret", DOLLAR_PW: 'Pa$$w0rd9x', VAR_PW: 'ab$HOME-12cd', QUOTE_PW: 'ab"cd-12ef', BACKSLASH_PW: 'ab\\\\cd-12ef', SUBST_PW: 'x$(touch PWNED)9a' }
     const env = Object.entries(words).map(([k, v]) => v.includes("'") ? `${k}="${v}"\n` : `${k}='${v}'\n`).join('')
     const quotes = {
       'in double quotes': (p, to) => `printf %s "${p}" > ${to}`, 'in single quotes': (p, to) => `printf %s '${p}' > ${to}`, 'outside quotes': (p, to) => `printf %s ${p} > ${to}`,
@@ -106,13 +106,13 @@ const scenarios = {
       const w = world({ '.env': env }), keys = Object.keys(words), at = Object.keys(places)
       const run = await w.run('go', [
         bash('cat .env'), ...at.flatMap((place, j) => keys.map((k, i) => bash(places[place](ph(i + 1, k), `${k}-${j}`), `${k} ${place}`))),
-        ...mode === 'bypass mode' ? [use('Monitor', { command: `printf %s '${ph(7, 'PW_SUBST')}' > watched; echo up`, description: 'watch', timeout_ms: 5000, persistent: false }, 'Monitor'), bash('sleep 0.5', 'wait for it')] : [], say('done'),
+        ...mode === 'bypass mode' ? [use('Monitor', { command: `printf %s '${ph(7, 'SUBST_PW')}' > watched; echo up`, description: 'watch', timeout_ms: 5000, persistent: false }, 'Monitor'), bash('sleep 0.5', 'wait for it')] : [], say('done'),
       ], { args })
       at.forEach((place, j) => {
         const lost = keys.filter(k => w.text(`${k}-${j}`)?.replace(/\n$/, '') !== words[k])
         check(`${mode}: every password arrives ${place}`, lost.map(k => `${k} (${run.result(`${k} ${place}`).slice(0, 80)})`))
       })
-      if (mode === 'bypass mode') check(`${mode}: one arrives in a Monitor command`, w.text('watched') === words.PW_SUBST)
+      if (mode === 'bypass mode') check(`${mode}: one arrives in a Monitor command`, w.text('watched') === words.SUBST_PW)
       check(`${mode}: nothing in a password runs`, w.text('PWNED') === undefined)
       check(`${mode}: no request holds one`, Object.values(words).flatMap(v => run.sent(v)))
     }))

@@ -1022,25 +1022,40 @@ export const composeEnvFiles = (text: string) => {
   })
   return out
 }
-// `KEY=value`, `export` before it allowed; a quoted value runs to its closing quote, an unquoted
-// one to a ` #` comment (`a#b` is one value). A value with a line break in its quotes is skipped,
-// not half read.
-const ENV_LINE = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'#](?:.*?\S)?)?)(?:\s+#.*)?\s*$/
+// `KEY=value`, `export` before it allowed; a quoted value runs to its closing quote, whatever `;` or
+// `#` follows it, and an unquoted one to a ` #` comment (`a#b` is one value). A value with a line
+// break in its quotes is skipped, not half read.
+const ENV_LINE = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(?:(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\s*(?:[;#].*)?|([^\s"'#](?:.*?\S)?)?(?:\s+#.*)?)\s*$/
 // a value that only names another (`${OTHER}`, `$OTHER`) or runs a command (`$(cat key)`, an
 // `.envrc`'s) holds no secret of its own
 const REF = /^\$\{?\w+\}?$|^\$\(|^`/
-// Word-bounded credential key names: benign-value exemptions never apply to these
-// (except *_FILE / *_DIR — or *_PATH on non-hook keys — for benign filesystem paths like SSL_PRIVATE_KEY_PATH).
-const SECRET_KEY = /(?:^|[_.-])(?:SECRET|TOKEN|KEY|PASS|PASSWORD|PASSWD|PWD|CREDENTIAL|CREDENTIALS|WEBHOOK|HOOK|DSN|SIGNING|PRIVATE|COOKIE|BEARER)(?:$|[_.-])/i
-const HOOK_KEY = /(?:^|[_.-])(?:WEBHOOK|HOOK)(?:$|[_.-])/i
-const PATH_KEY = /(?:^|_)(?:PATH|FILE|DIR)$/i
+// The words of a key: DB_PASSWORD, db.password, dbPassword.
+const wordsOf = (key: string) => key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase().split(/[_.-]+/).filter(Boolean)
+// What a key's last word says of its value; the words after it that say which one it is
+// (DB_PASSWORD_PROD, API_KEY_2, SECRET_KEY_BASE) are passed over. KEY says it only where the word
+// before it does not make it a key of another kind. A word run together with another counts where
+// it can't be the end of an ordinary one (PGPASSWORD).
+const SECRET_WORD = /^(?:PASS|PASSWORDS?|PASSWD|PWD|PW|PASSPHRASE|PASSCODE|SECRETS?|TOKENS?|KEYS?|CREDENTIALS?|BEARER|PIN|SALT|PEPPER|MNEMONIC)$|(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|(?:API|SECRET|ACCESS|AUTH|PRIVATE)KEY)$/
+const WHICH = /^(?:V?\d+|DEV|DEVELOPMENT|TEST|TESTING|STAGING|STAGE|PROD|PRODUCTION|LOCAL|LIVE|SANDBOX|CI|OLD|NEW|PREVIOUS|CURRENT|NEXT|BACKUP|PRIMARY|SECONDARY|DEFAULT|MAIN|BASE|BASE64|B64|HEX|RAW|PLAIN|VALUE|ENCRYPTED)$/
+const OTHER_KEY = /^(?:PRIMARY|FOREIGN|PUBLIC|PUB|SORT|PARTITION|CACHE|ROUTING|INDEX|UNIQUE|COMPOSITE|RANGE|OBJECT|LOOKUP|GROUP|SHARD|TRANSLATION)$/
+const saysSecret = (words: readonly string[]) => {
+  const all = [...words]
+  while (all.length > 1 && WHICH.test(all.at(-1)!)) all.pop()
+  const last = all.at(-1) ?? ''
+  // PWD alone is the shell's folder
+  return SECRET_WORD.test(last) && !(/^KEYS?$/.test(last) && OTHER_KEY.test(all.at(-2) ?? '')) && !(all.length === 1 && last === 'PWD')
+}
+// A URL or a path under a key that names a webhook, or that calls the address itself a secret.
+const HOOK_WORD = /^(?:WEB)?HOOKS?$/
+const saysSecretPlace = (words: readonly string[]) => /^(?:URL|URI|ENDPOINT|LINK)$/.test(words.at(-1) ?? '') ? words.some(w => HOOK_WORD.test(w) || w === 'SECRET' || w === 'PRIVATE')
+  : words.some(w => HOOK_WORD.test(w)) && !/^(?:FILE|DIR)$/.test(words.at(-1) ?? '')
 // Safe DNS label: lowercase letters/hyphens, at most 24 chars, optional short trailing digit suffix (e.g. us-east-1, db1, s3).
 const SAFE_HOST_LABEL = /^[a-z](?:[a-z-]{0,21}[a-z])?(?:-[0-9]{1,2}|[0-9])?$/
 const SAFE_IPV4 = /^(?:\d{1,3}\.){3}\d{1,3}$/
 const SAFE_IPV6 = /^\[[0-9a-fA-F:]+\]$/
 const isSafeHost = (host: string, allowSingleLabel: boolean) => {
   if (host === 'localhost' || SAFE_IPV4.test(host) || SAFE_IPV6.test(host)) return true
-  const labels = host.split('.')
+  const labels = host.replace(/^\*\./, '').split('.')
   if (!allowSingleLabel && labels.length < 2) return false
   return labels.every(l => l.length <= 24 && SAFE_HOST_LABEL.test(l))
 }
@@ -1050,10 +1065,10 @@ const DB_SCHEME = /^(?:postgres(?:ql)?|mysql|mariadb|mongodb|redis|rediss|amqps?
 const isLocalHost = (host: string) =>
   host === 'localhost' || /^127\./.test(host) || host === '0.0.0.0' || host === '[::1]' || /\.(?:local|localhost|internal)$/.test(host)
 // For local/private hosts and database schemes, ordinary short lowercase segments (e.g. /myapp_dev, /0) are safe.
-// For public web/ws hosts, only generic API route segments pass so capability paths like /private-alerts stay masked.
+// For public web/ws hosts, a version or one plain word is (/v1, /customers), so capability paths like /private-alerts stay masked.
 const LOCAL_URL_SEG = /^(?:v\d{1,2}|[a-z][a-z_-]{0,14}|\d{1,4})$/
-const PUBLIC_URL_SEG = /^(?:v\d{1,2}|api|graphql|gql|rpc|trpc|rest|ws|wss|hmr|auth|oauth|oauth2|oidc|sso|health|healthz|ready|readyz|status|metrics|docs|swagger|openapi)$/
-const CAPABILITY_SEG = /^(?:hooks?|webhooks?|catch|callback|callbacks)$/
+const PUBLIC_URL_SEG = /^(?:v\d{1,2}|oauth2|[a-z]{2,12})$/
+const CAPABILITY_SEG = /^(?:hooks?|webhooks?|catch|callback|callbacks)$|secret|private/
 const isBenignUrl = (v: string) => {
   const m = URL_PARTS.exec(v)
   if (!m) return false
@@ -1062,62 +1077,54 @@ const isBenignUrl = (v: string) => {
   if (!isSafeHost(host, isDb)) return false
   if (!path || path === '/') return true
   const segs = path.replace(/^\/+|\/+$/g, '').split('/')
-  if (segs.length > 3) return false
-  if (isDb || isLocalHost(host)) return segs.every(s => LOCAL_URL_SEG.test(s) && !CAPABILITY_SEG.test(s))
-  return segs.every(s => PUBLIC_URL_SEG.test(s))
+  const seg = isDb || isLocalHost(host) ? LOCAL_URL_SEG : PUBLIC_URL_SEG
+  return segs.length <= 3 && segs.every(s => seg.test(s) && !CAPABILITY_SEG.test(s))
 }
-// IPv4, bracketed IPv6, localhost[:port], or lowercase safe-label dotted host:port (mandatory port avoids dotted tokens like SG.xxx.yyy).
-const PLAIN_ADDR = /^(?:(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?|\[[0-9a-fA-F:]+\](?::\d{1,5})?|localhost(?::\d{1,5})?|([a-z0-9-]+(?:\.[a-z0-9-]+)+):\d{1,5})$/
-const isBenignAddr = (v: string) => {
-  const m = PLAIN_ADDR.exec(v)
-  return !!m && (!m[1] || isSafeHost(m[1], false))
-}
-// Clear filesystem path starting with ./, ../, ~/, or / with at least two segments (plus file: / sqlite:// local DB paths).
-const PLAIN_PATH = /^(?:(?:\.\.?|~)(?:\/[A-Za-z0-9._-]+)+|(?:\/[A-Za-z0-9._-]+){2,})\/?$/
 const tokenLikeSegment = (seg: string) =>
+  !/^\d+$/.test(seg) && !/^(?:[A-Z][a-z]+){2,}V?\d{0,3}$/.test(seg) && !/^\d{8}T\d{4,6}Z?$/.test(seg) && (
   /^[0-9a-f]{10,}$/i.test(seg)
   || (seg.length >= 10 && /[a-z]/.test(seg) && /[A-Z]/.test(seg) && /[0-9]/.test(seg))
-  || (seg.length >= 12 && /[a-z]/.test(seg) && /[A-Z]/.test(seg) && !/^[A-Z][a-z]+(?:[-_][A-Z][a-z]+)*$/.test(seg))
-  || (seg.length >= 16 && /[A-Za-z]/.test(seg) && /[0-9]/.test(seg))
-const isBenignPath = (v: string) => {
-  const p = v.startsWith('file:') ? v.slice(5) : v.startsWith('sqlite://') ? v.slice(9) : v
-  return PLAIN_PATH.test(p) && !p.split('/').some(tokenLikeSegment)
-}
-const PLAIN_DATE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/
-const PLAIN_TZ = /^(?:(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)\/[A-Z][A-Za-z_-]{1,23}(?:\/[A-Z][A-Za-z_-]{1,23})?|Etc\/(?:UTC|GMT(?:[+-]\d{1,2})?))$/
-const isBenignTz = (v: string) => PLAIN_TZ.test(v) && !v.split('/').some(tokenLikeSegment)
-const PLAIN_LOCALE = /^[a-z]{2,3}(?:_[A-Z]{2})?\.(?:UTF-?8|ASCII|ISO-8859-\d+)$/i
-const PLAIN_REGION = /^(?:(?:us|eu|ap|ca|sa|me|af|il|cn|us-gov)-(?:north|south|east|west|central|northeast|northwest|southeast|southwest)-\d|(?:us|europe|asia|australia|northamerica|southamerica|me|africa)-(?:north|south|east|west|central|northeast|northwest|southeast|southwest)\d)$/
-const PLAIN_SEMVER = /^v?\d+\.\d+\.\d+(?:-[a-z0-9.]{1,12})?$/
-// A container image: `name:tag` alone reads like `user:pass`, so under an IMAGE key only, or with a
-// registry or path (`ghcr.io/org/img:tag`) or a digest (`img@sha256:…`); a token-like tag is no tag.
-const IMAGE_REF = /^(?:[a-z0-9]+(?:[._-][a-z0-9]+)*(?::\d{1,5})?\/)*[a-z0-9]+(?:[._-][a-z0-9]+)*(?::([\w][\w.-]{0,127}))?(?:@sha256:[0-9a-f]{64})?$/
-const IMAGE_KEY = /(?:^|[_.-])(?:IMAGE|IMG)(?:$|[_.-])/i
-const isBenignImage = (key: string, v: string) => {
-  const m = IMAGE_REF.exec(v)
-  return !!m && (IMAGE_KEY.test(key) || v.includes('/') || v.includes('@')) && !(m[1] && tokenLikeSegment(m[1]))
-}
-// a comma list of benign URLs (CORS_ORIGINS=http://localhost:3000,http://localhost:5173)
-const isBenignUrlList = (v: string) => v.includes(',') && v.split(',').every(x => isBenignUrl(x.trim()))
+  || (seg.length >= 12 && /[a-z]/.test(seg) && /[A-Z]/.test(seg) && !/^[A-Z][a-z]+$/.test(seg))
+  || (seg.length >= 16 && /[A-Za-z]/.test(seg) && /[0-9]/.test(seg)))
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 // a commit's hex SHA under a key that names one
-const SHA_KEY = /(?:^|[_.-])(?:SHA|COMMIT|REV|REVISION)(?:$|[_.-])/i
+const SHA_KEY = /^(?:SHA|COMMIT|REV|REVISION)$/
 // a profile or bucket name: lowercase words and digits (AWS_PROFILE=dev-admin2, BUCKET=my-bucket-2024)
-const NAME_KEY = /(?:^|[_.-])(?:PROFILE|BUCKET)(?:$|[_.-])/i
+const NAME_KEY = /^(?:PROFILE|BUCKET)$/
 const PLAIN_NAME = /^[a-z0-9]+(?:[._-][a-z0-9]+){0,7}$/
-export const isEnvSecret = (key: string, value: string) => {
-  if (holdsPh(value) || REF.test(value) || !strong(value)) return false
-  const secretKey = SECRET_KEY.test(key)
-  if (isBenignPath(value) && (!secretKey || (PATH_KEY.test(key) && !HOOK_KEY.test(key)))) return false
-  if (secretKey) return true
-  if (isBenignUrl(value) || isBenignAddr(value) || PLAIN_DATE.test(value) || isBenignTz(value) || PLAIN_LOCALE.test(value) || PLAIN_REGION.test(value) || PLAIN_SEMVER.test(value)) return false
-  if (isBenignImage(key, value) || isBenignUrlList(value)) return false
-  if (SHA_KEY.test(key) && /^[0-9a-f]{7,40}$/i.test(value)) return false
-  if (NAME_KEY.test(key) && PLAIN_NAME.test(value)) return false
-  return true
+// Whether a value has the shape of a real secret, whatever its key: a vendor's token, a private key,
+// a URL that is no plain address, a password in a connection string or behind a user's name, a run
+// of characters no word or name has, or one with every kind of character in it.
+const looksSecret = (words: readonly string[], v: string): boolean => {
+  if (new RegExp(EXAMPLES[0]!.pattern).test(v) || /-----BEGIN [A-Z ]*PRIVATE KEY/.test(v)) return true
+  if (/^(?:https?|wss?|postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|amqps?):\/\//.test(v)) return v.includes(',') ? v.split(',').some(x => looksSecret(words, x.trim())) : !isBenignUrl(v)
+  if (/^(?:[\w+.-]+:\/\/)?[^\s\/:@]*:[^\s@\/]+@/.test(v) || /(?:password|passwd|pwd|secret|token|api_?key)=[^\s;&]{4,}/i.test(v)) return true
+  if (/^[\w.-]{2,}:(?=\S*\d)(?=\S*[A-Za-z])[A-Za-z][^\s:\/.-]{5,}$/.test(v)) return true
+  if (UUID.test(v)) return words.some(w => /^(?:SECRET|CREDENTIALS?)$/.test(w))
+  if (words.some(w => SHA_KEY.test(w)) && /^[0-9a-f]{7,40}$/i.test(v)) return false
+  if (words.some(w => NAME_KEY.test(w)) && PLAIN_NAME.test(v)) return false
+  const text = v.replace(/@sha256:[0-9a-f]{64}$/, '')
+  return text.split(/[^A-Za-z0-9]+/).some(tokenLikeSegment) || (/^[A-Za-z0-9+\/]{12,}={0,2}$/.test(text) && /[+=]/.test(text) && tokenLikeSegment(text.replace(/[+\/=]/g, '')))
+    || (text.length >= 8 && !/[\s()[\]{}\\]/.test(text) && [/[a-z]/, /[A-Z]/, /[0-9]/, /[!#$%^&*?~`|<>;'"]/].every(k => k.test(text)))
 }
+// Words a dev setup uses as a password, which masked would vanish from the whole session.
+const COMMON = /^(?:development|production|postgresql|elasticsearch|administrator|application|environment|placeholder)$/i
+// Whether an env value goes in the vault: the key's name decides. Under one that says secret, any
+// value of 8 characters of two kinds (`strong`), and a weak one from this length up: shorter, a word
+// such as `postgres` would be masked everywhere. Under any other, one that looks like a secret.
+const WEAK_MIN = 10
+export const isEnvSecret = (key: string, value: string) => {
+  if (holdsPh(value) || REF.test(value) || !ALNUM.test(value)) return false
+  const words = wordsOf(key)
+  if (saysSecret(words)) return strong(value) || (value.length >= WEAK_MIN && !COMMON.test(value))
+  if (saysSecretPlace(words) && /^(?:[a-z][\w+.-]*:\/)?\//i.test(value)) return true
+  return looksSecret(words, value)
+}
+// a double-quoted value as a shell or most dotenv readers take it: an escaped quote or backslash is itself, a `\n` stays
+const unquoted = (s: string) => s.replace(/\\(["\\$`])/g, '$1')
 export const envValues = (text: string) => text.split(/\r?\n/).flatMap(l => {
   const r = ENV_LINE.exec(l)
-  const value = r && (r[2] ?? r[3] ?? r[4] ?? '')
+  const value = r && (r[2] === undefined ? r[3] ?? (r[4] ?? '').replace(/;$/, '') : unquoted(r[2]))
   return r && value ? [{ key: r[1]!, value }] : []
 })
 // What a URL holds that is secret on its own, and comes back without the rest of it: the password in it (or in a DSN without
@@ -1131,10 +1138,10 @@ const urlParts = (v: string): { text: string; suffix: string }[] => {
     .flatMap(([name, x]) => [...new Set([plain(x!), x!])].map(text => ({ text, suffix: `_${name}` })))
     .concat(own && bare ? [{ text: bare, suffix: '' }] : [])
 }
-// Puts each secret-shaped value of the env files at `dir` (and those its compose files name) in the vault, under its key as label
+// Puts each value of the env files at `dir` that is a secret (isEnvSecret) (and those its compose files name) in the vault, under its key as label
 // (`${REDACT_n:?GITHUB_TOKEN}`, ENV where the key is no label), so it is masked wherever it comes back
-// with no rule on. Only a `strong` value: `PORT=3000` or `DEBUG=true`, vaulted, would mask
-// every 3000 and true all session. A value the vault holds keeps its placeholder. The number added.
+// with no rule on. No other value: `PORT=3000` or `DEBUG=true`, vaulted, would mask every 3000 and
+// true all session. A value the vault holds keeps its placeholder. The number added.
 // Run again before every prompt with the session's `seen`: a file is read only when its time or
 // size changed since, and only then are its values put in. A key in `skip` (envSkip) is never put
 // in; the pane's forget adds a seeded value's key there, so it stays out when its file changes.
@@ -2270,7 +2277,7 @@ export const register: Register = (on, options) => {
               <Box flexShrink={1}>{para(`.env files${here ? ` in ${here}` : ''}`)}</Box>
               <Box flexShrink={0}>{toggle('env', kept.envOn !== false, kept.envOn === false ? 'turn on' : 'turn off', async () => redraw(await envTurn($, kept, kept.envOn === false)))}</Box>
             </Box>}
-            {tip('Masks values that look like secrets, with no rule. Values already masked stay masked when you turn it off.')}
+            {tip('Masks the values whose key says they are secret, and any that looks like one, with no rule. Values already masked stay masked when you turn it off.')}
           </Box>
           {/* only when the option is set: an empty section of an advanced option was noise to a new user (Help names it) */}
           {settings.length > 0 && <Box flexDirection="column">
