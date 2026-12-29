@@ -8,8 +8,9 @@ export const THEIRS = "(another session's value, withheld by redact)"
 // key cut short (`grep -o 'KEY.*'`), escaped in another JSON text, quoted as Python prints it or as jq's to_entries splits it.
 const ENTRY = /(?<![\w{$.-])(?=\d{0,80}[A-Z_])([A-Z0-9_]{1,80})\}\\{0,8}["'](?:\s{0,40},\s{0,40}\\{0,8}["']value\\{0,8}["'])?\s{0,40}:\s{0,40}(\\{0,8}["'])/g
 export const holdsEntry = (s: string) => s.search(ENTRY) >= 0
-// what stands before a placeholder on a line of the store itself, a line number or a path as grep prints them in front of it
-const LINE_START = /^(?:[^\s"']{0,300}[:-](?:\d+[:-])?|\s*\d+(?:\t|→))?\s*["']\$\{!?REDACT_\d+[a-z]*:\?$/
+// What stands before a placeholder on a line of the store itself: its indent of six, and a line number or a path as grep prints
+// them in front of it. Other JSON with a placeholder as a key, in a plan or an old transcript, stands less deep.
+const LINE_START = /^(?:[^\s"']{0,300}[:-](?:\d+[:-])?|\s*\d+(?:\t|→))? {6}["']\$\{!?REDACT_\d+[a-z]*:\?$/
 // What a caller knows of an entry it finds. `isNamed`: the text comes from the store. `isTheirs`: whether a value, or one cut
 // short at the line's end, is another session's. `isOurs`: whether a placeholder is this session's, for a text that was masked before.
 export type Judge = { isNamed: boolean; isTheirs: (value: string, isCut: boolean) => boolean; isOurs?: (placeholder: string) => boolean }

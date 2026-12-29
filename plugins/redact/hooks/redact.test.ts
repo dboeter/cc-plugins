@@ -309,9 +309,8 @@ test('a held value spanning lines masks as Read, grep -n or an indent shows it, 
   const crlf = fresh()
   mask(key.replace(/\n/g, '\r\n'), crlf, [block])
   expect(mask(shown((l, i) => `${i + 1}\t${l}`), crlf, [])).toBe(`1\t${ph('SECRET')}`)
-  // a line run into a word is not the value's line
-  const glued = shown((l, i) => i === 2 ? `x${l}` : l)
-  expect(mask(glued, h, [])).toBe(glued)
+  // with a line run into a word it is not the whole key, and each line of it is masked on its own; its head and foot say nothing
+  expect(mask(shown((l, i) => i === 2 ? `x${l}` : l), h, [])).toBe(`${lines[0]}\n${ph('SECRET', '1b')}\nx${ph('SECRET', '1c')}\n${lines[3]}`)
   // a caseless one in another case, as Read shows it, masks as a variant: restore gives back the
   // lines in that case, without the prefixes, and with the value's own line breaks
   const ci = fresh()
@@ -917,9 +916,9 @@ test("a vault that can't be read refuses only a call that carries a placeholder"
   on('session.id', () => ({ value: 's1' }))
   on('store.get', () => { throw new Error('store down') })
   const ran: any[] = []
-  on('tool.call', async (_$: any, e: any) => { ran.push(e); return { result: {} } as any })
+  on('tool.call', async (_$: any, e: any) => { ran.push(e); return { result: { stdout: 'a.txt' }, text: 'a.txt' } as any })
   const plain: any = await $.tool.call({ tool: 'Bash', command: 'ls' } as any)
-  expect(plain.deny).toBeUndefined()
+  expect([plain.deny, plain.isError, plain.result, plain.text]).toEqual([undefined, undefined, { stdout: 'a.txt' }, 'a.txt'])
   expect(ran.map(e => e.command)).toEqual(['ls'])
   const carried: any = await $.tool.call({ tool: 'Bash', command: `echo ${ph('API_KEY')}` } as any)
   expect(carried.deny).toContain('did not run')
@@ -941,6 +940,104 @@ test("a tool's own record holds placeholders, a new value's too; the tool got th
   expect(((await $.tool.call({ tool: 'Write', file_path: '/a', content: `k=${ph('API_KEY')}` } as any)) as any).result.content).toBe(`k=${ph('API_KEY')}`)
   expect(((await $.tool.call({ tool: 'Agent', description: 'd', prompt: `use ${ph('API_KEY')}`, subagent_type: 'x' } as any)) as any).result.prompt).toBe(`use ${ph('API_KEY')}`)
   expect(ran[2].prompt).toBe(`use ${GH}`)
+})
+
+test('a part of a private key is masked line by line, as `tail`, a patch or a JSON string shows it, and restores to that part', () => {
+  const body = ['MIIEv' + 'QIBADANBgkqhkiG9w0BAQEFAASCBKcw', 'ggSjAgEAAoIBAQ' + 'C7abcDEF123ghi/KL', 'q2' + 'Zx9QwLm7Kp+Vb5NTt5Uu6Vv7Ww8Xx9='], key = ['-----BEGIN ' + 'PRIV' + 'ATE KEY-----', ...body, '-----END ' + 'PRIV' + 'ATE KEY-----'].join('\n')
+  const held = () => { const h = fresh(); mask(key, h, [pat('-----BEGIN [\\s\\S]*?-----END [A-Z ]+-----', 'PEM')]); return h }
+  for (const [text, want] of [
+    [`${body[1]}\n${body[2]}\n-----END`, `${ph('PEM', '1b')}\n${ph('PEM', '1c')}\n-----END`], [` ${body[2]}\n+new line`, ` ${ph('PEM', '1b')}\n+new line`],
+    [JSON.stringify({ a: `${body[0]}\n${body[1]}` }).replaceAll('/', '\\/'), `{"a":"${ph('PEM', '1b')}\\n${ph('PEM', '1c')}"}`],
+  ] as const) {
+    const h = held()
+    expect(mask(text, h, [])).toBe(want)
+    expect(restore(want, h)).toBe(text)
+  }
+  // the whole key stays one placeholder
+  expect(mask(`a\n${key}\nb`, held(), [])).toBe(`a\n${ph('PEM')}\nb`)
+})
+
+test("the answer to a question that holds a masked value is found under the question in the tool's record", async ($, on) => {
+  world(on, HOLDS_GH)
+  const record = (q: string) => ({ questions: [{ question: q, header: 'Key', options: [{ label: 'Yes', description: 'd' }, { label: 'No', description: 'd' }] }], answers: { [q]: 'Yes' }, annotations: { [q]: { notes: 'soon' } } })
+  on('tool.call', async () => ({ result: record(`Rotate ${GH} now?`) }) as any)
+  const r: any = await $.tool.call({ tool: 'AskUserQuestion', questions: [{ question: `Rotate ${ph('API_KEY')} now?` }] } as any)
+  expect(r.result).toEqual(record(`Rotate ${ph('API_KEY')} now?`))
+})
+
+// A plan's file outlives its session. A is the session that wrote it; B has another value under the same number and label.
+const [PLAN_A, PLAN_B] = ['3b1cf2a0-1111-4222-8333-444455556666', '9d8e7f60-1111-4222-8333-444455556666'], PLAN = '/h/.claude/plans/make-it-tidy-quill.md'
+const stamped = (label: string, n: number | string = 1, of = PLAN_A) => ph(label, `${n}@${of.slice(0, 8)}`)
+const planning = ($: any, on: any, given: Record<string, string> = {}, id = PLAN_A) => {
+  const w = world(on, { [`vault:${PLAN_A}`]: { at: 39 * DAY, n: 1, ph: { [ph('API_KEY')]: GH } }, [`vault:${PLAN_B}`]: { at: 39 * DAY, n: 1, ph: { [ph('API_KEY')]: ACME } } }, given)
+  w.session.id = id
+  const rows = mock.session(on), ran: any[] = []
+  let printed = ''
+  on('tool.call', async (_: any, e: any) => { ran.push(e); if (e.tool === 'Write') w.files.set(e.file_path, e.content); if (e.tool === 'Edit') { const t = w.files.get(e.file_path)!; if (!t.includes(e.old_string)) return { isError: true, result: 'String to replace not found', text: 'String to replace not found' } as any; w.files.set(e.file_path, t.replace(e.old_string, () => e.new_string)) } return { result: { stdout: printed }, text: printed } as any })
+  const row = async (text: string, door = 'prompt', tool = '') => { await $.session.append({ door, origin: tool ? { kind: 'tool', tool } : { kind: 'composer' }, uuid: 'u1', message: { type: 'user', role: 'user', content: tool ? [{ type: 'tool_result', tool_use_id: 't1', content: [{ type: 'text', text }] }] : [{ type: 'text', text }] } } as any); const c = (rows.appended() as any[]).at(-1).message.content[0]; return c.text ?? c.content[0].text }
+  // a call, and what Claude reads of what it prints
+  const call = async (input: any, text = '') => { printed = text; const r: any = await $.tool.call({ tool_use_id: 't1', ...input } as any); return r.deny ?? await row(text, 'tool-result', input.tool) }
+  return { ...w, ran, row, call }
+}
+
+test("a plan's file keeps placeholders, each with its session; that session reads them as its own", async ($, on) => {
+  const { files, call } = planning($, on)
+  await call({ tool: 'Write', file_path: PLAN, content: `use ${ph('API_KEY')}, not ${ph('OTHER', 9)}` })
+  expect(files.get(PLAN)).toBe(`use ${stamped('API_KEY')}, not ${ph('OTHER', 9)}`)
+  // Claude sees that file, and the plan that Claude Code copies into its own call
+  expect(await call({ tool: 'Read', file_path: PLAN }, `1\t${files.get(PLAN)}`)).toBe(`1\tuse ${ph('API_KEY')}, not ${esc('OTHER', 9)}`)
+  await call({ tool: 'Edit', file_path: PLAN, old_string: `use ${ph('API_KEY')}`, new_string: `set ${ph('API_KEY')}` })
+  expect(files.get(PLAN)).toBe(`set ${stamped('API_KEY')}, not ${ph('OTHER', 9)}`)
+})
+
+test('a placeholder with its session works as the value in any other call', async ($, on) => {
+  const { files, ran, call } = planning($, on)
+  await call({ tool: 'Write', file_path: '/p/.env', content: `K=${stamped('API_KEY')}` })
+  expect(files.get('/p/.env')).toBe(`K=${GH}`)
+  // one of a session this one did not read a plan of is none
+  expect(await call({ tool: 'Write', file_path: '/p/.env', content: `K=${stamped('API_KEY', 1, PLAN_B)}` })).toContain("is no placeholder this session's redact vault holds")
+  expect(ran).toHaveLength(1)
+})
+
+test('a line of a plan with a value the person typed can be edited', async ($, on) => {
+  const { files, call } = planning($, on, { [PLAN]: `a: ${GH}\nb: ${stamped('API_KEY')}\nc: ${GH} and ${stamped('API_KEY')}\n` })
+  for (const [name, to] of [['a', 'a1'], ['b', 'b2']]) await call({ tool: 'Edit', file_path: PLAN, old_string: `${name}: ${ph('API_KEY')}`, new_string: `${to}: ${ph('API_KEY')}` })
+  await call({ tool: 'Edit', file_path: PLAN, old_string: `c: ${ph('API_KEY')} and ${ph('API_KEY')}`, new_string: 'c: none' })
+  expect(files.get(PLAN)).toBe(`a1: ${stamped('API_KEY')}\nb2: ${stamped('API_KEY')}\nc: none\n`)
+})
+
+test('another session that carries a plan out writes the value the plan means, not its own of the same number', async ($, on) => {
+  const text = `set K to ${stamped('API_KEY')}`, { files, store, row, call } = planning($, on, { [PLAN]: text }, PLAN_B), mine = ph('API_KEY', 2)
+  // what a file of any other name says of it, a hook or another session, gets this one nothing
+  for (const [input, of] of [[{ tool: 'Read', file_path: '/p/README.md' }, 'a file'], [{ tool: 'Bash', command: 'cat notes.md' }, 'a command']] as const) expect([of, await call(input, text)]).toEqual([of, text.replace('{', '{!')])
+  for (const door of ['hook-context', 'delivery', 'note']) expect([door, await row(text, door)]).toEqual([door, text.replace('{', '{!')])
+  expect(await call({ tool: 'Read', file_path: PLAN }, `1\t${text}`)).toBe(`1\tset K to ${mine}`)
+  await call({ tool: 'Write', file_path: '/p/.env', content: `K=${mine}\nOWN=${ph('API_KEY')}` })
+  expect(files.get('/p/.env')).toBe(`K=${GH}\nOWN=${ACME}`)
+  // an edit of that plan finds the other session's placeholder, and leaves this session's
+  await call({ tool: 'Edit', file_path: PLAN, old_string: `set K to ${mine}`, new_string: `set J to ${mine}` })
+  expect(files.get(PLAN)).toBe(`set J to ${stamped('API_KEY', 2, PLAN_B)}`)
+  expect((store.get(`vault:${PLAN_B}`) as any).by[mine]).toBe('another session')
+})
+
+test('a new session that starts with a plan, as Claude Code does after "clear context", gets its values', async ($, on) => {
+  const { row, call, files, entered } = planning($, on, {}, PLAN_B)
+  expect(await entered($, `Implement the following plan:\n\nset K to ${stamped('API_KEY')}`)).toBe(`Implement the following plan:\n\nset K to ${ph('API_KEY', 2)}`)
+  expect(await row(`the plan: ${stamped('API_KEY')}`)).toBe(`the plan: ${ph('API_KEY', 2)}`)
+  await call({ tool: 'Bash', command: `echo ok` })
+  await call({ tool: 'Write', file_path: '/p/k', content: stamped('API_KEY') })
+  expect(files.get('/p/k')).toBe(GH)
+  // a session whose vault is gone leaves text
+  expect(await row(`the plan: ${ph('API_KEY', '1@00000000')}`)).toBe(`the plan: ${ph('API_KEY', '1@00000000').replace('{', '{!')}`)
+})
+
+test('a plan in the folder the settings name is one, from wherever the shell stands', async ($, on) => {
+  on('settings.read', () => ({ value: { plansDirectory: './docs/plans' } }) as any)
+  const { files, call } = planning($, on)
+  on('session.cwd', () => ({ value: '/p/apps/web' }))
+  await call({ tool: 'Write', file_path: '/p/docs/plans/x.md', content: ph('API_KEY') })
+  await call({ tool: 'Write', file_path: '/p/docs/x.md', content: ph('API_KEY') })
+  expect([files.get('/p/docs/plans/x.md'), files.get('/p/docs/x.md')]).toEqual([stamped('API_KEY'), GH])
 })
 
 test('a private key over the lines of a patch is masked in the record', async ($, on) => {

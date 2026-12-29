@@ -143,7 +143,10 @@ const OUT = "(another session's value, withheld by redact)"
 // a session beside that one: what Claude reads of a call that prints `text`, of a row, and of what the engine adds
 const beside = ($: any, on: any, entries: Record<string, unknown> = STORED, given: Record<string, string> = {}, cwd = '/p') => {
   const w = world(on, entries, given, cwd), rows = mock.session(on)
-  on('fs.list', (_: any, e: any) => ({ value: [...w.files.keys()].filter(f => f.startsWith(`${e.path}/`) && !f.slice(e.path.length + 1).includes('/')).map(f => ({ name: f.slice(e.path.length + 1), kind: 'file', size: w.files.get(f)!.length, mtimeMs: 1, isLink: false })) }) as any)
+  on('fs.list', (_: any, e: any) => {
+    const inside = [...w.files.keys()].filter(f => f.startsWith(`${e.path}/`)).map(f => f.slice(e.path.length + 1)), dirs = new Set(inside.filter(f => f.includes('/')).map(f => f.split('/')[0]!))
+    return { value: [...[...dirs].map(name => ({ name, kind: 'dir', size: 0, mtimeMs: 1, isLink: false })), ...inside.filter(f => !f.includes('/')).map(f => ({ name: f, kind: 'file', size: w.files.get(`${e.path}/${f}`)!.length, mtimeMs: 1, isLink: false }))] } as any
+  })
   let printed = '', result: object = {}, mention = ''
   on('tool.call', async () => ({ result, text: printed }) as any)
   on('prompt.attachment', () => ({ text: mention }))
@@ -200,6 +203,13 @@ test("the values of every store file are known: another install's, and those bes
   expect(await run(`jq -r '.[].ph[]' ~/.claude/plugins/store/redact_*.json`, `${PW}\n${second}\n${third}\nagent-log-9`)).toBe(`${OUT}\n${OUT}\n${third}\nagent-log-9`)
   expect(await run('grep -rho x ~/.claude', second)).toBe(ph('SECOND_KEY'))
 })
+test("so are those beside a folder that another session was given, and beside one whose store the call or its output names", async ($: any, on) => {
+  const work = 'Ww1' + 'Xx2Yy3Zz4Aa5', old = 'Oo1' + 'Pp2Qq3Rr4Ss5', shown = 'Ss1' + 'Tt2Uu3Vv4Ww5', of = (label: string, v: string) => JSON.stringify({ 'vault:x': { at: 1, n: 1, ph: { [ph(label)]: v } } })
+  const w = beside($, on, STORED, { '/h/.claude-work/plugins/store/redact_dboeter-1.json': of('WORK_KEY', work), '/backup/claude/plugins/store/redact_dboeter-1.json': of('OLD_KEY', old), '/usb/c/plugins/store/redact_a.json': of('USB_KEY', shown), '/p/src/plugins/store/index.ts': 'x' })
+  expect(await w.run('grep -rhoE x ~/.claude-work', work)).toBe(ph('WORK_KEY'))
+  expect(await w.run(`jq -r '.[].ph[]' /backup/claude/plugins/store/redact_*.json`, old)).toBe(OUT)
+  expect(await w.run('grep -roE x /usb/c', `/usb/c/plugins/store/redact_a.json:${shown}`)).toBe(`/usb/c/plugins/store/redact_a.json:${OUT}`)
+})
 test('an entry is left out of a copy of the store, whose sessions may be gone, and of any text by its value', async ($: any, on) => {
   const { run } = beside($, on), gone = 'Gg7' + 'Hh8Ii9Jj1Kk2', old = pretty.replaceAll(PW, gone)
   for (const [command, text] of [['cat /backup/old.json', old], ['grep -n KEY /backup/old.json', old.split('\n').map((l, i) => `${i + 1}:${l}`).filter(l => l.includes('KEY')).join('\n')], ['grep -rn KEY /backup', `/backup/old.json:7:${old.split('\n').find(l => l.includes(gone))}`]] as const) expect([command, (await run(command, text)).includes(gone)]).toEqual([command, false])
@@ -207,6 +217,9 @@ test('an entry is left out of a copy of the store, whose sessions may be gone, a
 })
 test('a transcript that holds JSON with a placeholder as a key keeps what stands under it', async ($: any, on) => {
   const { run } = beside($, on), text = JSON.stringify({ toolUseResult: { stdout: `{"${ph('EMAIL')}": "admin", "other": "guest"}` }, more: 'x'.repeat(200) })
+  // over several lines, as in a plan or what jq prints of an old transcript
+  const roles = `{\n  "${ph('EMAIL')}": "admin",\n  "bob": "guest"\n}`
+  for (const command of ['cat ~/.claude/plans/roles.md', "jq -r .toolUseResult.stdout ~/.claude/projects/x/y.jsonl", 'grep -rn owner ~/.claude --include=*.md']) expect([command, await run(command, roles)]).toEqual([command, roles.replace('{REDACT', '{!REDACT')])
   // another session's placeholder reads escaped, as in any text
   for (const command of ['grep -rh toolUseResult ~/.claude/projects', 'cat transcript.jsonl']) expect([command, await run(command, `/h/x.jsonl:${text}\n${text}`)]).toEqual([command, `/h/x.jsonl:${text}\n${text}`.replaceAll('{REDACT', '{!REDACT')])
 })
@@ -265,7 +278,9 @@ test("text that was masked before keeps what stands under this session's own pla
   on('prompt.submit', (_: any, e: any) => { typed = e.text; return { text: e.text } })
   await $.prompt.submit({ text, origin: { kind: 'composer' } })
   expect(typed).toBe(masked)
-  for (const door of ['prompt', 'queue', 'attachment', 'delivery', 'command', 'hook-context', 'tool-message']) expect([door, await row(typed, door)]).toEqual([door, masked])
+  // over lines as the store has them, where another session's entry would be left out
+  const deep = `[\n  {\n    "a": {\n      "${ph('OTHER_KEY')}": "admin",\n      "b": 2\n    }\n  }\n]`
+  for (const door of ['prompt', 'queue', 'attachment', 'delivery', 'command', 'hook-context', 'tool-message']) expect([door, await row(typed, door), await row(deep, door)]).toEqual([door, masked, deep])
   expect(await got(text)).toBe(masked)
   // a prompt that waited for the turn, and an agent's report
   for (const s of [masked, `<task-notification>\n<task-id>a1</task-id>\n<result>{"${ph('OTHER_KEY')}": "admin", "b": 2}</result>\n</task-notification>`]) expect(await got(s)).toBe(s)

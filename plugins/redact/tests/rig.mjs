@@ -161,7 +161,7 @@ export function world(files = {}, home = {}) {
     },
 
     // The interactive app in tmux, typed into and read off the screen.
-    async terminal(steps) {
+    async terminal(steps, { mode = 'default' } = {}) {
       await take()
       const api = await standIn(steps, [])
       put(own, { '.claude.json': JSON.stringify({
@@ -170,8 +170,8 @@ export function world(files = {}, home = {}) {
       }) })
       const tmux = (...args) => execFileSync('tmux', ['-S', path.join(dir, 'tmux'), '-f', '/dev/null', ...args], { encoding: 'utf8', stdio: 'pipe' })
       const env = Object.entries(envOf(api.url, {})).map(([k, v]) => `${k}=${v}`)
-      // default mode asks the person, where auto mode would ask a model
-      tmux('new-session', '-d', '-x', '150', '-y', '60', '-c', proj, 'env', '-i', ...env, 'claude', '--plugin-dir', plugin.dir, '--permission-mode', 'default')
+      // the default mode asks the person, where auto mode would ask a model
+      tmux('new-session', '-d', '-x', '150', '-y', '60', '-c', proj, 'env', '-i', ...env, 'claude', '--plugin-dir', plugin.dir, '--permission-mode', mode)
       const t = {
         ...api,
         // a dialog takes a press in its first moments for a slip, and moves to No

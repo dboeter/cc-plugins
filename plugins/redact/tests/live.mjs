@@ -69,6 +69,15 @@ const scenarios = {
     check("in what the app reads, a value stands in an agent's prompt only", outside.filter(kind => kind !== 'task_started'))
     check("the app gets an Edit's and a Write's result without a value", run.out.filter(d => d.type === 'user' && d.tool_use_result?.filePath && holds(d.tool_use_result)).map(d => path.basename(d.tool_use_result.filePath)))
 
+    // an answer stands in the record under its question
+    const asks = await world(TWO).run('ask me', [use('AskUserQuestion', { questions: [{ question: `Rotate ${ONE_PH} now?`, header: 'Rotate', multiSelect: false, options: [{ label: 'Yes', description: 'now' }, { label: 'No', description: 'later' }] }] }, 'ask'), say('done')],
+      { host: q => ({ behavior: 'allow', updatedInput: q.tool_name === 'AskUserQuestion' ? { ...q.input, answers: { [q.input.questions[0].question]: 'Yes' } } : q.input }) })
+    check('the answer to a question that holds a masked value arrives', /Yes/.test(asks.result('ask')) && !asks.sent(PW).length ? [] : [asks.result('ask').slice(0, 200)])
+    // the lines around an edit, which the record keeps, can hold a part of a private key
+    const body = [...'abcdef'].map(c => `MII${c}`.repeat(13) + `${c}9Zq${c}4Wx`), pem = ['-----BEGIN ' + 'PRIVATE KEY-----', ...body, '-----END ' + 'PRIVATE KEY-----'].join('\n'), k = world({ '.env': `SIGNING_KEY="${pem.replaceAll('\n', '\\n')}"\n`, 'k.txt': `${pem}\nmode: old\n` })
+    const beside = await k.run('go', [use('Read', { file_path: k.at('k.txt') }, 'Read'), use('Edit', { file_path: k.at('k.txt'), old_string: 'mode: old', new_string: 'mode: new' }, 'Edit'), bash('tail -3 k.txt', 'tail'), say('done')], { args: BYPASS })
+    check('no part of a private key is left in the record of an edit next to it, or sent', k.text('k.txt').includes('mode: new') ? body.flatMap(l => [...beside.sent(l), ...k.records().some(r => JSON.stringify(r).includes(l)) ? ['a record'] : []]) : ['no edit was made'])
+
     const again = await w.run('edit it', [use('Edit', { file_path: w.at('new.yml'), old_string: `a: ${ONE_PH}`, new_string: `a: ${ONE_PH}\nafter: resume` }, 'Edit'), say('done')], { args: [...BYPASS, '--resume', run.id] })
     check('after --resume, an Edit works without a new Read', w.text('new.yml').startsWith(`a: ${PW}\nafter: resume\n`))
     check('after an Edit of a file with a value in it, Claude is told that it may not have the file as it is', [run, again].filter(r => !r.sent('This file holds a masked value').length).map(r => r.result('Edit').slice(0, 200)))
@@ -95,10 +104,39 @@ const scenarios = {
 
   // plan mode, where Claude Code copies the plan's file into the next request
   async plan(check) {
-    const w = world(TWO), allow = { args: ['--permission-mode', 'plan'], host: q => ({ behavior: 'allow', updatedInput: q.input }) }
-    const run = await w.run('plan it', [use('Write', t => ({ file_path: (/\/\S+\/plans\/[\w-]+\.md/.exec(t) ?? ['/nope'])[0], content: `# Plan\nset it to ${ONE_PH}\n` }), 'Write'), use('ExitPlanMode', {}, 'Exit'), say('done')], allow)
-    const plans = path.join(w.home, '.claude/plans'), text = fs.existsSync(plans) ? fs.readdirSync(plans).map(f => fs.readFileSync(path.join(plans, f), 'utf8')).join('') : ''
-    check('a plan keeps its placeholders, in its file and in the request that carries it', text === `# Plan\nset it to ${ONE_PH}\n` && run.requests.length > 2 ? run.sent(PW) : [`the plan reads: ${text}`])
+    const w = world(TWO), allow = { args: ['--permission-mode', 'plan'], host: q => ({ behavior: 'allow', updatedInput: q.input }) }, mode = kind => ({ args: ['--permission-mode', kind] })
+    const planned = t => (/\/\S+\/plans\/[\w-]+\.md/.exec(t) ?? ['/nope'])[0], roles = `{\n  "${ONE_PH}": "admin",\n  "bob": "guest"\n}`
+    const run = await w.run('plan it', [use('Write', t => ({ file_path: planned(t), content: `# Plan\nset it to ${ONE_PH}\n${roles}\n` }), 'Write'), use('ExitPlanMode', {}, 'Exit'), say('done')], allow)
+    const plans = path.join(w.home, '.claude/plans'), file = path.join(plans, fs.existsSync(plans) ? fs.readdirSync(plans)[0] : 'none'), theirs = `\${REDACT_1@${run.id.slice(0, 8)}:?DB_PASSWORD}`
+    const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''
+    check('a plan keeps its placeholders, each with its session, in its file and in the request that carries it', text.startsWith(`# Plan\nset it to ${theirs}\n`) && run.requests.length > 2 ? run.sent(PW) : [`the plan reads: ${text}`])
+    check('JSON in it that is keyed by one arrives whole', run.result('Exit').includes(roles) ? [] : [run.result('Exit').slice(-300)])
+
+    // another session, where that number and label is another value, and a line of the plan that the person wrote
+    const other = 'Jj4Kk5Ll6Mm7Nn8P', set = t => /set it to (\$\{[^}]+\})/.exec(t)?.[1] ?? 'none'
+    fs.writeFileSync(w.at('.env'), `DB_PASSWORD=${other}\n`)
+    fs.appendFileSync(file, `and ${PW} here\n`)
+    const next = await w.run('carry it out', [use('Read', { file_path: file }, 'Read'), use('Write', t => ({ file_path: w.at('out.txt'), content: `${set(t)} ${ONE_PH}` }), 'Write'), use('Edit', t => ({ file_path: file, old_string: `and ${set(t)} here`, new_string: `and ${set(t)} there` }), 'Edit'), say('done')], mode('bypassPermissions'))
+    check('another session that carries it out writes the value it means, not its own of that number', w.text('out.txt') === `${PW} ${other}` ? [...next.sent(PW), ...next.sent(other)] : [`${w.text('out.txt')}`])
+    check('a line of it with a value the person typed can be edited', fs.readFileSync(file, 'utf8').includes(' there\n') ? [] : [next.result('Edit').slice(0, 200)])
+
+    // "clear context" in the terminal: a new session, whose first prompt is the plan
+    if (!hasTmux()) return
+    const ruled = 'acme_Tt5Uu6Vv7Ww8', mine = 'acme_Xx9Yy8Zz7Aa6', isNew = t => t.includes('Implement the following plan')
+    const c = world({ 'a.txt': `key: ${ruled}\n`, 'b.txt': `key: ${mine}\n` }, { '.claude/settings.json': JSON.stringify({ showClearContextOnPlanAccept: true }), ...rules(['acme_\\w+', 'ACME']) })
+    const t = await c.terminal([
+      use('Read', all => ({ file_path: c.at(isNew(all) ? 'b.txt' : 'a.txt') }), 'Read'),
+      use('Write', all => isNew(all) ? { file_path: c.at('out.txt'), content: `${/set it to (\$\{[^}]+\})/.exec(all)?.[1]} ${/key: (\$\{[^}]+\})/.exec(all)?.[1]}` } : { file_path: planned(all), content: `# Plan\nset it to ${ph(1, 'ACME')}\n` }, 'Write'),
+      use('ExitPlanMode', {}, 'Exit'), say('done'),
+    ], { mode: 'plan' })
+    try {
+      await t.until('plan mode')
+      await t.type('make a plan')
+      await t.until('clear context')
+      await t.press('1')
+      for (let i = 0; i < 75 && !c.text('out.txt'); i++) await new Promise(r => setTimeout(r, 200))
+    } finally { t.close() }
+    check('a plan accepted with "clear context" gives the new session its values', c.text('out.txt') === `${ruled} ${mine}` ? [...t.sent(ruled), ...t.sent(mine)] : [`${c.text('out.txt')}`])
   },
 
   // the values of an env file, printed the ways logs and tools print them
