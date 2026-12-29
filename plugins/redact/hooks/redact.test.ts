@@ -1686,7 +1686,7 @@ test("a subfolder's env file is read once a call names it, not as the session st
   expect(new Set(lists)).toEqual(new Set(['/p']))
   expect(Object.values((store.get('vault:s1') as any).ph)).toEqual([ACME])
   // nor for a name that leaves the folder open
-  for (const text of ['look at **/.env', 'why does `. "$ROOT/.env"` fail?', 'see apps/*/.env and {a,b}/.env']) await row(text, 'prompt')
+  for (const text of ['look at **/.env', 'why does `. "$ROOT/.env"` fail?', 'see apps/*/.env']) await row(text, 'prompt')
   await row('loaded $APP_DIR/.env', 'hook-context')
   expect(new Set(lists)).toEqual(new Set(['/p']))
   // its value alone, as `cut` prints it: found through the file
@@ -1707,7 +1707,11 @@ for (const [name, call, text] of [
   ['backticks', { tool: 'Bash', command: 'echo `cut -d= -f2 apps/web/.env`' }, GH], ['$(<file)', { tool: 'Bash', command: 'echo "$(<apps/web/.env)"' }, GH], ['a redirect', { tool: 'Bash', command: 'while IFS== read -r _ v; do echo $v; done<apps/web/.env' }, GH],
   ['braces after the name', { tool: 'Bash', command: 'diff apps/web/.env{,.example}' }, GH], ['braces around the names', { tool: 'Bash', command: 'cut -d= -f2 apps/web/{.env,.env.local}' }, GH], ['braces around the folders', { tool: 'Bash', command: 'cut -d= -f2 {apps,libs}/web/.env' }, GH],
   ['a path in pieces', { tool: 'Bash', command: `python3 -c "import os; print(open(os.path.join('apps', 'web', '.env')).read())"` }, GH], ['quotes within the path', { tool: 'Bash', command: `cut -d= -f2 'apps/web'/.env` }, GH], ['a glob for its name', { tool: 'Bash', command: 'cut -d= -f2 apps/web/.en?' }, GH],
-  ['a loop', { tool: 'Bash', command: 'for d in apps/*; do cut -d= -f2 "$d/.env"; done' }, GH], ['cd after cd', { tool: 'Bash', command: 'cd apps && cd web && cut -d= -f2 .env' }, GH], ['a subshell', { tool: 'Bash', command: '(cd apps/web; cut -d= -f2 .env)' }, GH], ['--cwd', { tool: 'Bash', command: 'npm --prefix apps/web run show -- .env' }, GH],
+  ['a loop', { tool: 'Bash', command: 'for d in apps/*; do cut -d= -f2 "$d/.env"; done' }, GH], ['cd after cd', { tool: 'Bash', command: 'cd apps && cd web && cut -d= -f2 .env' }, GH],
+  ['a loop over names', { tool: 'Bash', command: 'for d in api web; do cut -d= -f2 apps/$d/.env; done' }, GH], ['a loop over folders', { tool: 'Bash', command: 'for d in apps/api apps/web; do cut -d= -f2 "$d/.env"; done' }, GH], ['cd in a loop', { tool: 'Bash', command: 'for d in apps/*/; do (cd "$d" && cut -d= -f2 .env); done' }, GH],
+  ['cd to $PWD', { tool: 'Bash', command: 'cd "$PWD/apps/web" && cut -d= -f2 .env' }, GH], ['cd to the top of the repository', { tool: 'Bash', command: 'cd "$(git rev-parse --show-toplevel)/apps/web" && cut -d= -f2 .env' }, GH], ['cd to a glob', { tool: 'Bash', command: 'cd apps/w*/ && cut -d= -f2 .env' }, GH],
+  ["a comment with an apostrophe before it", { tool: 'Bash', command: "# what's set for web\ncd apps/web\ngrep -v '^#' .env | cut -d= -f2" }, GH], ["a heredoc with an apostrophe before it", { tool: 'Bash', command: "cat > n.txt <<EOF\nit's a note\nEOF\ncd apps/web && cut -d= -f2 .env" }, GH],
+  ['find and a pattern', { tool: 'Bash', command: "find . -type f | grep '\\.env$' | xargs cut -d= -f2" }, GH], ['a pattern with a backslash first', { tool: 'Bash', command: "grep -rhoP '\\w+_SECRET=\\K.*' apps" }, GH], ['awk with a slash first', { tool: 'Bash', command: "find . -name .env -exec awk -F= '/^[A-Z]/{print $2}' {} \\;" }, GH], ['a subshell', { tool: 'Bash', command: '(cd apps/web; cut -d= -f2 .env)' }, GH], ['--cwd', { tool: 'Bash', command: 'npm --prefix apps/web run show -- .env' }, GH],
 ] as [string, object, string][]) test(`a value of a subfolder's env file is masked, read with ${name}`, async ($, on) => {
   const { run } = await monorepo($, on)
   expect(await run(call, text)).toBe(text.replace(GH, WEB))
@@ -1771,6 +1775,8 @@ test('the lines a call prints of an env file are masked where the file itself is
     ['git show HEAD~3:services/api/.env', x => `NEW_TOKEN=${x}`], ['ssh web cat /srv/app/.env', x => `export NEW_TOKEN='${x}' # prod`], ["ssh web 'cat /srv/app/.env'", x => `NEW_TOKEN="${x}"`], ['docker compose exec web cat .env', x => `A=1\nNEW_TOKEN=${x}`],
     ['ssh web grep -rn TOKEN /srv', x => `/srv/api/.env:12:NEW_TOKEN=${x}`], ['ssh web grep -r TOKEN /srv', x => `/srv/my api/.env:NEW_TOKEN=${x}`], ['ssh web head /srv/*/x', x => `==> /srv/x/.env <==\nNEW_TOKEN=${x}`],
     ['sops -d secrets/prod.enc.env', x => `NEW_TOKEN=${x}`], ['gpg -d .env.gpg', x => `gpg: encrypted with 1 key\nnew_token=${x}`], ['kubectl exec web -- cat app.env', x => `NEW_TOKEN=${x}`], ['X=1 sudo -u deploy ssh web cat /srv/app/.env 2>&1', x => `NEW_TOKEN=${x}`], ['ssh web <<EOF\ncat /srv/app/.env\nEOF', x => `NEW_TOKEN=${x}`], ['diff .env <(ssh web cat /srv/app/.env)', x => `1c1\n< X=1\n---\n> NEW_TOKEN=${x}`],
+    // files of this machine that redact can't read as they were
+    ['sudo cat /srv/x/.env', x => `NEW_TOKEN=${x}`], ["cat $(git ls-files | grep '\\.env')", x => `NEW_TOKEN=${x}`], ['git checkout -q other && cat .env; git checkout -q master', x => `NEW_TOKEN=${x}`], ['cat apps/*/.env', x => `NEW_TOKEN=${x}`],
     ['git diff HEAD~1', x => `diff --git a/services/api/.env b/services/api/.env\n--- a/services/api/.env\n+++ b/services/api/.env\n@@ -1 +1 @@\n-NEW_TOKEN=${x}`], ['git log -p', x => `--- /dev/null\n+++ b/services/api/.env\n+NEW_TOKEN=${x}`],
   ] as [string, (x: string) => string][]) {
     const x = v()
@@ -1785,7 +1791,7 @@ test('the lines a call prints of an env file are masked where the file itself is
 
 // Files that name an env file and are none, and a prompt that does. Every value in them has the look of a secret.
 test('text that only mentions an env file keeps its own lines', async ($, on) => {
-  const { run, row, lists } = await monorepo($, on)
+  const { files, run, row, lists } = await monorepo($, on)
   const T = 'k3yZZZZZZ' + 'abcdef9', db = `conn = connect(\n    password=os.environ["DB_PASSWORD"],\n    token="${T}",\n)`
   const django = `load_dotenv(BASE_DIR / ".env")\nAPI_TOKEN = '${T}'\nAPI_KEY='${T}'`, unit = `[Service]\nEnvironmentFile=/etc/app/.env\nDEPLOY_TOKEN=${T}`, code = `const token = process.env.TOKEN\nTOKEN=${T}`
   const same = async (command: string, text: string) => expect([command, await run({ tool: 'Bash', command }, text)]).toEqual([command, text])
@@ -1799,6 +1805,10 @@ test('text that only mentions an env file keeps its own lines', async ($, on) =>
     ['node --env-file=x/.env print.js', `<Panel\n  key="${T}"\n/>`], ['git log -3 -- x/.env; cat db.py', db], ['git grep -h "\\.env"', `STATE_KEY=${T}`],
   ] as const) await same(command, text)
   expect(await run({ tool: 'Grep', pattern: '\\.env', path: 'db.py', '-A': 8 }, db)).toBe(db)
+  // lines of files the call prints beside one, which stand in those files
+  const deploy = `STATE_KEY=prod/terraform.tfstate\nSECRET_KEY=os.environ["SECRET_KEY"]\nAPI_TOKEN=${T}`
+  files.set('/p/deploy.sh', deploy); files.set('/p/src/a.sh', deploy)
+  for (const command of ['git log --oneline -3 -- .env.prod; cat deploy.sh', 'git diff --stat -- .env.prod; cat src/*.sh', 'rsync --exclude .env.prod a b; cat deploy.sh', 'docker compose --env-file .env.prod ps; cat deploy.sh', 'cat .env.prod 2>/dev/null; cat deploy.sh', 'grep -rhn -A3 "\\.env" src']) await same(command, deploy)
   for (const [command, text] of [
     ['grep -r TOKEN apps/web/.env deploy.sh', `deploy.sh:3:DEPLOY_TOKEN=${T}`], ['head apps/web/.env deploy.sh', `==> deploy.sh <==\nDEPLOY_TOKEN=${T}`]] as const) await same(command, text)
   expect(await run({ tool: 'Agent', prompt: 'read apps/web/.env' }, `the script has\nDEPLOY_TOKEN=${T}`)).toBe(`the script has\nDEPLOY_TOKEN=${T}`)

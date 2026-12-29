@@ -105,6 +105,10 @@ const scenarios = {
       'git show of a removed file': 'git show HEAD~1:apps/web/.env',
       python: `python3 -c "print(open('apps/web/.env').read())"`, node: `node -p "require('fs').readFileSync('apps/web/.env','utf8')"`, backticks: `echo \`${cut} apps/web/.env\``, '$(<file)': 'echo "$(<apps/web/.env)"',
       'braces after the name': 'cat apps/web/.env{,.example}', 'braces around the names': `${cut} apps/web/{.env,.env.local}`, 'a glob over a folder': 'cat config/*', 'a removal behind it': `${cut} apps/web/.env; rm apps/web/.env`,
+      'a loop over names': `for d in web config; do ${cut} apps/$d/.env; done`, 'cd in a loop': `for d in apps/*/; do (cd "$d" && ${cut} .env); done`, 'cd to $PWD': `cd "$PWD/apps/web" && ${cut} .env`,
+      'cd to the top of the repository': `cd "$(git rev-parse --show-toplevel)/apps/web" && ${cut} .env`, 'a comment with an apostrophe': `# what's set for web\ncd apps/web\ngrep -v '^#' .env | ${cut}`,
+      'find and a pattern': `find . -type f | grep '\\.env$' | xargs ${cut}`, 'a pattern that starts with a backslash': "grep -rhoP '\\w+_SECRET=\\K.*' apps", 'awk with a slash first': "find . -name .env -exec awk -F= '/^[A-Z]/{print $2}' {} \\;",
+      'git ls-files': "cat $(git ls-files | grep '\\.env')", 'a linked folder': `${cut} linked/*/.env`, 'another branch': 'git checkout -q other && cat apps/web/.env; git checkout -q master',
       'a cd in the call before': ['cd apps/web', `${cut} .env`], 'a path in pieces': `python3 -c "import os; print(open(os.path.join('apps', 'web', '.env')).read())"`,
       'a file it is saved to': [`${cut} apps/*/.env > out.txt`, 'cat out.txt'], 'an env file made since the last search': ['grep -rn TODO apps', 'sh setup.sh', "grep -rhoP 'API_SECRET=\\K.*' apps"],
       'a search through eight folders': ["mkdir a b c d e f g h; mv apps/web/.env h/", `grep -rh '' a b c d e f g h | ${cut}`],
@@ -112,6 +116,11 @@ const scenarios = {
     const raw = run => [web, shop, pem].filter(v => run.sent(v).length)
     const bad = await Promise.all([...Object.entries(ways), ['a background command', '']].map(async ([name, way]) => {
       const w = world(files)
+      if (name === 'a linked folder') { fs.mkdirSync(w.at('linked')); fs.mkdirSync(w.at('../elsewhere'), { recursive: true }); fs.renameSync(w.at('apps/web'), w.at('../elsewhere/web')); fs.symlinkSync(w.at('../elsewhere/web'), w.at('linked/web')) }
+      if (name === 'git ls-files') { w.git('add', '-A'); w.git('commit', '-qm', 'a') }
+      if (name === 'another branch') {
+        w.git('checkout', '-qb', 'master2'); w.git('add', '-A'); w.git('commit', '-qm', 'a'); w.git('branch', 'other'); w.git('rm', '-q', 'apps/web/.env'); w.git('commit', '-qm', 'b'); w.git('branch', '-M', 'master2', 'master')
+      }
       if (name.startsWith('git show')) { w.git('add', '-A'); w.git('commit', '-qm', 'a'); w.git('rm', '-q', 'apps/web/.env'); w.git('commit', '-qm', 'b') }
       const all = [typeof way === 'function' ? way(w) : way].flat()
       const steps = way ? all.map((c, i) => bash(c, i === all.length - 1 ? name : `step ${i}`))
@@ -129,9 +138,14 @@ const scenarios = {
     const w = world(plain)
     const run = await w.run('go', [...Object.keys(plain).map(f => bash(`cat ${f}`, f)), bash(`printf '.env\\n' > .gitignore; echo "KEY_ID=k3yZZZZZZabcdef7" > x.ts; git add -A; git diff --cached .gitignore x.ts`, 'git diff'), say('done')], { args: BYPASS })
     // a call that mentions one: in its description, as what it searches for, in a check
-    const db = 'conn = connect(\n    host="db",\n    password=os.environ["DB_PASSWORD"],\n    token="k3yZZZZZZabcdef9",\n)\n', v = world({ 'db.py': db })
+    const deploy = 'STATE_KEY=prod/terraform.tfstate\nAPI_TOKEN=k3yZZZZZZabcdef6\n', conf = 'SECRET_KEY=os.environ["SECRET_KEY"]\n'
+    const db = 'conn = connect(\n    host="db",\n    password=os.environ["DB_PASSWORD"],\n    token="k3yZZZZZZabcdef9",\n)\n', v = world({ 'db.py': db, 'deploy.sh': deploy, 'conf.py': conf })
+    v.git('add', '-A')
+    v.git('commit', '-qm', 'a')
     const calls = [bash('cat db.py', 'Show how db.py loads .env'), bash('grep -n -A8 "connect" db.py; grep -c "\\.env" db.py', 'grep for it'), bash('test -f .env || echo "no .env"; cat db.py', 'a check')]
-    const said = await v.run('go', [...calls, say('done')], { args: BYPASS })
+    const beside = [bash('git log --oneline -3 -- .env; cat deploy.sh conf.py', 'git log'), bash('git diff --stat -- .env; cat *.sh conf.py', 'git diff')]
+    const said = await v.run('go', [...calls, ...beside, say('done')], { args: BYPASS })
+    check('nor does a file printed beside git lose its lines', beside.map(c => c.name).filter(n => !said.result(n).includes(deploy + conf.trim())))
     check('and so does what a call prints that mentions one', calls.map(c => c.name).filter(n => !said.result(n).includes('password=os.environ["DB_PASSWORD"],')))
     // a prompt that leaves the folder open has redact look through none
     const p = world(files)

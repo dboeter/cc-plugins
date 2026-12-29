@@ -1,5 +1,5 @@
 import type { AgentInfo, EngineInterface, Register, ToolCallResult } from 'claude-code'
-import { basesOf, envPathsIn, envPathsPrinted, filesPrinted, fill, folderOf, isDotted, isEnvPath, join, looksThrough, mayBeEnv, openAt, outermost, parent, pathsIn, printedBy, printedValues, reachOf, savedIds, savesOutput, type Reach } from './calls'
+import { basesOf, envPathsIn, envPathsPrinted, filesPrinted, fitsGlob, folderOf, isDotted, isEnvPath, join, looksThrough, mayBeEnv, openAt, parent, pathsIn, placed, printedBy, printedValues, reachOf, readings, savedIds, savesOutput, type Reach, type Values } from './calls'
 import { COMPOSE, ENV_FILE, TEMPLATE, composeEnvFiles, envValues, isEnvSecret, urlParts } from './env'
 import { THEIRS, finder, holdsEntry, spellings, withhold, type Finder } from './others'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, baseOf, holdsPh, labelOf, numberOf, token } from './placeholder'
@@ -863,12 +863,12 @@ const storeVault = async ($: EngineInterface, id: string, v: Vault) => {
   told($, `redact: its store was full (4 MiB), so it dropped the values of the ${gone === 1 ? 'session' : `${gone} sessions`} unused longest. Resumed, ${gone === 1 ? 'that one refuses its' : 'those refuse their'} placeholders.`)
 }
 // The home folder and Claude Code's own, as the environment names them and as the second leads (a link to a dotfiles repo).
-type Homes = { vars: ReadonlyMap<string, string>; config: string[] }
+type Homes = { vars: Values; config: string[] }
 const homes = ($: EngineInterface, k: Kept) => k.homes ??= (async () => {
   const none = () => undefined, home = await $.env.get('HOME').catch(none) || await $.env.get('USERPROFILE').catch(none) || '/'
   const config = join(home, await $.env.get('CLAUDE_CONFIG_DIR').catch(none) || '.claude')
   const real = (await $.fs.stat(config, { resolve: true }).catch(() => undefined))?.realPath
-  return { vars: new Map([['HOME', home], ['CLAUDE_CONFIG_DIR', config]]), config: [...new Set([config, join(config, real ?? '.')])] }
+  return { vars: new Map([['HOME', [home]], ['CLAUDE_CONFIG_DIR', [config]]]), config: [...new Set([config, join(config, real ?? '.')])] }
 })()
 // Every other vault's values: to look for in a text, those that stand out alone (`near`) or all from 4 characters up
 // (`named`), and by placeholder. Read again once the store's file changed.
@@ -891,13 +891,20 @@ const otherVaults = async ($: EngineInterface, k: Kept): Promise<Others> => {
   const all = [...labels.keys()], late = (make: () => Finder): Finder => { let made: Finder | undefined; return (s, swap) => (made ??= make())(s, swap) }
   return k.others = { sig, near: late(() => finder(all.filter(standsOut))), named: late(() => finder(all)), labels, entries }
 }
+// A command as it stands to the folder it runs in: `$(pwd)` and the repository's top written out, and every path it names.
+const commandAt = async ($: EngineInterface, k: Kept, command: string) => {
+  const cwd = join(await $.session.cwd().catch(() => '/'), '.')
+  let root = cwd
+  if (command.includes('--show-toplevel')) while (root !== '/' && !await $.fs.exists(join(root, '.git')).catch(() => false)) root = parent(root)
+  const text = placed(command, cwd, root === '/' ? cwd : root), found = pathsIn(text, new Map([...(await homes($, k)).vars, ['PWD', [cwd]]]))
+  return { cwd, text, ...found, bases: basesOf(cwd, found.moves) }
+}
 // How near what a call or a row shows came to the store.
 const reached = async ($: EngineInterface, k: Kept, s: Source, printed: string): Promise<Reach> => {
-  const { vars, config } = await homes($, k), cwd = await $.session.cwd().catch(() => '/')
+  const { vars, config } = await homes($, k), { paths, bases, text } = await commandAt($, k, s.command ?? '')
   // a command works in its folder, whatever it names
-  const { paths, moves } = s.command === undefined ? { paths: s.names.map(n => fill(n, vars)), moves: [] } : pathsIn(s.command, vars)
-  const bases = basesOf(cwd, moves), all = [...s.command === undefined ? [] : bases, ...paths.flatMap(p => bases.map(b => join(b, p)))]
-  const reaches = config.map(c => reachOf(s.command === undefined ? s.names : [s.command], all, printed, c))
+  const all = s.command === undefined ? s.names.flatMap(n => readings(n, vars)).map(p => join(bases[0]!, p)) : [...bases, ...paths.flatMap(p => bases.map(b => join(b, p)))]
+  const reaches = config.map(c => reachOf(s.command === undefined ? s.names : [text], all, printed, c))
   return reaches.find(r => r === 'named') ?? reaches.find(Boolean)
 }
 // Masks a text a call or a row shows, with nothing of another session in it. Where the store itself was named, other
@@ -1066,42 +1073,42 @@ const rowSource = (k: Kept, s: string): { source: Source; printed?: string } => 
 }
 // Puts the values of an env file outside the folder the session starts in in the vault, once a call or a row gets to it,
 // before what was printed of it is masked: those of the env files next to one that is named, and of the ones in the folders a
-// command looks through, by a glob, a variable or a search. Where redact can't read the file, as on another machine or in
-// another commit, the lines that were printed. Nothing looks for such files before that, and no prompt or hook's text has
-// redact look through folders. `printed` is absent before a call runs, as its command can remove what it prints. A failure is
-// logged, never thrown, as in seedHere.
+// command looks through, by a glob, a variable or a search. Where redact can't read the file as it was, on another machine,
+// in another commit or as another user, the lines that were printed, but for those that stand in another file the command
+// names. Nothing looks for such files before that, and no prompt or hook's text has redact look through folders. `printed` is
+// absent before a call runs, as its command can remove what it prints. A failure is logged, never thrown, as in seedHere.
 const envTouched = async ($: EngineInterface, k: Kept, s: Source, printed?: string) => {
   if (k.envOn === false) return
-  const isSaved = s.command !== undefined && savesOutput(s.command)
-  const isLooking = s.command !== undefined && printed !== undefined && (!!printed.trim() || isSaved) && looksThrough(s.command), shown = printed === undefined ? [] : envPathsPrinted(printed)
-  if (!shown.length && !isLooking && !s.names.some(n => envPathsIn(n).length) && !(s.command !== undefined && /[*?[]/.test(s.command))) return
+  const isShell = s.command !== undefined, isSaved = isShell && savesOutput(s.command!), shown = printed === undefined ? [] : envPathsPrinted(printed)
+  const isLooking = isShell && printed !== undefined && (!!printed.trim() || isSaved) && looksThrough(s.command!)
+  if (!shown.length && !isLooking && !s.names.some(n => envPathsIn(n).length) && !(isShell && /[*?[]/.test(s.command!))) return
   try {
     await sync($, k)
     const h = await hold($, k)
     if (k.env?.id !== h.id) k.env = { id: h.id, seen: new Map() }
-    const known = (await homes($, k)).vars, cwd = join(await $.session.cwd(), '.')
-    const { paths, moves, vars } = s.command === undefined ? { paths: [], moves: [], vars: known } : pathsIn(s.command, known), bases = basesOf(cwd, moves)
-    const isHere = async (p: string) => (await Promise.all(bases.map(b => $.fs.exists(join(b, p)).catch(() => false)))).some(Boolean)
+    const { cwd, text, paths, vars, bases } = await commandAt($, k, s.command ?? '')
+    const isAny = async (p: string, f: (at: string) => Promise<unknown>) => (await Promise.all(bases.map(b => f(join(b, p)).then(x => x !== false, () => false)))).some(Boolean)
+    const isHere = (p: string) => isAny(p, at => $.fs.exists(at))
     const dirs = new Set<string>(), roots = new Set<string>()
-    const { away, other, isBuilt } = s.command === undefined ? { away: [], other: [], isBuilt: false } : printedBy(s.command, vars)
-    let whole = s.whole ?? away[0]
-    for (const p of whole ? [] : other) if (!await isHere(p)) whole ??= p
-    if (isBuilt && printed !== undefined) for (const b of bases) roots.add(b)
-    // as the text has it, and as the shell's words, quotes in the middle of one undone
-    for (const p of new Set([...s.names, ...paths].flatMap(n => envPathsIn(n, vars)))) {
-      const isOpen = openAt(p) >= 0
-      // a name with no dot in front can be code too, a file's only where one is there
-      if (!isOpen && !isDotted(p) && !await isHere(p)) continue
-      for (const b of bases) if (!isOpen) dirs.add(parent(join(b, p))); else if (s.command !== undefined && printed !== undefined) roots.add(folderOf(join(b, p)))
-    }
-    for (const p of shown) if (openAt(p) < 0) for (const b of bases) if (!dirs.has(parent(join(b, p))) && await $.fs.exists(join(b, p)).catch(() => false)) dirs.add(parent(join(b, p)))
+    // where a path leaves open what it names, the folder it says is looked through, once the command ran
+    const look = (folder: string) => { if (isShell && printed !== undefined && folder !== '/') roots.add(folder) }
+    const go = (p: string) => { for (const b of bases) { const at = join(b, p); if (openAt(at) < 0) dirs.add(parent(at)); else look(folderOf(at)) } }
+    // as the text has it, and as the shell's words, quotes in the middle of one undone; a name with no dot in front can be
+    // code too, a file's only where one is there
+    for (const p of new Set([...s.names, ...paths].flatMap(n => envPathsIn(n, vars)))) if (openAt(p) >= 0 || isDotted(p) || await isHere(p)) go(p)
+    for (const p of shown) if (openAt(p) < 0 && await isHere(p)) go(p)
     // `cat config/*`, whose glob a file such as prod.env there fits
-    for (const p of paths) if (mayBeEnv(p)) for (const b of bases) { const at = folderOf(join(b, p)); if (openAt(parent(join(b, p))) < 0) dirs.add(at); else if (printed !== undefined) roots.add(at) }
+    for (const p of paths) if (mayBeEnv(p)) for (const b of bases) { const at = parent(join(b, p)); if (openAt(at) < 0) dirs.add(at); else look(folderOf(at)) }
+    const by = isShell ? printedBy(text, vars) : undefined
+    if (by?.isBuilt) for (const b of bases) look(folderOf(join(b, 'x')))
     if (isLooking && (isSaved || !await isPlaced($, printed!, bases))) {
-      const named = await Promise.all(paths.slice(0, 40).flatMap(p => bases.map(async b => { const d = openAt(p) < 0 ? join(b, p) : folderOf(join(b, p)); return (await $.fs.stat(d).catch(() => undefined))?.kind === 'dir' ? d : '' })))
+      const named = await Promise.all(paths.slice(0, 40).flatMap(p => bases.map(async b => {
+        const at = openAt(p) < 0 ? join(b, p) : folderOf(join(b, p))
+        return (openAt(p) < 0 || at !== '/') && (await $.fs.stat(at).catch(() => undefined))?.kind === 'dir' ? at : ''
+      })))
       for (const d of named.some(Boolean) ? named.filter(Boolean) : bases) roots.add(d)
     }
-    for (const d of await envFolders($, outermost(roots))) dirs.add(d)
+    for (const d of await envFolders($, [...roots])) dirs.add(d)
     let added = 0
     const files = new Set<string>()
     const relative = (d: string) => d === cwd ? '' : `${d.startsWith(`${cwd}/`) ? d.slice(cwd.length + 1) : d}/`
@@ -1110,11 +1117,27 @@ const envTouched = async ($: EngineInterface, k: Kept, s: Source, printed?: stri
       if (n) files.add(`${relative(dir)}.env`)
       added += n
     }
-    for (const { file, ...x } of printed === undefined ? [] : printedValues(printed, whole, textsIn)) if (put(h, x, file, k.envSkip)) { added++; files.add(file) }
+    if (printed !== undefined) {
+      let whole = s.whole ?? by?.away[0]
+      for (const p of whole || !by ? [] : [...by.here, ...by.other]) if (!whole && (openAt(p) >= 0 || !await isAny(p, at => $.fs.read(at, { length: 1 })))) whole = p
+      const found = printedValues(printed, whole, textsIn), texts = found.some(x => x.line) ? await textsOf($, paths, bases) : []
+      for (const { file, line, ...x } of found) if (!(line && texts.some(t => t.includes(line))) && put(h, x, file, k.envSkip)) { added++; files.add(file) }
+    }
     await keep($, k, h)
     badge($, k, h)
     if (added) told($, `redact: masked ${added} value${added > 1 ? 's' : ''} from ${files.size === 1 ? [...files][0] : `${files.size} env files`} (/redact)`)
   } catch (err) { $.ui.log(`redact: env files a call named not read: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
+}
+// What the files a command names hold, but for env files: 30 of them, the first megabyte of each.
+const textsOf = async ($: EngineInterface, paths: readonly string[], bases: readonly string[]) => {
+  const files = new Set<string>()
+  for (const p of paths.slice(0, 40)) for (const b of bases.slice(0, 10)) {
+    const at = join(b, p), folder = parent(at), last = at.slice(folder.length).replace(/^\//, '')
+    if (openAt(folder) >= 0 || isEnvPath(at)) continue
+    if (openAt(last) < 0) files.add(at)
+    else for (const x of await $.fs.list(folder).catch(() => [])) if (x.kind !== 'dir' && fitsGlob(last, x.name) && !isEnvPath(x.name)) files.add(join(folder, x.name))
+  }
+  return (await Promise.all([...files].slice(0, 200).map(f => $.fs.read(f, { length: 1_000_000 }).then(String, () => '')))).filter(Boolean).slice(0, 30)
 }
 // Whether every line a search printed names a file that is here, as `grep -rn` does, so none is a value on its own.
 const isPlaced = async ($: EngineInterface, printed: string, bases: readonly string[]) => {
@@ -1123,19 +1146,21 @@ const isPlaced = async ($: EngineInterface, printed: string, bases: readonly str
   for (const f of files) if (!(await Promise.all(bases.map(b => $.fs.exists(join(b, f)).catch(() => false)))).some(Boolean)) return false
   return true
 }
-// The folders under these that hold an env file: of 3,000 at most, the nearest first, and none that a package manager, git or
-// a build fills.
+// The folders under these that hold an env file, a linked one too: of 3,000 at most, those of the deepest root first, and none
+// that a package manager, git or a build fills.
 const FILLED = /^(?:node_modules|\.git|\.hg|\.svn|vendor|dist|build|target|\.next|\.nuxt|\.venv|venv|__pycache__|\.cache|coverage)$/
 const envFolders = async ($: EngineInterface, roots: readonly string[]) => {
-  const dirs: string[] = [], queue = [...roots]
+  const depth = (d: string) => d.split('/').length, dirs: string[] = [], seen = new Set<string>(), queue = [...roots].sort((a, b) => depth(b) - depth(a))
   for (let left = 3000; queue.length && left > 0;) {
-    const batch = queue.splice(0, Math.min(100, left))
+    const batch = queue.splice(0, Math.min(100, left)).filter(d => !seen.has(d) && seen.add(d)), links: string[] = []
     left -= batch.length
     const lists = await Promise.all(batch.map(d => $.fs.list(d).catch(() => [])))
     lists.forEach((entries, i) => {
       if (entries.some(x => x.kind !== 'dir' && isEnvPath(x.name))) dirs.push(batch[i]!)
-      for (const x of entries) if (x.kind === 'dir' && !FILLED.test(x.name)) queue.push(join(batch[i]!, x.name))
+      for (const x of entries) if (!FILLED.test(x.name) && (x.kind === 'dir' || (x.isLink && !isEnvPath(x.name)))) (x.kind === 'dir' ? queue : links).push(join(batch[i]!, x.name))
     })
+    const real = await Promise.all(links.slice(0, left).map(l => $.fs.stat(l, { resolve: true }).then(x => x.kind === 'dir' ? x.realPath : undefined, () => undefined)))
+    for (const d of real) if (d !== undefined) queue.push(join('/', d))
   }
   return dirs
 }
