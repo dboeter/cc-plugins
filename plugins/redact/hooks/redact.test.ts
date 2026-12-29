@@ -2198,6 +2198,10 @@ test("the key's name decides: a value under one that says secret is masked, what
     ['VAULT_SECRET_ID', '8f1c2d3e-1111-2222-3333-444455556666'], ['WALLET_MNEMONIC', 'abandon ability able about above absent'],
     // which one it is, by a number, an environment or a name of its own
     ...['DB_PASSWORD2', 'API_KEY1', 'DB_PASSWORD_QA', 'dbPassword3', 'PASSWORD_ACME', 'API_KEY_ACME', 'TOKEN_GITHUB'].map(k => [k, 'P@ssw' + '0rd123'] as const),
+    // a value of two kinds behind any other word, and one of every kind also where the word names a setting
+    ...['DB_PASSWORD_ACME', 'STRIPE_KEY_ACME', 'SMTP_PASS_SUPPORT', 'DB_PASSWORD_USER', 'DB_PW_REPORTING'].flatMap(k => ['correct-horse-battery', 'P@ssw' + '0rd123'].map(v => [k, v] as const)), ['TOKEN_SERVICE', 'P@ssw' + '0rd123'], ['TOKEN_URL', 'P@ssw' + '0rd123'],
+    ['DB_CREDS', 'P@ssw' + '0rd123'], ['VPN_IPSEC_PSK', 'blue-horse-9'], ['REDISCLI_AUTH', 'P@ssw' + '0rd123'], ['REDISCLI_AUTH', 'blue-horse-9'], ['REDISCLI_AUTH_PROD', 'blue-horse-9'], ['GITHUB_PAT', 'blue-horse-9'],
+    ['WEBHOOK_PATH', '/hooks/internal'], ['WEBHOOK_PATH', 'hooks/internal'], ['SLACK_WEBHOOK', 'T000/B000/abcdefgh'],
     // weak ones, from 10 characters up
     ['DBPASS', 'hunter22x'], ['SMTPPWD', 'hunter22x'], ['ADMIN_PASSWORD2', 'correct' + 'horsebattery'], ['ADMIN_PASSWORD', 'correct' + 'horsebattery'], ['LICENSE_KEY', 'QWERTY' + 'UIOPAS'], ['UNLOCK_PIN', '8392' + '017465'],
   ] as const) expect([key, isEnvSecret(key, value)]).toEqual([key, true])
@@ -2220,11 +2224,12 @@ test('under any other name only a value with the shape of a secret is masked', (
   for (const [key, value] of [
     ['AWS_ACCESS_KEY_ID', 'AK' + 'IA' + 'A'.repeat(16)], ['TWILIO_ACCOUNT_SID', 'AC' + HEX], ['SENTRY_DSN', 'https://' + HEX + '@o1.ingest.sentry.io/12'], ['MONGODB_URI', 'mongodb+srv://app:hunter22x@cluster0.example.net/db'],
     ['CLOUDINARY_URL', 'cloudinary://1234:' + MIXED + '@demo'], ['JDBC_URL', 'jdbc:postgresql://db:5432/app?user=x&password=abcd1234'], ['ADO', 'Server=db;User=sa;Password=blue-horse;'], ['MYSQL_DSN', 'app:hunter22@tcp(db:3306)/app'],
-    ['PASSWORD_HASH', '$2b$12$' + MIXED], ['ADMIN_LOGIN', 'Tr0ub4' + 'dor&3'], ['BASIC_AUTH', 'admin:hunter22'], ['BASIC_AUTH', 'admin:blue-horse-9'], ['AUTH', 'dXNlcjpw' + 'YXNz'], ['BLOB', 'aB3dE6+gH9j' + 'K2mN=='],
+    ['PASSWORD_HASH', '$2b$12$' + MIXED], ['ADMIN_LOGIN', 'Tr0ub4' + 'dor&3'], ['BASIC_AUTH', 'admin:hunter22'], ['BASIC_AUTH', 'admin:blue-horse-9'], ['BASIC_AUTH', 'admin:kJ8/sTq2+Lm9'], ['DB_LOGIN', 'admin:letmein'], ['AUTH', 'dXNlcjpw' + 'YXNz'], ['BLOB', 'aB3dE6+gH9j' + 'K2mN=='],
   ] as const) expect([key, isEnvSecret(key, value)]).toEqual([key, true])
   for (const [key, value] of [
     ['TWILIO_PHONE_NUMBER', '+15005550006'], ['ADMIN_EMAIL', 'admin@example.com'], ['VERCEL_URL', 'my-app-git-main-team.vercel.app'], ['AUTH0_DOMAIN', 'dev-abc12345.us.auth0.com'], ['KAFKA_BROKERS', 'broker1:9092,broker2:9092'],
-    ['SLACK_CHANNEL', '#deploys-2'], ['APP_NAME', 'customerPortal'], ['MODULE', 'myAppUiKitDemo'], ['AUTH_HOST', 'auth-service:8080'], ['HTTP_AUTH', 'localhost:8080'], ['LOG_FORMAT', '%(asctime)s %(levelname)s'], ['DATE_FORMAT', '%Y-%m-%d'], ['PYTHONPATH', '/app/src:/app/lib'], ['ROLE_ARN', 'arn:aws:iam::123456789012:role/deploy-2'], ['MAIN_CLASS', 'com.example.MyBigApplicationV2'],
+    ['SLACK_CHANNEL', '#deploys-2'], ['APP_NAME', 'customerPortal'], ['MODULE', 'myAppUiKitDemo'], ...['customerPortalAPI', 'JSONFormatter', 'PostgreSQLDialect', 'XMLHttpRequest', 'HTMLDivElement', 'WebGLRenderingContext'].map(v => ['CLASS_NAME', v] as const),
+    ['AUTH_HOST', 'auth-service:8080'], ['HTTP_AUTH', 'localhost:8080'], ['SMTP_AUTH', 'cram-md5'], ['NEXT_PUBLIC_AUTH', 'firebase-auth'], ['AUTH', 'https://auth.example.com'], ['GIT_HOOKS_PATH', '.husky/hooks'], ['TOKEN_ISSUER', 'https://auth.example.com'], ['TOKEN_SERVICE', 'auth-svc'], ['LOG_FORMAT', '%(asctime)s %(levelname)s'], ['DATE_FORMAT', '%Y-%m-%d'], ['PYTHONPATH', '/app/src:/app/lib'], ['ROLE_ARN', 'arn:aws:iam::123456789012:role/deploy-2'], ['MAIN_CLASS', 'com.example.MyBigApplicationV2'],
     ['RUNTIME', 'node:20-alpine'], ['PINNED', 'node:20@sha256:' + HEX + HEX], ['CONTACT', 'mailto:ops@example.com'], ['JDBC_PLAIN', 'jdbc:postgresql://db:5432/app'], ['MODEL', 'meta-llama/Meta-Llama-3.1-8B-Instruct'], ['CORS_ORIGIN', 'https://*.example.com'], ['STARTED_AT', '20261228T070000Z'], ['AZURE_TENANT_ID', '8f1c2d3e-1111-2222-3333-444455556666'],
   ] as const) expect([key, isEnvSecret(key, value)]).toEqual([key, false])
 })

@@ -72,33 +72,40 @@ const wordsOf = (key: string) => key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUp
 // What a key's last word says of its value; the words after it that say which one it is
 // (DB_PASSWORD_PROD, API_KEY_2, SECRET_KEY_BASE) are passed over. Any other word may say that too
 // (DB_PASSWORD_ACME) or make it a setting (TOKEN_URL): ABOUT has those, and behind the rest a value
-// has to look like a password (`saysMaybe`). KEY says it only where the word before it does not
-// make it a key of another kind. A word run together with another counts where it can't be the end
-// of an ordinary one (PGPASSWORD).
-const SECRET_WORD = /^(?:PASS|PASSWORDS?|PASSWD|PWD|PW|PASSPHRASE|PASSCODE|SECRETS?|TOKENS?|KEYS?|CREDENTIALS?|BEARER|PIN|SALT|PEPPER|MNEMONIC)$|(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|(?:API|SECRET|ACCESS|AUTH|PRIVATE)KEY|(?<!^(?:BY|COM|ENCOM|SUR|TRES|OVER|UNDER))PASS|(?<!^OLD)PWD)$/
+// has to be of two kinds (`saysWhich`). KEY says it only where the word before it does not make it
+// a key of another kind. A word run together with another counts where it can't be the end of an
+// ordinary one (PGPASSWORD, DBPASS).
+const SECRET_WORD = /^(?:PASS|PASSWORDS?|PASSWD|PASSWRD|PSWD|PWORD|PWD|PW|PASSPHRASE|PASSCODE|PASSKEY|SECRETS?|TOKENS?|KEYS?|CREDENTIALS?|CREDS?|BEARER|AUTHORIZATION|PIN|PSK|PAT|OTP|TOTP|SALT|PEPPER|MNEMONIC)$|(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|CREDENTIALS|CREDS|(?:API|SECRET|ACCESS|AUTH|PRIVATE)KEY|(?<!^(?:BY|COM|ENCOM|SUR|TRES|OVER|UNDER))PASS|(?<!^OLD)PWD)$/
 const WHICH = /^(?:V?\d+|DEV|DEVELOPMENT|TEST|TESTING|QA|UAT|E2E|STAGING|STAGE|STG|PREPROD|PREVIEW|DEMO|BETA|CANARY|ACC|ACCEPTANCE|INT|INTEGRATION|PROD|PRD|PRODUCTION|LOCAL|LIVE|SANDBOX|CI|OLD|NEW|PREVIOUS|CURRENT|NEXT|BACKUP|PRIMARY|SECONDARY|REPLICA|READONLY|RO|RW|ADMIN|ROOT|MASTER|DEFAULT|MAIN|BASE|BASE64|B64|HEX|RAW|PLAIN|VALUE|ENCRYPTED|[A-H]|EU|US|UK)$/
 // what follows a word for a secret in the name of a setting about one
-const ABOUT = /^(?:URLS?|URI|ENDPOINT|HOST|PORT|NAMES?|IDS?|TYPES?|PREFIX|SUFFIX|LEN|LENGTH|SIZE|BITS|BYTES|MIN|MAX|TTL|EXP|EXPIRY|EXPIRES|EXPIRATION|LIFETIME|AGE|DAYS|HOURS|MINUTES|SECONDS|TIMEOUT|FILES?|PATHS?|DIR|FOLDER|ARN|HEADERS?|ISSUER|ISS|AUDIENCE|AUD|ALGORITHM|ALGO|ALG|CURVE|FORMAT|POLICY|MODE|ENABLED?|DISABLED?|REQUIRED|OPTIONAL|COUNT|LIMITS?|BUDGET|WINDOW|VERSION|ALIAS|FIELDS?|COLUMNS?|PARAMS?|QUERY|MANAGER|PROVIDER|STORES?|STORAGE|STRATEGY|BACKEND|SERVICE|SERVER|DRIVER|ENGINE|CLASS|HASHERS?|HASHING|ROUNDS|COST|ITERATIONS|ROTATION|REFRESH|INTERVAL|METHODS?|SCOPES?|CLAIMS?|REGION|KIND|USER|USERNAME|EMAIL|HINT|PATTERN|REGEX|CASE|ENCODING|LEEWAY|SEPARATOR|DELIMITER|RESET|LOGIN|AUTH|FLOW|ENV|VAR|LABELS?|TAGS?|STATUS|STATE|LEVEL|USAGE|OPS|ALLOWED|SOURCE|TARGET|TOPIC|QUEUE|TABLE|INDEX|MAP|LIST|ICON|COLOR|TEXT|MESSAGE|TITLE|PLACEHOLDER|GROUPS?|NAMESPACE|PROJECT|CLUSTER|BUCKET|DOMAIN|ORG|REALM|SCHEMA|ADDRESS|CONTRACT|SYMBOL|PLAN|TIER|SDK|JOB|TASK|FUNCTION|LAMBDA|ROLES?|RULES?|CONFIG|OPTIONS|SETTINGS|PAGE|ROUTE|FORM|INPUT)$/
+const ABOUT = /^(?:URLS?|URI|ENDPOINT|HOST|PORT|NAMES?|IDS?|TYPES?|PREFIX|SUFFIX|LEN|LENGTH|SIZE|BITS|BYTES|MIN|MAX|TTL|EXP|EXPIRY|EXPIRES|EXPIRATION|LIFETIME|AGE|DAYS|HOURS|MINUTES|SECONDS|TIMEOUT|FILES?|PATHS?|DIR|FOLDER|ARN|HEADERS?|ISSUER|ISS|AUDIENCE|AUD|ALGORITHM|ALGO|ALG|CURVE|FORMAT|POLICY|MODE|ENABLED?|DISABLED?|REQUIRED|OPTIONAL|COUNT|RATE|LIMITS?|THRESHOLD|BUDGET|WINDOW|VERSION|ALIAS|COMMENT|FIELDS?|COLUMNS?|PARAMS?|QUERY|MANAGER|PROVIDER|STORES?|STORAGE|STRATEGY|BACKEND|SERVICE|SERVER|DRIVER|ENGINE|CLASS|HASHERS?|HASHING|ROUNDS|COST|ITERATIONS|ROTATION|REFRESH|INTERVAL|METHODS?|SCOPES?|CLAIMS?|REGION|KIND|USER|USERNAME|EMAIL|HINT|PATTERN|REGEX|CASE|ENCODING|LEEWAY|SEPARATOR|DELIMITER|RESET|LOGIN|AUTH|FLOW|ENV|VAR|LABELS?|TAGS?|STATUS|STATE|LEVEL|USAGE|OPS|ALLOWED|SOURCE|TARGET|TOPIC|QUEUE|TABLE|INDEX|MAP|LIST|ICON|COLOR|TEXT|MESSAGE|TITLE|PLACEHOLDER|GROUPS?|NAMESPACE|PROJECT|CLUSTER|BUCKET|DOMAIN|ORG|REALM|SCHEMA|ADDRESS|CONTRACT|SYMBOL|PLAN|TIER|SDK|JOB|TASK|FUNCTION|LAMBDA|ROLES?|RULES?|CONFIG|OPTIONS|SETTINGS|PAGE|ROUTE|FORM|INPUT|THROUGH|BINDINGS?|TOGGLE|ORDER)$/
 const OTHER_KEY = /^(?:PRIMARY|FOREIGN|PUBLIC|PUB|SORT|PARTITION|CACHE|ROUTING|INDEX|UNIQUE|COMPOSITE|RANGE|OBJECT|LOOKUP|GROUP|SHARD|TRANSLATION)$/
+// the words of a name without those at its end that say which one it is
+const whatOf = (words: readonly string[]) => { const all = [...words]; while (all.length > 1 && WHICH.test(all.at(-1)!)) all.pop(); return all }
 const saysSecret = (words: readonly string[]) => {
-  const all = [...words]
-  while (all.length > 1 && WHICH.test(all.at(-1)!)) all.pop()
-  const last = all.at(-1) ?? ''
+  const all = whatOf(words), last = all.at(-1) ?? ''
   // PWD alone is the shell's folder
   return SECRET_WORD.test(last) && !(/^KEYS?$/.test(last) && OTHER_KEY.test(all.at(-2) ?? '')) && !(all.length === 1 && last === 'PWD')
 }
-// Whether a name may say it: a word for a password, a token or an API key with one behind it that no setting has.
-const OWN_WORD = /^(?:PASSWORDS?|PASSWD|PASSPHRASE|SECRETS?|TOKENS?|CREDENTIALS?)$|(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|(?:API|SECRET|ACCESS|AUTH|PRIVATE)KEY)$/
-const saysMaybe = (words: readonly string[]) => {
-  const at = words.findLastIndex((w, i) => OWN_WORD.test(w) || (w === 'KEY' && /^(?:API|SECRET|ACCESS|AUTH|PRIVATE|ENCRYPTION|SIGNING|LICENSE)$/.test(words[i - 1] ?? '')))
-  return at >= 0 && at < words.length - 1 && !words.slice(at + 1).some(w => ABOUT.test(w))
+// Whether a name says it of its value with a word behind that says which one: any but one a setting has, and of a password
+// also whose it is (DB_PASSWORD_USER).
+const WHOSE = /^(?:USER|SERVICE|SERVER|SOURCE|TARGET|CLUSTER|PROJECT|DOMAIN|JOB|TASK)$/
+const saysWhich = (words: readonly string[]) => {
+  const at = words.findLastIndex((w, i) => SECRET_WORD.test(w) && !(/^(?:KEYS?|PW)$/.test(w) && (i === 0 || OTHER_KEY.test(words[i - 1]!))) && !/^(?:PIN|PAT|SALT|PEPPER)$/.test(w))
+  const isPassword = /PASS|PWD|PW|CREDS?$/.test(words[at] ?? '')
+  return at >= 0 && at < words.length - 1 && !words.slice(at + 1).some(w => ABOUT.test(w) && !(isPassword && WHOSE.test(w)))
 }
-// letters and digits, or a symbol no name or address has
-const looksPassword = (s: string) => s.length >= 8 && !/\s/.test(s) && /[A-Za-z]/.test(s) && (/[0-9]/.test(s) || /[^\w./:,@+-]/.test(s))
+// A password whatever the name says around the word for one: every kind of character in it, a symbol among them that no
+// name, path or address has.
+const isPlainlyOne = (v: string) => v.length >= 8 && !/\s|:\/\/|^\S+@[\w-]+\.[\w.-]+$/.test(v) && [/[a-z]/, /[A-Z]/, /[0-9]/, /[!#$%^&*?~`|<>;'"@+=]/].every(k => k.test(v))
+// what a name that ends in AUTH holds when it holds no secret: a way to log in
+const AUTH_METHOD = /^(?:cram|digest|scram|plain|login|basic|bearer|ntlm|gssapi|kerberos|x?oauth|sha|md5|crypt|trust|peer|cert)/i
+// a user and a password, and no address
+const USER_PASSWORD = /^[^\s:\/]+:(?!\/\/|\d{1,5}(?:\/|$))\S{4,}$/
 // A URL or a path under a key that names a webhook, or that calls the address itself a secret.
 const HOOK_WORD = /^(?:WEB)?HOOKS?$/
 const saysSecretPlace = (words: readonly string[]) => /^(?:URL|URI|ENDPOINT|LINK)$/.test(words.at(-1) ?? '') ? words.some(w => HOOK_WORD.test(w) || w === 'SECRET' || w === 'PRIVATE')
-  : words.some(w => HOOK_WORD.test(w)) && !/^(?:FILE|DIR)$/.test(words.at(-1) ?? '')
+  : words.some(w => HOOK_WORD.test(w)) && !words.some(w => /^(?:GIT|HUSKY)$/.test(w)) && !/^(?:FILE|DIR)$/.test(words.at(-1) ?? '')
 // Safe DNS label: lowercase letters/hyphens, at most 24 chars, optional short trailing digit suffix (e.g. us-east-1, db1, s3).
 const SAFE_HOST_LABEL = /^[a-z](?:[a-z-]{0,21}[a-z])?(?:-[0-9]{1,2}|[0-9])?$/
 const SAFE_IPV4 = /^(?:\d{1,3}\.){3}\d{1,3}$/
@@ -130,8 +137,11 @@ const isBenignUrl = (v: string) => {
   const seg = isDb || isLocalHost(host) ? LOCAL_URL_SEG : PUBLIC_URL_SEG
   return segs.length <= 3 && segs.every(s => seg.test(s) && !CAPABILITY_SEG.test(s))
 }
-// a name in camelCase or PascalCase (customerPortal, UserProfileV2), its words longer than those of a random run of letters
-const isCamel = (seg: string) => { const m = /^([A-Z]?[a-z]+(?:[A-Z][a-z]+)+)V?\d{0,3}$/.exec(seg); return !!m && m[1]!.length / m[1]!.match(/[A-Z]?[a-z]+/g)!.length >= 2.6 }
+// a name in camelCase or PascalCase (customerPortalAPI, UserProfileV2), its words longer than those of a random run of letters
+const isCamel = (seg: string) => {
+  const name = seg.replace(/V?\d{0,3}$/, ''), words = name.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+/g) ?? [], small = name.replace(/[A-Z]/g, '')
+  return words.length > 1 && words.join('') === name && name.length / words.length >= 2.6 && small.length > name.length * 0.5 && small.replace(/[^aeiouy]/g, '').length >= small.length * 0.2
+}
 const tokenLikeSegment = (seg: string) =>
   !/^\d+$/.test(seg) && !/^(?:[A-Z][a-z]+){2,}V?\d{0,3}$/.test(seg) && !isCamel(seg) && !/^\d{8}T\d{4,6}Z?$/.test(seg) && (
   /^[0-9a-f]{10,}$/i.test(seg)
@@ -153,7 +163,7 @@ const looksSecret = (words: readonly string[], value: string): boolean => {
   if (/^(?:https?|wss?|postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|amqps?):\/\//.test(v)) return v.includes(',') ? v.split(',').some(x => looksSecret(words, x.trim())) : !isBenignUrl(v)
   if (CREDENTIALS.test(v) || /(?:password|passwd|pwd|secret|token|api_?key)=[^\s;&]{4,}/i.test(v)) return true
   // user:password, where the name says so or the second part can't be an image's tag or a port
-  if (/^(?:AUTH|LOGIN|USERPASS|USERPWD|HTPASSWD)$/.test(words.at(-1) ?? '') ? /^[^\s:\/]+:[^\s\/]{4,}$/.test(v) && !/:\d{1,5}$/.test(v) : /^[\w.-]{2,}:(?=\S*\d)(?=\S*[A-Za-z])[A-Za-z][^\s:\/.-]{5,}$/.test(v)) return true
+  if (/^(?:AUTH|LOGIN|USERPASS|USERPWD|HTPASSWD)$/.test(whatOf(words).at(-1) ?? '') ? USER_PASSWORD.test(v) : /^[\w.-]{2,}:(?=\S*\d)(?=\S*[A-Za-z])[A-Za-z][^\s:\/.-]{5,}$/.test(v)) return true
   if (UUID.test(v)) return words.some(w => /^(?:SECRET|CREDENTIALS?)$/.test(w))
   if (words.some(w => SHA_KEY.test(w)) && /^[0-9a-f]{7,40}$/i.test(v)) return false
   if (words.some(w => NAME_KEY.test(w)) && PLAIN_NAME.test(v)) return false
@@ -170,8 +180,9 @@ export const isEnvSecret = (key: string, value: string) => {
   if (holdsPh(value) || REF.test(value) || !ALNUM.test(value)) return false
   const words = wordsOf(key)
   if (saysSecret(words)) return strong(value) || (value.length >= WEAK_MIN && !COMMON.test(value))
-  if (saysMaybe(words) && looksPassword(value)) return true
-  if (saysSecretPlace(words) && /^(?:[a-z][\w+.-]*:\/)?\//i.test(value)) return true
+  if ((saysWhich(words) && strong(value)) || (words.some(w => SECRET_WORD.test(w) || w === 'AUTH') && isPlainlyOne(value))) return true
+  if (whatOf(words).at(-1) === 'AUTH' && strong(value) && /[0-9]/.test(value) && !/[:\/]/.test(value) && !AUTH_METHOD.test(value)) return true
+  if (saysSecretPlace(words) && /^(?:[a-z][\w+.-]*:\/)?\/|^[\w.~-]+\/\S/i.test(value)) return true
   return looksSecret(words, value)
 }
 export const envValues = (text: string) => text.split(/\r?\n/).flatMap(l => lineValues(l).filter(x => x.value))
