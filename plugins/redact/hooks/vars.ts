@@ -1,8 +1,8 @@
 import type { EngineInterface } from 'claude-code'
 
 // The variables a Bash command's values can stand in. $.env.set takes a literal name only, so each
-// is spelled out, one case per number and nothing else. A value numbered past the last is filled in
-// instead; every load parses this file, so more of them cost each session start.
+// is spelled out, one case per number and nothing else. A value numbered past the last takes a spare
+// one; every load parses this file, so more of them cost each session start.
 export const VARS = 2000
 export function setVar($: EngineInterface, n: number, v: string | undefined) {
   switch (n) {
@@ -406,6 +406,21 @@ export function setVar($: EngineInterface, n: number, v: string | undefined) {
     case 1986: return $.env.set('REDACT_1986', v); case 1987: return $.env.set('REDACT_1987', v); case 1988: return $.env.set('REDACT_1988', v); case 1989: return $.env.set('REDACT_1989', v); case 1990: return $.env.set('REDACT_1990', v);
     case 1991: return $.env.set('REDACT_1991', v); case 1992: return $.env.set('REDACT_1992', v); case 1993: return $.env.set('REDACT_1993', v); case 1994: return $.env.set('REDACT_1994', v); case 1995: return $.env.set('REDACT_1995', v);
     case 1996: return $.env.set('REDACT_1996', v); case 1997: return $.env.set('REDACT_1997', v); case 1998: return $.env.set('REDACT_1998', v); case 1999: return $.env.set('REDACT_1999', v); case 2000: return $.env.set('REDACT_2000', v);
+  }
+  return Promise.resolve({ deny: 'no such variable' })
+}
+// For a value whose number has no variable of its own (see `lend`).
+export const SPARES = 32
+export function setSpare($: EngineInterface, n: number, v: string | undefined) {
+  switch (n) {
+    case 1: return $.env.set('REDACT_S1', v); case 2: return $.env.set('REDACT_S2', v); case 3: return $.env.set('REDACT_S3', v); case 4: return $.env.set('REDACT_S4', v);
+    case 5: return $.env.set('REDACT_S5', v); case 6: return $.env.set('REDACT_S6', v); case 7: return $.env.set('REDACT_S7', v); case 8: return $.env.set('REDACT_S8', v);
+    case 9: return $.env.set('REDACT_S9', v); case 10: return $.env.set('REDACT_S10', v); case 11: return $.env.set('REDACT_S11', v); case 12: return $.env.set('REDACT_S12', v);
+    case 13: return $.env.set('REDACT_S13', v); case 14: return $.env.set('REDACT_S14', v); case 15: return $.env.set('REDACT_S15', v); case 16: return $.env.set('REDACT_S16', v);
+    case 17: return $.env.set('REDACT_S17', v); case 18: return $.env.set('REDACT_S18', v); case 19: return $.env.set('REDACT_S19', v); case 20: return $.env.set('REDACT_S20', v);
+    case 21: return $.env.set('REDACT_S21', v); case 22: return $.env.set('REDACT_S22', v); case 23: return $.env.set('REDACT_S23', v); case 24: return $.env.set('REDACT_S24', v);
+    case 25: return $.env.set('REDACT_S25', v); case 26: return $.env.set('REDACT_S26', v); case 27: return $.env.set('REDACT_S27', v); case 28: return $.env.set('REDACT_S28', v);
+    case 29: return $.env.set('REDACT_S29', v); case 30: return $.env.set('REDACT_S30', v); case 31: return $.env.set('REDACT_S31', v); case 32: return $.env.set('REDACT_S32', v);
   }
   return Promise.resolve({ deny: 'no such variable' })
 }

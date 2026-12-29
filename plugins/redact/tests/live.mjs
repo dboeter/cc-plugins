@@ -86,49 +86,59 @@ const scenarios = {
     check("a subfolder's .env is masked", ['cat apps/web/.env', 'Read apps/web/.env'].filter(n => run.result(n).includes(deeper)), 'T-448')
   },
 
-  // passwords that hold shell characters, on their way into a command
+  // passwords that hold shell characters, in every place of a command
   async passwords(check) {
     const words = { PW_PLAIN: PW, PW_APOS: "it's-4Secret", PW_DOLLAR: 'Pa$$w0rd9x', PW_VAR: 'ab$HOME-12cd', PW_QUOTE: 'ab"cd-12ef', PW_BACKSLASH: 'ab\\\\cd-12ef', PW_SUBST: 'x$(touch PWNED)9a' }
     const env = Object.entries(words).map(([k, v]) => v.includes("'") ? `${k}="${v}"\n` : `${k}='${v}'\n`).join('')
-    const modes = { 'bypass mode': BYPASS, 'an allow rule': ['--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(printf:*)', 'Bash(cat:*)'] }
-    await Promise.all(Object.entries(modes).map(async ([mode, args]) => {
-      const w = world({ '.env': env })
+    const quotes = {
+      'in double quotes': (p, to) => `printf %s "${p}" > ${to}`, 'in single quotes': (p, to) => `printf %s '${p}' > ${to}`, 'outside quotes': (p, to) => `printf %s ${p} > ${to}`,
+      'behind a backslash': (p, to) => `printf %s "\\${p}" > ${to}`,
+    }
+    const heredocs = { 'in a heredoc': (p, to) => `cat <<EOF > ${to}\n${p}\nEOF`, 'in a quoted heredoc': (p, to) => `cat <<'EOF' > ${to}\n${p}\nEOF` }
+    // no rule covers a heredoc that writes a file, whatever stands in it
+    const modes = { 'bypass mode': [BYPASS, { ...quotes, ...heredocs }], 'an allow rule': [['--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(printf:*)', 'Bash(cat:*)'], quotes] }
+    await Promise.all(Object.entries(modes).map(async ([mode, [args, places]]) => {
+      const w = world({ '.env': env }), keys = Object.keys(words), at = Object.keys(places)
       const run = await w.run('go', [
-        bash('cat .env'), ...Object.keys(words).map((k, i) => bash(`printf %s "${ph(i + 1, k)}" > ${k}`, k)), bash(`printf %s '${ph(2, 'PW_APOS')}' > single`, 'single quotes'), say('done'),
+        bash('cat .env'), ...at.flatMap((place, j) => keys.map((k, i) => bash(places[place](ph(i + 1, k), `${k}-${j}`), `${k} ${place}`))),
+        ...mode === 'bypass mode' ? [use('Monitor', { command: `printf %s '${ph(7, 'PW_SUBST')}' > watched; echo up`, description: 'watch', timeout_ms: 5000, persistent: false }, 'Monitor'), bash('sleep 0.5', 'wait for it')] : [], say('done'),
       ], { args })
-      run.result('single quotes') // every command had its turn
-      const lost = keys => keys.filter(k => w.text(k) !== words[k])
-      check(`${mode}: a plain password and one with ' arrive in double quotes`, lost(['PW_PLAIN', 'PW_APOS']))
-      check(`${mode}: one with $, ", \\ or $( ) arrives in double quotes`, lost(Object.keys(words).slice(2)), 'T-435')
-      check(`${mode}: one with ' arrives in single quotes`, w.text('single') === words.PW_APOS, 'T-435')
-      check(`${mode}: nothing in a password runs`, w.text('PWNED') === undefined, mode === 'bypass mode' ? 'T-435' : undefined)
+      at.forEach((place, j) => {
+        const lost = keys.filter(k => w.text(`${k}-${j}`)?.replace(/\n$/, '') !== words[k])
+        check(`${mode}: every password arrives ${place}`, lost.map(k => `${k} (${run.result(`${k} ${place}`).slice(0, 80)})`))
+      })
+      if (mode === 'bypass mode') check(`${mode}: one arrives in a Monitor command`, w.text('watched') === words.PW_SUBST)
+      check(`${mode}: nothing in a password runs`, w.text('PWNED') === undefined)
+      check(`${mode}: no request holds one`, Object.values(words).flatMap(v => run.sent(v)))
     }))
   },
 
   // an app that answers permission requests over the SDK protocol, and takes each "always allow" it is offered
   async approvals(check) {
-    const w = world({ ...TWO, 'c.yml': `password: ${PW}\n` }), asked = {}
+    const w = world({ ...TWO, 'c.yml': `password: ${PW}\n` }), asked = {}, offered = []
     const run = await w.run(`go with ${PW}`, [
       use('Read', { file_path: w.at('c.yml') }, 'Read'),
       bash(`curl -s -H "X-Key: ${ONE_PH}" http://127.0.0.1:1/`, 'double quotes'),
       bash(`curl -s -H 'X-Key: ${ONE_PH}' http://127.0.0.1:1/`, 'single quotes'),
       use('Edit', { file_path: w.at('c.yml'), old_string: `password: ${ONE_PH}`, new_string: `password: ${ONE_PH}\nx: 1` }, 'Edit'),
+      bash('curl -s http://127.0.0.1:1/', 'no value'),
       bash('printf %s "US$' + ONE_PH + '" > price', 'behind a dollar'),
       bash('printf %s "US$' + ONE_PH.replace('{', '{!') + '" > doc', 'escaped, behind a dollar'),
       say(`done ${ONE_PH}`),
     ], { host: q => {
       asked[q.input.description ?? q.tool_name] = q.input
+      offered.push(...q.permission_suggestions ?? [])
       return { behavior: 'allow', updatedInput: q.input, updatedPermissions: q.permission_suggestions ?? [] }
     } })
     check('the app is asked about both commands and the Edit', ['double quotes', 'single quotes', 'Edit'].filter(n => !asked[n]))
     check('a request holds no value with the placeholder in double quotes', !holds(asked['double quotes']))
     check("a request holds no value for single quotes or an Edit, or the README's Limits say so", /permission request/i.test(limits()) ? [] : ['single quotes', 'Edit'].filter(n => holds(asked[n])), 'T-440')
     check("Claude's text and the results it reads hold no value", !holds(run.out.filter(d => d.message).map(d => d.message)))
-    check('"always allow" saves no value, or the README\'s Limits say so', !holds(w.text('.claude/settings.local.json') ?? '') || /always allow/i.test(limits()), 'T-439')
+    check('"always allow" saves what it is offered, and no value', w.text('.claude/settings.local.json').includes('Bash(curl -s http://127.0.0.1:1/)') && !holds(offered) && !holds(w.text('.claude/settings.local.json')))
     check('the Edit runs', w.text('c.yml') === `password: ${PW}\nx: 1\n`)
     run.result('escaped, behind a dollar') // both commands had their turn
-    check('a value right behind a $ arrives', w.text('price') === 'US$' + PW, 'T-459')
-    check('an escaped placeholder right behind a $ stays text', w.text('doc') === 'US$' + ONE_PH, 'T-459')
+    check('a value right behind a $ arrives', w.text('price') === 'US$' + PW)
+    check('an escaped placeholder right behind a $ stays text', w.text('doc') === 'US$' + ONE_PH)
   },
 
   // the other places Claude Code takes text for a request from, a value of its own in each
@@ -254,10 +264,11 @@ const scenarios = {
       await t.paste(`${'a line of the paste\n'.repeat(40)}password: ${PW}`)
       await t.until('pasted')
       await t.type('go')
-      await t.until('ask again for: curl')
-      await t.press('2')
+      const dialog = (await t.until('Do you want to proceed?')).split('Bash command').at(-1)
+      check('the terminal asks about a command with the placeholder in it, not the value', dialog.includes(ONE_PH) && !dialog.includes(PW))
+      check('it offers no rule to save for that command', !/ask again|always allow/i.test(dialog))
+      await t.press('1')
       await t.until(`called with ${PW}`)
-      check('"always allow" in the terminal saves a rule, and no value', /curl/.test(w.text('.claude/settings.local.json')) && !holds(w.text('.claude/settings.local.json')))
       await t.type('! cat .env')
       await t.until('SESSION_SECRET=')
       await t.type('/export out.txt')
@@ -273,8 +284,8 @@ const scenarios = {
   // random commands, as shell.ts reads them and as bash does; starts so many processes that sessions beside it would wait
   async shell(check) {
     const { wrong, sure } = await fuzz({ plugin: plugin.dir, seed: Number(flags.seed), count: 2000 })
-    check(`bash agrees on ${sure.variable} commands with a value and ${sure.escaped} with an escaped placeholder`, wrong)
-    check('it was sure of enough commands to tell', sure.variable > 100 && sure.escaped > 500)
+    check(`bash agrees on ${sure.inVariable} commands with a value in a variable, ${sure.typedIn} with it typed in and ${sure.escaped} with an escaped placeholder`, wrong)
+    check('it was sure of enough commands to tell', Object.values(sure).every(n => n > 200))
   },
 
   // sessions that save to the one store at the same time

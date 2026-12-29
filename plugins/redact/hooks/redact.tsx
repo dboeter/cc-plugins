@@ -1,6 +1,6 @@
 import type { AgentInfo, EngineInterface, Register } from 'claude-code'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, baseOf, holdsPh, labelOf, numberOf, token } from './placeholder'
-import { giveBack, lend, quoteEscaped, type Vars } from './shell'
+import { giveBack, lend, type Vars } from './shell'
 
 // Swaps secret-shaped values for numbered placeholders (${REDACT_n:?API_KEY}) in what the model reads,
 // before it leaves the machine: the prompt and a command's arguments, the first request's
@@ -12,12 +12,13 @@ import { giveBack, lend, quoteEscaped, type Vars } from './shell'
 // Every tool call gets the real values back in its input before it runs, a remote tool's too
 // (WebFetch, WebSearch, MCP): the person chose an uninterrupted workflow over blocking those,
 // knowing that a page telling the model to put a placeholder in a URL gets the value sent. Fields
-// a tool hands to a model or a search provider keep the placeholders (MODEL_FIELDS). A Bash
-// command that would need a permission runs as the model wrote it instead, its values in its
-// environment (`lend`), so auto mode's review of it stands. The permission check, which runs
-// beneath this hook, sees a filled-in value, so auto mode's classifier is skipped for a call that
-// carries one: the person is asked. The terminal draws them back, unless the pane's toggle shows
-// them as the model reads them; a remote surface keeps the placeholders.
+// a tool hands to a model or a search provider, or only shows, keep the placeholders (KEPT_FIELDS).
+// A shell command gets its values in its environment where it can (`lend`): then no permission
+// request, saved rule or settings hook sees one, and auto mode's review of the command stands. The
+// permission check, which runs beneath this hook, sees any other tool's filled-in value, so auto
+// mode's classifier is skipped for a call that carries one: the person is asked. The terminal draws
+// them back, unless the pane's toggle shows them as the model reads them; a remote surface keeps
+// the placeholders.
 // Fails closed: a masking hook that throws or outruns its budget withholds what it masks (the
 // `.catch` on each), and a placeholder the vault does not hold refuses the call. The model's own
 // tool_use input is recorded before any hook runs, so the transcript keeps the placeholders.
@@ -293,8 +294,9 @@ export const restore = (s: string, h: Held, missing?: Set<string>) =>
 // the tools whose `command` a shell reads
 const SHELLS: readonly string[] = ['Bash', 'Monitor']
 // A tool's fields that go to a model (WebFetch's prompt, to the model that reads the page) or a
-// search provider (WebSearch's query): neither needs a real value, so restore leaves them masked.
-const MODEL_FIELDS: Record<string, readonly string[]> = { WebFetch: ['prompt'], WebSearch: ['query'] }
+// search provider (WebSearch's query), or that are shown and run nothing (a description): none
+// needs a real value, so restore leaves them masked.
+const KEPT_FIELDS: Record<string, readonly string[]> = { WebFetch: ['prompt'], WebSearch: ['query'], Bash: ['description'], Monitor: ['description'], Agent: ['description'] }
 
 // `f` over every string in a value; the same value back where nothing changed.
 const deep = (v: unknown, f: (s: string) => string): unknown => {
@@ -391,14 +393,16 @@ export const migrate = (t: string) => {
 // does not parse keeps the last rules (`broken` says why). The vault being loaded, and the queue
 // its saves wait in; whether the terminal draws placeholders (`raw`), the settings patterns that
 // did not compile and how many did (`extra`), and the status line last set. These helpers sit at
-// the top of the file because the engine only follows `$` into such functions.
+// the top of the file because the engine only follows `$` into such functions. `rewritten` and
+// `asked` name the shell calls now running whose command redact changed, and those a permission rule
+// asks about with their values in them.
 type Tab = 'session' | 'rules'
 // help and guide open Session with its help shown: the Help tab became a toggle on each tab
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
 // A value from the rules file's `values`: its text, label, ignoreCase, and its index in the raw list
 type Val = { text: string; label: string; ci: boolean; at: number }
 type Kept = { rules: unknown[]; compiled: Pattern[]; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -791,7 +795,7 @@ export const PLACEHOLDER_GUIDE = [
   `Tokens shaped like ${token('n', 'LABEL')} (such as ${token('n', 'API_KEY')}) stand for real values, which you do not see. Each works as the real value in any tool's input: commands, code, edits, URLs.`,
   '- Copy a token exactly as it appears, the same way for every tool. Do not ask the user for the underlying value, treat it as missing/template text, or change its number or label.',
   `- Letters after the number (${token('nb', 'LABEL')}) mark another spelling of the same value (another case, URL-encoded): one value, so treat it as the same thing, but use each token where its spelling belongs.`,
-  '- In Bash, put it in double quotes where you can; in single quotes or a quoted heredoc it works too, but may need the user\'s approval.',
+  '- In Bash, put it in double quotes where you can; in single quotes or a quoted heredoc it works too, but may need the user\'s approval. It is a shell variable there, so a special character in the value needs no escaping by you.',
   '- Do not inspect, decode, slice, or probe a token to reveal its underlying value (e.g., via echo, base64, xxd, or scripts); only transform one when the task itself requires it (such as encoding a credential for a config or header).',
   '- Work silently with them: do not mention redaction or placeholders to the user unless asked or a tool call refuses one.',
   `- Every tool receives the real value (including git commits, PR bodies, and web/MCP calls): placing a token there publishes the real value. To write a token literally as text, escape it as ${ESC}n:?LABEL}.`,
@@ -1100,7 +1104,7 @@ export const register: Register = (on, options) => {
   const fromSettings = compile(settings.flatMap(line => lineFault(line) ? [] : [read(line)]), 'pattern from settings')
   const skipped = settings.flatMap((src, i) => lineFault(src) ? [`#${i + 1}`] : [])
   // note: the pane's answer to its last add, remove or forget
-  const kept: Kept = { rules: [], compiled: [], note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
+  const kept: Kept = { rules: [], compiled: [], note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
   // The tamper guard is off while redact is being developed (it refuses the work on its own
   // files); the tests turn it on with this undeclared option. Default it back to on before release.
   const guarded = options.guard === true
@@ -1281,15 +1285,8 @@ export const register: Register = (on, options) => {
     deep(e, s => { open ||= s.includes('REDACT_'); return s })
     const h = open ? await hold($, kept) : undefined
     const missing = new Set<string>()
-    const masked = MODEL_FIELDS[e.tool] ?? []
-    // the literal text an escaped placeholder becomes is one the shell would expand, so it is quoted
-    const runs = h && SHELLS.includes(e.tool) && typeof (e as any).command === 'string' ? (e as any).command as string : undefined
-    const quoted = runs === undefined ? undefined : quoteEscaped(runs)
-    if (runs !== undefined && quoted === undefined) {
-      return { deny: `redact can't tell how the shell reads the escaped placeholder in this command, so it could print a real value instead of the text. Put the escaped placeholder in single quotes or a heredoc with a quoted delimiter, without backticks, \`case\` or a word split over two lines by a backslash in the command, or write the text to a file with the Write tool.` }
-    }
-    const input = !h ? e : Object.fromEntries(Object.entries(quoted === undefined ? e : { ...e, command: quoted }).map(([k, x]) =>
-      [k, masked.includes(k) ? x : deep(x, s => restore(s, h, missing))])) as typeof e
+    const masked = KEPT_FIELDS[e.tool] ?? []
+    const input = !h ? e : Object.fromEntries(Object.entries(e).map(([k, x]) => [k, masked.includes(k) ? x : deep(x, s => restore(s, h, missing))])) as typeof e
     if (missing.size) {
       const names = [...missing].join(', ')
       const isNo = missing.size > 1 ? 'are no placeholders' : 'is no placeholder'
@@ -1301,9 +1298,20 @@ export const register: Register = (on, options) => {
     if (guarded && await tamper($, input, await place($, kept))) {
       return { deny: `this call would reach the redact plugin's own config (its rules file, its store of vaults, or its entries in a settings file), which decides what gets masked. Ask the user to make that change: they edit the file themselves, or use /redact show.` }
     }
-    if (!h || e.tool !== 'Bash' || typeof e.command !== 'string') return next(input)
-    const { lent, asIs } = await lend($, kept.vars, h.v.ph, e.command, input)
-    try { return await next(asIs ? e : input) } finally { for (const n of await giveBack($, kept.vars, lent)) told($, `redact could not unset REDACT_${n}: commands started from now on can read its value`) }
+    const written: unknown = (e as any).command
+    if (!h || !SHELLS.includes(e.tool) || typeof written !== 'string') return next(input)
+    const { tool, tool_use_id: id, agentId: _agent, ...given } = input as any
+    const run = await lend($, kept.vars, h.v.ph, written, command => $.tool.check({ tool, input: { ...given, command } } as any).catch(() => undefined))
+    try {
+      if (run.deny !== undefined) return { deny: run.deny }
+      if (run.command !== written) kept.rewritten.add(id)
+      if (run.isHeld) kept.asked.add(id)
+      return await next(run.command === written ? e : { ...input, command: run.command } as typeof e)
+    } finally {
+      kept.rewritten.delete(id)
+      kept.asked.delete(id)
+      for (const name of await giveBack($, kept.vars, run.lent)) told($, `redact could not unset REDACT_${name}: commands started from now on can read its value`)
+    }
   }).catch(async (_, e, next) => ({
     // No work here, the grace is 1 s. `called`: the tool ran, so retrying repeats it.
     deny: next.called
@@ -1311,14 +1319,21 @@ export const register: Register = (on, options) => {
       : `${e.tool} did not run: the redact plugin failed before it (${next.error.kind}).`,
   }))
 
+  // A rule that asks about a command as its values make it still asks, though the command itself
+  // now holds variables in their place.
+  on('tool.check', { tool: /^(?:Bash|Monitor)$/ }, async (_, e, next) =>
+    e.tool_use_id !== undefined && kept.asked.has(e.tool_use_id) ? { decision: 'ask', reason: 'a permission rule asks about this command with its values in it' } : next(e))
+
   // Auto mode's classifier is a model request, and tool.call may have filled values in before it:
   // its input is pinned here, so a call that carries one goes to the person instead (a deny
-  // where nobody can be asked). Failing, it asks too.
+  // where nobody can be asked). So does a command redact changed, which auto mode's server reviewed
+  // as the model wrote it. Failing, it asks too.
   on('tool.judge', async ($, e, next) => {
     const values = [...(await hold($, kept)).byValue.keys()]
     let carries = false
     deep(e.input, s => { carries ||= values.some(v => s.includes(v)); return s })
-    const hint = e.tool === 'Bash' ? ' A placeholder in double quotes, not single quotes or a quoted heredoc, needs no approval of its own.' : ''
+    const hint = SHELLS.includes(e.tool) ? ' A placeholder in double quotes, not single quotes or a quoted heredoc, needs no approval of its own.' : ''
+    if (kept.rewritten.has(e.tool_use_id)) return { decision: 'ask', reason: `redact: this command was changed so that the shell gets a masked value, after auto mode reviewed it.${hint}` }
     return carries ? { decision: 'ask', reason: `redact: this call carries a value it masks, so auto mode's classifier does not see it.${hint}` } : next(e)
   }).catch(() => ({ decision: 'ask', reason: 'redact: checking this call for masked values failed.' }))
 

@@ -1,7 +1,7 @@
 import { test, expect, mock } from 'claude-code/testing'
 import { COMPACT_NOTE, EXAMPLES, PLACEHOLDER_GUIDE, SUBAGENT_NOTE, composeEnvFiles, envValues, fresh, isEnvSecret, mask, migrate, restore } from './redact'
-import { expands, quoteEscaped } from './shell'
-import { VARS } from './vars'
+import { asText, expands, filledIn, withVars } from './shell'
+import { SPARES, VARS } from './vars'
 
 // Fixtures are split so no literal matches ~/dotagents/scripts/git-hooks/lib/secret-content.ere,
 // which dotagents' pre-push gate runs over every added line (this file came from there), and
@@ -382,11 +382,16 @@ test('a tool gets the real values back in its input, nested ones too, remote too
   expect(ran.map(e => e.command ?? e.body?.headers[0] ?? e.url)).toEqual([`gh auth login --with-token <<< ${GH}`, `Authorization: token ${GH}`, `https://h/?k=${GH}`])
 })
 
-// Beneath the plugin: the permission rules' answer (`decision`)
-// to redact's query (the call itself, with an id, is let through), the variables set (`env`), and each Bash call as it ran with the variables it had.
-const shell = (on: any, decision = 'ask', env = new Map<string, string>()) => {
+// Beneath the plugin: the permission rules' answer (`rules`) to redact's query (the call itself, with an id, is let
+// through), the variables set (`env`), and each Bash call as it ran with the variables it had.
+type Verdict = { decision: string; rule?: string }
+type Rules = (command: string) => Verdict
+const ALLOW: Rules = () => ({ decision: 'allow' }), ASK: Rules = () => ({ decision: 'ask' })
+// an allow rule, as Claude Code reads one: it does not match a command that holds a variable in braces
+const RULE: Rules = command => ({ decision: command.includes('$' + '{') ? 'ask' : 'allow' })
+const shell = (on: any, rules: Rules = ASK, env = new Map<string, string>()) => {
   const ran: { command: string; env: Record<string, string> }[] = [], asked: string[] = []
-  on('tool.check', (_$: any, e: any) => { if (e.tool_use_id) return { decision: 'allow' } as any; asked.push(e.input.command); return { decision } as any })
+  on('tool.check', (_$: any, e: any) => { if (e.tool_use_id) return { decision: 'allow' } as any; asked.push(e.input.command); return rules(e.input.command) as any })
   on('env.set', (_$: any, e: any) => { if (e.value === undefined) env.delete(e.name); else env.set(e.name, e.value); return { value: {} } as any })
   on('tool.call', async (_$: any, e: any) => { ran.push({ command: e.command, env: Object.fromEntries(env) }); return { result: {} } as any })
   return { ran, asked, env }
@@ -402,41 +407,126 @@ test('a Bash command that needs a permission runs as written, its value in a var
   expect(env.size).toBe(0)
 })
 
-test('a Bash command the permission rules settle has its value filled in, so a rule still matches it', async ($, on) => {
+test('a Bash command an allow rule covers has its value typed in, so the rule still matches; bypass mode takes the variable', async ($, on) => {
   world(on, HOLDS_GH)
-  const { ran } = shell(on, 'allow')
-  await $.tool.call({ tool: 'Bash', command: `curl -d "${ph('API_KEY')}" h` } as any)
-  expect(ran).toEqual([{ command: `curl -d "${GH}" h`, env: {} }])
+  let rules = RULE
+  const { ran } = shell(on, c => rules(c))
+  const command = `curl -d "${ph('API_KEY')}" h`
+  await $.tool.call({ tool: 'Bash', command } as any)
+  rules = ALLOW
+  await $.tool.call({ tool: 'Bash', command } as any)
+  expect(ran).toEqual([{ command: `curl -d "${GH}" h`, env: {} }, { command, env: { REDACT_1: GH } }])
 })
 
-test('where bash would not expand the placeholder, the value is filled in', async ($, on) => {
+test('where bash would not expand the placeholder, the command is written so that it does, and holds no value', async ($, on) => {
   world(on, HOLDS_GH)
   const { ran } = shell(on)
-  await $.tool.call({ tool: 'Bash', command: `echo '${ph('API_KEY')}' > .env` } as any)
-  await $.tool.call({ tool: 'Bash', command: `echo "${ph('API_KEY')}" '${ph('API_KEY')}'` } as any)
-  await $.tool.call({ tool: 'Bash', command: `echo "${ph('API_KEY')} ${esc('API_KEY', 5)}"` } as any)
-  expect(ran).toEqual([`echo '${GH}' > .env`, `echo "${GH}" '${GH}'`, `echo "${GH} \\${ph('API_KEY', 5)}"`].map(command => ({ command, env: {} })))
+  const p = ph('API_KEY')
+  for (const command of [`echo '${p}' > .env`, `echo "${p}" 'k: ${p}'`, `echo "${p} ${esc('API_KEY', 5)}"`, `cat <<'EOF' > .env\nK=${p} $x \\n\nEOF`]) await $.tool.call({ tool: 'Bash', command } as any)
+  expect(ran.map(r => r.command)).toEqual([`echo "${p}" > .env`, `echo "${p}" 'k: '"${p}"`, `echo "${p} \\${ph('API_KEY', 5)}"`, `cat <<EOF > .env\nK=${p} \\$x \\\\n\nEOF`])
+  expect(ran.every(r => r.env.REDACT_1 === GH)).toBe(true)
 })
 
-test('another spelling of a value has no variable: it is filled in, and a shortened number is the first spelling', async ($, on) => {
-  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, vn: { [ph('K')]: 1 }, ph: { [ph('K')]: 'Acme9x', [ph('K', '1b')]: 'ACME9X' } } })
+test('a Monitor command gets its value in a variable too', async ($, on) => {
+  world(on, HOLDS_GH)
   const { ran } = shell(on)
+  await $.tool.call({ tool: 'Monitor', command: `tail -f "${ph('API_KEY')}"`, description: `watch ${ph('API_KEY')}` } as any)
+  expect(ran).toEqual([{ command: `tail -f "${ph('API_KEY')}"`, env: { REDACT_1: GH } }])
+})
+
+test('another spelling of a value, or a number past the last variable, takes a spare one; a shortened number is the first spelling', async ($, on) => {
+  world(on, { 'vault:s1': { at: 39 * DAY, n: VARS + 1, vn: { [ph('K')]: 1 }, ph: { [ph('K')]: 'Acme9x', [ph('K', '1b')]: 'ACME9X', [ph('K', VARS)]: GH, [ph('K', VARS + 1)]: ANT } } })
+  const { ran, env } = shell(on)
+  const spare = (n: number) => ph('K', 1).replace('_1', `_S${n}`)
   await $.tool.call({ tool: 'Bash', command: `a "${ph('K', '1b')}" "${ph('K')}"` } as any)
   await $.tool.call({ tool: 'Bash', command: 'a "$REDACT_1"' } as any)
-  expect(ran).toEqual([{ command: 'a "ACME9X" "Acme9x"', env: {} }, { command: 'a "$REDACT_1"', env: { REDACT_1: 'Acme9x' } }])
+  await $.tool.call({ tool: 'Bash', command: `a "${ph('K', VARS)}" "${ph('K', VARS + 1)}"` } as any)
+  expect(ran).toEqual([
+    { command: `a "${spare(1)}" "${ph('K')}"`, env: { REDACT_S1: 'ACME9X', REDACT_1: 'Acme9x' } },
+    { command: 'a "$REDACT_1"', env: { REDACT_1: 'Acme9x' } },
+    { command: `a "${ph('K', VARS)}" "${spare(1)}"`, env: { ['REDACT_' + VARS]: GH, REDACT_S1: ANT } },
+  ])
+  expect(env.size).toBe(0)
 })
 
-test('a value numbered past the last variable is filled in', async ($, on) => {
-  world(on, { 'vault:s1': { at: 39 * DAY, n: VARS + 1, ph: { [ph('API_KEY', VARS)]: GH, [ph('API_KEY', VARS + 1)]: ANT } } })
-  const { ran } = shell(on)
-  await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY', VARS)}"` } as any)
-  await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY', VARS + 1)}"` } as any)
-  expect(ran).toEqual([{ command: `a "${ph('API_KEY', VARS)}"`, env: { ['REDACT_' + VARS]: GH } }, { command: `a "${ANT}"`, env: {} }])
+test('more spare variables than there are: the command is refused where a rule does not allow it with the values in it', async ($, on) => {
+  const many = Array.from({ length: SPARES + 1 }, (_, i) => VARS + 1 + i)
+  world(on, { 'vault:s1': { at: 39 * DAY, n: VARS + SPARES + 1, ph: Object.fromEntries(many.map(n => [ph('K', n), `v${n}x`])) } })
+  let rules = ASK
+  const { ran } = shell(on, c => rules(c))
+  const command = many.map(n => `"${ph('K', n)}"`).join(' ')
+  const no: any = await $.tool.call({ tool: 'Bash', command } as any)
+  expect(no.deny).toContain("can't tell")
+  rules = ALLOW
+  await $.tool.call({ tool: 'Bash', command } as any)
+  expect(ran).toEqual([{ command: many.map(n => `"v${n}x"`).join(' '), env: {} }])
+})
+
+test('a rule that asks about the command with its values in it still asks, and one that denies it still denies', async ($, on) => {
+  world(on, HOLDS_GH)
+  let verdict: Verdict = { decision: 'ask', rule: 'Bash(curl *prod*)' }
+  const { ran } = shell(on, () => verdict)
+  const run = async () => JSON.stringify(await $.tool.call({ tool: 'Bash', command: `curl "${ph('API_KEY')}"` } as any))
+  // the kit has nobody to ask, so an ask ends as a denial
+  expect(await run()).toContain('denied')
+  expect(ran).toEqual([])
+  // no rule, only nothing that allows it: the call itself is asked about as it runs, and the kit's rules let that one through
+  verdict = { decision: 'ask' }
+  await run()
+  expect(ran).toEqual([{ command: `curl "${ph('API_KEY')}"`, env: { REDACT_1: GH } }])
+  // handed on with its value in it, for the engine to refuse by its own rule
+  verdict = { decision: 'deny', rule: 'Bash(curl *prod*)' }
+  await run()
+  expect(ran.at(-1)).toEqual({ command: `curl "${GH}"`, env: {} })
+})
+
+test('a command redact cannot read takes a plain value where a rule allows it, and is refused otherwise', async ($, on) => {
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 2, ph: { [ph('API_KEY')]: GH, [ph('PW', 2)]: 'Pa$$w0rd9x' } } })
+  let rules = ALLOW
+  const { ran } = shell(on, c => rules(c))
+  const say = async (p: string) => ((await $.tool.call({ tool: 'Bash', command: `case x in x) a ${p};; esac` } as any)) as any).deny
+  expect(await say(ph('API_KEY'))).toBeUndefined()
+  expect(ran).toEqual([{ command: `case x in x) a ${GH};; esac`, env: {} }])
+  expect(await say(ph('PW', 2))).toContain('double quotes')
+  rules = ASK
+  expect(await say(ph('API_KEY'))).toContain('double quotes')
+  expect(ran).toHaveLength(1)
+})
+
+// The passwords of T-435 in every place of a command: as redact writes it with a variable, and with the value typed in.
+// tests/live.mjs runs them in bash, and random commands around them.
+const PASSWORDS = { apos: "it's-4Secret", dollar: 'Pa$$w0rd9x', home: 'ab$HOME-12cd', quote: 'ab"cd-12ef', slash: 'ab\\\\cd-12ef', subst: 'x$(touch PWNED)9a' }
+test('a password with shell characters is quoted for where it stands, or stays out of the command', () => {
+  const p = ph('PW')
+  const forms = (cmd: string, v: string) => [withVars(cmd, () => v, () => 'REDACT_1'), filledIn(cmd, () => v)]
+  for (const [name, v] of Object.entries(PASSWORDS)) {
+    const apos = v.replaceAll("'", "'\\''")
+    // bash splits a bare one at its blanks, and may read a backslash in it
+    const bare = name === 'subst' || name === 'slash' ? `"${p}"` : p
+    const isApos = name === 'apos'
+    expect([name, ...forms(`a "k: ${p}"`, v)]).toEqual([name, `a "k: ${p}"`, isApos ? `a "k: ${v}"` : `a "k: "'${v}'""`])
+    expect([name, ...forms(`a 'k: ${p}'`, v)]).toEqual([name, `a 'k: '"${p}"`, `a 'k: ${apos}'`])
+    expect([name, ...forms(`a ${p} b`, v)]).toEqual([name, `a ${bare} b`, isApos ? `a "${v}" b` : `a '${v}' b`])
+    expect([name, ...forms(`cat <<E\n${p}\nE`, v)]).toEqual([name, `cat <<E\n${p}\nE`, `cat <<E\n${v.replace(/[$\\]/g, '\\$&')}\nE`])
+    expect([name, ...forms(`cat <<'E'\n$x ${p}\nE`, v)]).toEqual([name, `cat <<E\n\\$x ${p}\nE`, `cat <<'E'\n$x ${v}\nE`])
+    expect([name, ...forms(`a $'k ${p}'`, v)]).toEqual([name, `a $'k '"${p}"$''`, `a $'k ${v.replace(/[\\']/g, '\\$&')}'`])
+    // behind a backslash it is still the value that is meant, and a $ before it is a dollar sign
+    expect([name, ...forms(`a "\\${p}"`, v)]).toEqual([name, `a "${p}"`, isApos ? `a "${v}"` : `a ""'${v}'""`])
+    expect([name, ...forms(`a "US$${p}"`, v)]).toEqual([name, `a "US\\$${p}"`, isApos ? `a "US\\$${v}"` : `a "US\\$"'${v}'""`])
+  }
+  // a value with both kinds of quote, one that would end the heredoc, one bash would run on into, and one in a comment
+  expect(filledIn(`a "${p}" ${p}`, () => `it's $x`)).toBe(`a "it's \\$x" 'it'\\''s $x'`)
+  for (const cmd of [`cat <<E\n${p}\nE`, `cat <<'E'\n${p}\nE`]) expect(filledIn(cmd, () => 'a\nE\nrm x')).toBeUndefined()
+  expect(filledIn(`a "$x${p}" $x${p} ~${p} {a,${p}}`, () => 'b9')).toBe(`a "$x"'b9'"" $x'b9' ~'b9' {a,'b9'}`)
+  expect(filledIn(`cat <<E\n$x${p}\nE`, () => 'b9')).toBe('cat <<E\n$' + '{x}b9\nE')
+  expect(forms(`a b # it's ${p}`, 'a\nrm x')).toEqual([`a b # it's ${p}`, `a b # it's ${p}`])
+  // in backticks a backslash means something else, so a value that needs one is not typed in
+  expect(forms('a `b "' + p + '"`', 'x`y')).toEqual(['a `b "' + p + '"`', undefined])
 })
 
 test('a placeholder shortened to a plain variable has it set, whatever the permission rules say; one not held is left alone', async ($, on) => {
   world(on, HOLDS_GH)
-  const { ran, env } = shell(on, 'allow')
+  const { ran, env } = shell(on, ALLOW)
   await $.tool.call({ tool: 'Bash', command: 'a "$REDACT_1" "${REDACT_1}" "$REDACT_2"' } as any)
   expect(ran).toEqual([{ command: 'a "$REDACT_1" "${REDACT_1}" "$REDACT_2"', env: { REDACT_1: GH } }])
   expect(env.size).toBe(0)
@@ -478,13 +568,14 @@ test('expands: whether bash expands every placeholder in a command by itself', (
   for (const s of [
     `a ${p}`, `a "x ${p}"`, `a 'b' "${p}"`, `a "it's ${p}"`, `a "$(b "${p}")"`, `a "$(b 'c')" "${p}"`, `a \\ "${p}"`, `a "\\"${p}\\""`,
     `cat <<EOF\nk=${p}\nEOF`, `cat <<EOF\nit's ${p}\nEOF\necho "${p}"`, `cat <<'EOF'\nno\nEOF\necho "${p}"`, `cat <<-EOF\n\tk=${p}\n\tEOF`,
-    `cat <<A <<B\n${p}\nA\n${p}\nB`, `a <<< "${p}" 'x'`, `a # it's\nb "${p}"`, `(a 'b'; c "${p}")`,
+    `cat <<A <<B\n${p}\nA\n${p}\nB`, `a <<< "${p}" 'x'`, `a # it's\nb "${p}"`, `(a 'b'; c "${p}")`, `a b # ${p}`,
+    'a `b` "' + p + '"', 'a `b "' + p + '"`', `cat <<EOF\n$(b "${p}")\nEOF`, 'cat <<EOF\n`b`' + p + '\nEOF',
   ]) expect([s, expands(s)]).toEqual([s, true])
   for (const s of [
     `a '${p}'`, `a "${p}" '${p}'`, `a \\${p}`, `a "\\${p}"`, `a $'${p}'`, `ssh h 'k=${p} b'`,
     `cat <<'EOF'\n${p}\nEOF`, `cat <<"EOF"\n${p}\nEOF`, `cat <<\\EOF\n${p}\nEOF`, `cat <<A <<'B'\nx\nA\n${p}\nB`, `cat <<'EOF'\n${p}`,
-    `a "$(b '${p}')"`, 'a `b` "' + p + '"', `a 'b "${p}"`,
-    `cat <<EOF\n$(b '${p}')\nEOF`, `cat <<EOF\n$(b "${p}")\nEOF`, 'cat <<EOF\n`b`' + p + '\nEOF', `a "\${x:-'${p}'}"`, `case x in x) a '${p}';; esac`,
+    `a "$(b '${p}')"`, 'a `b \\` "' + p + '"', `a 'b "${p}"`, `a "US$${p}"`,
+    `cat <<EOF\n$(b '${p}')\nEOF`, `a "\${x:-'${p}'}"`, `case x in x) a "${p}";; esac`,
   ]) expect([s, expands(s)]).toEqual([s, false])
 })
 
@@ -498,24 +589,25 @@ test('every variable is set under its own number', async ($, on) => {
 })
 
 test('an escaped placeholder is quoted where bash would expand its literal text', () => {
-  const e = esc('K')
+  const e = esc('K'), t = ph('K')
   for (const [s, want] of [
-    [`a "x ${e}"`, `a "x \\${e}"`], [`a ${e} b`, `a '${e}' b`], [`a "$(b "${e}")"`, `a "$(b "\\${e}")"`],
-    [`cat <<EOF\nit's ${e}\nEOF`, `cat <<EOF\nit's \\${e}\nEOF`],
-    ...[`a '${e}'`, `a "\\${e}"`, `a \\${e}`, `a "$(cat <<'EOF'\nit's a case: ${e} \`b\`\nEOF\n)"`, `a # ${e}`, 'a `b`'].map(s => [s, s]),
-  ] as [string, string][]) expect([s, quoteEscaped(s)]).toEqual([s, want])
-  for (const s of ['a `b` "' + e + '"', `case x in x) a "${e}";; esac`, `cat <<EOF\n$(a "${e}")\nEOF`]) expect([s, quoteEscaped(s)]).toEqual([s, undefined])
+    [`a "x ${e}"`, `a "x \\${t}"`], [`a ${e} b`, `a '${t}' b`], [`a "$(b "${e}")"`, `a "$(b "\\${t}")"`], [`a "US$${e}" US$${e}`, `a "US\\$\\${t}" US\\$'${t}'`],
+    [`cat <<EOF\nit's ${e}\nEOF`, `cat <<EOF\nit's \\${t}\nEOF`], ['a `b` "' + e + '"', 'a `b` "\\' + t + '"'], [`cat <<EOF\n$(a "${e}")\nEOF`, `cat <<EOF\n$(a "\\${t}")\nEOF`],
+    ...[`a '${e}'`, `a "\\${e}"`, `a \\${e}`, `a "$(cat <<'EOF'\nit's a case: ${e} \`b\`\nEOF\n)"`, 'a `b`'].map(x => [x, x.replace(e, t)]),
+    [`a # ${e}`, `a # ${e}`],
+  ] as [string, string][]) expect([s, asText(s)]).toEqual([s, want])
+  for (const s of ['a `b "' + e + '"`', 'a `b \\` "' + e + '"', `case x in x) a "${e}";; esac`]) expect([s, asText(s)]).toEqual([s, undefined])
 })
 
 // bash joins a line ending in a backslash with the next before it looks for words and delimiters
 test('a continued line, an escaped blank or a # after a substitution is not read as a comment or a delimiter', () => {
   const e = esc('K'), p = ph('K')
   for (const [s, want] of [
-    [`a \\\n  -b "${e}"`, `a \\\n  -b "\\${e}"`], [`a &&\\\n  b ${e}`, `a &&\\\n  b '${e}'`], [`a "x \\\n${e}"`, `a "x \\\n\\${e}"`],
-    [`a x\\ #${e}`, `a x\\ #'${e}'`], [`a \\;#${e}`, `a \\;#'${e}'`], [`a \\\n#${e}`, `a \\\n#${e}`],
-    [`cat <<A\nx\\\\\nA\nb ${e}`, `cat <<A\nx\\\\\nA\nb '${e}'`], [`cat <<'A'\nx\\\nA\nb ${e}`, `cat <<'A'\nx\\\nA\nb '${e}'`],
-  ] as [string, string][]) expect([s, quoteEscaped(s)]).toEqual([s, want])
-  for (const s of [`cat <<A\nx\\\nA\n${e}\nA`, `cat <<A\n${e}\nx\\\ny\nA`, `a x\\\n#${e}`, `a <\\\n<A\n${e}\nA`, `a $\\\n'${e}'`, `a $(b)#${e}`]) expect([s, quoteEscaped(s)]).toEqual([s, undefined])
+    [`a \\\n  -b "${e}"`, `a \\\n  -b "\\${p}"`], [`a &&\\\n  b ${e}`, `a &&\\\n  b '${p}'`], [`a "x \\\n${e}"`, `a "x \\\n\\${p}"`],
+    [`a x\\ #${e}`, `a x\\ #'${p}'`], [`a \\;#${e}`, `a \\;#'${p}'`], [`a \\\n#${e}`, `a \\\n#${e}`],
+    [`cat <<A\nx\\\\\nA\nb ${e}`, `cat <<A\nx\\\\\nA\nb '${p}'`], [`cat <<'A'\nx\\\nA\nb ${e}`, `cat <<'A'\nx\\\nA\nb '${p}'`],
+  ] as [string, string][]) expect([s, asText(s)]).toEqual([s, want])
+  for (const s of [`cat <<A\nx\\\nA\n${e}\nA`, `cat <<A\n${e}\nx\\\ny\nA`, `a x\\\n#${e}`, `a <\\\n<A\n${e}\nA`, `a $\\\n'${e}'`, `a $(b)#${e}`]) expect([s, asText(s)]).toEqual([s, undefined])
   expect(expands(`a \\\n  -H "k: ${p}" \\\n  b`)).toBe(true)
   for (const s of [`cat <<A\nx\\\nA\n${p}\nA`, `a x\\\n#${p}`]) expect([s, expands(s)]).toEqual([s, false])
 })
@@ -525,7 +617,7 @@ test('a shell command with an escaped placeholder runs with it as text, or is re
   const { ran } = shell(on)
   for (const tool of ['Bash', 'Monitor']) await $.tool.call({ tool, command: `gh pr create --body "${esc('API_KEY')}"` } as any)
   expect(ran.map(r => r.command)).toEqual(Array(2).fill(`gh pr create --body "\\${ph('API_KEY')}"`))
-  const no: any = await $.tool.call({ tool: 'Bash', command: 'a `b` "' + esc('API_KEY') + '"' } as any)
+  const no: any = await $.tool.call({ tool: 'Bash', command: `case x in x) a "${esc('API_KEY')}";; esac` } as any)
   expect(no.deny).toContain('single quotes')
   expect(ran.length).toBe(2)
 })

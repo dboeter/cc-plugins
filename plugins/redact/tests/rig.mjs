@@ -148,7 +148,7 @@ export function world(files = {}, home = {}) {
       })
       const code = await new Promise((done, fail) => child.on('close', done).on('error', fail)).finally(() => { api.close(); give() })
       const end = out.findLast(d => d.type === 'result')
-      if (code !== 0 || !end) throw new Error(`claude ended with ${code ?? 'a timeout'}: ${err.trim().slice(-300)}`)
+      if (code !== 0 || !end) throw new Error(`claude ended with ${code ?? 'a timeout'}: ${`${err.trim()} ${end?.result ?? end?.errors ?? ''}`.trim().slice(-300)}`)
       return { ...api, out, id: end.session_id, debug: fs.readFileSync(debug, 'utf8') }
     },
 
