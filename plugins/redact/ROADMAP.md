@@ -1,6 +1,6 @@
 # redact roadmap
 
-Open work found in the council review of the desktop surface. None of it shows a real value off the terminal today.
+Open work found in the council review of the desktop surface. Two of the entries under Desktop can show a real value off the terminal: the suggestion and the question.
 
 ## Masking
 
@@ -17,6 +17,7 @@ Open work found in the council review of the desktop surface. None of it shows a
 - **A held value split across two drawn texts**: each text is hidden on its own, so a value whose halves land in two separate elements is drawn.
 - **A fork of a very long session**: a fork reserves the placeholder numbers in the rows `$.session.messages()` returns, the newest 4096, so a number used only in older rows is not reserved.
 - **A client attaching after a suggestion is shown**: the suggested next prompt is restored only while the terminal is the one surface, but a client that attaches while a restored suggestion sits in the box may be sent it.
+- **A client attaching while a question stands**: a question Claude asks is restored only while the terminal is the one surface, but a client that attaches before you answer is sent it with its values.
 - **Placeholder numbers in a `/redact test` preview**: if a prompt saves a new value while a test runs, the preview can show the same number for two values. Cosmetic; no value is shown.
 
 ## Tests

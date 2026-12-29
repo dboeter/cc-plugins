@@ -564,6 +564,18 @@ test('a Bash command an allow rule covers has its value typed in, so the rule st
   expect(ran).toEqual([{ command: `curl -d "${GH}" h`, env: {} }, { command, env: { REDACT_1: GH } }])
 })
 
+test('a command with its value typed in and no description is named as Claude wrote it, as Claude Code tells other apps the name of one in the background', async ($, on) => {
+  world(on, HOLDS_GH)
+  let rules = RULE
+  shell(on, c => rules(c))
+  const names: unknown[] = [], command = `curl -d "${ph('API_KEY')}" h`
+  on('tool.run', async (_$: any, e: any) => { names.push(e.description); return { result: {} } as any })
+  for (const more of [{}, { description: 'send it' }]) await $.tool.call({ tool: 'Bash', command, ...more } as any)
+  rules = ALLOW
+  await $.tool.call({ tool: 'Bash', command } as any)
+  expect(names).toEqual([command, 'send it', undefined])
+})
+
 test('where bash would not expand the placeholder, the command is written so that it does, and holds no value', async ($, on) => {
   world(on, HOLDS_GH)
   const { ran } = shell(on)

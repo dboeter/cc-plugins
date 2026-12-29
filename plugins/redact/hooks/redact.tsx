@@ -1903,7 +1903,9 @@ export const register: Register = (on, options) => {
       if (run.deny !== undefined) return { deny: run.deny }
       if (run.command !== asked) kept.rewritten.add(id)
       if (run.isHeld) kept.asked.add(id)
-      return await next(run.command === asked ? e : { ...input, command: run.command } as typeof e)
+      // Claude Code names a command that runs in the background by its text where it has no description, to other apps too
+      const name = run.isTyped && !given.description ? { description: written } : {}
+      return await next(run.command === asked ? e : { ...input, command: run.command, ...name } as typeof e)
     } finally {
       for (const all of [kept.calls, kept.rewritten, kept.asked]) all.delete(id)
       for (const name of await giveBack($, kept.vars, lent)) told($, `redact could not unset REDACT_${name}: commands started from now on can read its value`)

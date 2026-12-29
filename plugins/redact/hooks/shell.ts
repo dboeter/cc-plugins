@@ -369,10 +369,10 @@ const SHORT = /\$(?:REDACT_(\d+[a-z]*)(?!\w)|\{[#!]?REDACT_(\d+[a-z]*)(?!\w|:\?[
 // that reads the command, a permission request or a saved rule, sees one, and where it was written so that bash expands
 // each placeholder it runs as the model wrote it: auto mode's server reviewed that text. `Bash(curl:*)` does not match a
 // command that holds a variable, though, so where the permission rules allow the command only with its values typed in, it
-// runs like that. `check` asks those rules. `isHeld`: a rule asks about the command as it will run, which the one with
+// runs like that (`isTyped`). `check` asks those rules. `isHeld`: a rule asks about the command as it will run, which the one with
 // variables may hide. A shortened placeholder whose variable would be empty, or hold another value, refuses the command.
 type Check = (command: string) => Promise<{ decision?: string; rule?: string } | undefined>
-type Lent = { lent: string[] } & ({ command: string; isHeld?: boolean; deny?: undefined } | { deny: string })
+type Lent = { lent: string[] } & ({ command: string; isHeld?: boolean; isTyped?: boolean; deny?: undefined } | { deny: string })
 export async function lend($: EngineInterface, vars: Vars, vault: { n: number; ph: Record<string, string> }, cmd: string, check: Check): Promise<Lent> {
   const lent: string[] = [], held = (p: string): string | undefined => vault.ph[p]
   const live = [...new Set(cmd.match(PLAIN_PH) ?? [])]
@@ -422,9 +422,9 @@ export async function lend($: EngineInterface, vars: Vars, vault: { n: number; p
     const isSet = (await Promise.all([...names].map(([p, name]) => take($, vars, name, held(p)!, lent)))).every(Boolean)
     if (isSet) return { lent, command: inVars, isHeld: rule?.decision === 'ask' && rule.rule !== undefined }
     // where nothing may set a variable, the value stands in the command, and in the question about it
-    return typed !== undefined ? { lent, command: typed } : { lent, deny: 'redact could not set the variables this command takes its values from.' }
+    return typed !== undefined ? { lent, command: typed, isTyped: true } : { lent, deny: 'redact could not set the variables this command takes its values from.' }
   }
-  return canType ? { lent, command: typed! } : { lent, deny: cmd.includes(ESC) ? UNSURE_TEXT : UNSURE }
+  return canType ? { lent, command: typed!, isTyped: true } : { lent, deny: cmd.includes(ESC) ? UNSURE_TEXT : UNSURE }
 }
 const UNSURE = `redact can't tell how the shell reads the placeholder in this command, so the real value could run as code or show in a permission request. Put the placeholder in double quotes, and leave out what redact can't read: a backslash within backticks, single quotes within \${ }, or a quote or heredoc that isn't closed.`
 const UNSURE_TEXT = `redact can't tell how the shell reads the escaped placeholder in this command, so it could print a real value instead of the text. Put the escaped placeholder in single quotes or a heredoc with a quoted delimiter, without \`[[ ]]\`, arithmetic, an array, an extended glob, a backslash within backticks or a quote that isn't closed in the command, or write the text to a file with the Write tool.`

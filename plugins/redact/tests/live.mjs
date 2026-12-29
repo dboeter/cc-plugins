@@ -13,7 +13,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
 import { ENV, PW, SHAPES } from './data.ts'
-import { MARK, bash, claudeVersion, hasTmux, page, ph, plugin, root, say, use, world } from './rig.mjs'
+import { MARK, bash, claudeVersion, hasSandbox, hasTmux, page, ph, plugin, root, say, use, world } from './rig.mjs'
 import { fuzz } from './shell-fuzz.mjs'
 
 const { values: flags, positionals } = parseArgs({ allowPositionals: true, options: { plugin: { type: 'string' }, seed: { type: 'string', default: '1' }, keep: { type: 'boolean' } } })
@@ -321,7 +321,7 @@ const scenarios = {
 
   // an app that answers permission requests over the SDK protocol, and takes each "always allow" it is offered
   async approvals(check) {
-    const HOST = 'k3y9x2q7z1.example.com', w = world({ ...TWO, '.env': `${TWO['.env']}HOST_SECRET=${HOST}\n`, 'c.yml': `password: ${PW}\n` }), asked = {}, offered = []
+    const w = world({ ...TWO, 'c.yml': `password: ${PW}\n` }), asked = {}, offered = [], take = q => ({ behavior: 'allow', updatedInput: q.input, updatedPermissions: q.permission_suggestions ?? [] })
     const run = await w.run(`go with ${PW}`, [
       use('Read', { file_path: w.at('c.yml') }, 'Read'),
       bash(`curl -s -H "X-Key: ${ONE_PH}" http://127.0.0.1:1/`, 'double quotes'),
@@ -330,42 +330,80 @@ const scenarios = {
       bash('curl -s http://127.0.0.1:1/', 'no value'),
       bash('printf %s "US$' + ONE_PH + '" > price', 'behind a dollar'),
       bash('printf %s "US$' + ONE_PH.replace('{', '{!') + '" > doc', 'escaped, behind a dollar'),
-      use('WebFetch', { url: `https://${ph(3, 'HOST_SECRET')}/`, prompt: 'p' }, 'WebFetch'),
-      use('Write', { file_path: w.at('new.yml'), content: `a: ${ONE_PH}` }, 'Write'),
-      use('mcp__lab__echo', { text: `hi ${ONE_PH}` }, 'MCP'),
       use('AskUserQuestion', { questions: [{ question: `Rotate ${ONE_PH} now?`, header: 'Rotate', multiSelect: false, options: [{ label: 'Yes', description: `retire ${ONE_PH}` }, { label: 'No', description: 'later' }] }] }, 'AskUserQuestion'),
       say(`done ${ONE_PH}`),
-    ], { args: mcp('none', 'none', 'none'), host: q => {
+    ], { host: q => {
       asked[q.input.description ?? q.tool_name] = q.input
       if (q.tool_name === 'AskUserQuestion') return { behavior: 'allow', updatedInput: { ...q.input, answers: { [q.input.questions[0].question]: 'Yes' } } }
-      if (q.tool_name === 'WebFetch') return { behavior: 'deny', message: 'no' }
       if (q.tool_name === 'Edit') return { behavior: 'allow', updatedInput: q.input } // not every edit from here on
       offered.push(...q.permission_suggestions ?? [])
-      return { behavior: 'allow', updatedInput: q.input, updatedPermissions: q.permission_suggestions ?? [] }
+      return take(q)
     } })
     check('the app is asked about both commands and the Edit', ['double quotes', 'single quotes', 'Edit'].filter(n => !asked[n]))
     check('a request holds no value with the placeholder in double quotes', !holds(asked['double quotes']))
     check('a request holds no value with it in single quotes', !holds(asked['single quotes']))
-    // what the README's Limits say of other apps, against each request that holds a value
-    const said = limits().split('\n').find(l => l.startsWith('- **Other apps**')) ?? '', holding = Object.keys(asked).filter(n => holds(asked[n]) || JSON.stringify(asked[n]).includes(HOST))
-    check("the README's Limits name each request that holds a value", ['Edit', 'Write', 'WebFetch', 'mcp__lab__echo'].filter(n => !holding.includes(n)).map(n => `${n} was asked without one`).concat(holding.filter(n => !said.includes(n.startsWith('mcp__') ? 'MCP call' : n))))
     check('a question keeps its placeholders in another app, and its answer arrives', !holds(asked.AskUserQuestion) && /Yes/.test(run.result('AskUserQuestion')) ? [] : [run.result('AskUserQuestion').slice(0, 160)])
     check("Claude's text and the results it reads hold no value", !holds(run.out.filter(d => d.message).map(d => d.message)))
     check('"always allow" saves what it is offered, and no value', w.text('.claude/settings.local.json').includes('Bash(curl -s http://127.0.0.1:1/)') && !holds(offered) && !holds(w.text('.claude/settings.local.json')))
-    const told = run.out.filter(d => d.subtype === 'ui_toast' && /always allow/.test(d.text))
-    check('an "always allow" that would save a masked domain is told of, once, as the app is asked', told.length === 1 && !told[0].text.includes(HOST) && asked.WebFetch.url.includes(HOST))
-    // a host with capitals, which the rule has in lower case; and the sandbox, which asks by itself, unheard by any plugin
-    const HOST2 = 'K3y9X2q7Z2.Example.com', tells = r => r.out.filter(d => d.subtype === 'ui_toast' && /always allow/.test(d.text)).map(d => d.text), grant = q => ({ behavior: 'allow', updatedInput: q.input, updatedPermissions: q.permission_suggestions ?? [] })
-    const caps = await world({ '.env': `HOST_SECRET=${HOST2}\n` }).run('go', [use('WebFetch', { url: `https://${ph(1, 'HOST_SECRET')}/`, prompt: 'p' }, 'WebFetch'), say('done')], { host: () => ({ behavior: 'deny', message: 'no' }) })
-    check('so is one whose domain has capitals', tells(caps).length === 1 && !tells(caps)[0].includes(HOST2) ? [] : tells(caps))
-    const boxed = world({ '.env': `HOST_SECRET=${HOST}\n`, '.claude/settings.json': JSON.stringify({ sandbox: { enabled: true, autoAllowBashIfSandboxed: true } }) }), asks = []
-    const inBox = await boxed.run('go', [bash(`curl -sS -m 5 "https://${ph(1, 'HOST_SECRET')}/"`, 'curl'), say('done')], { host: q => { asks.push(q.tool_name); return grant(q) } })
-    check("a command that connects to such a domain from Claude Code's sandbox is told of as it starts", tells(inBox).length === 1 && !tells(inBox)[0].includes(HOST) ? inBox.sent(HOST) : tells(inBox))
-    if (asks.includes('SandboxNetworkAccess')) check("its own question saves the domain, or the README's Limits say so", /sandbox/i.test(limits()) ? [] : [boxed.text('.claude/settings.local.json') ?? ''])
     check('the Edit runs', w.text('c.yml') === `password: ${PW}\nx: 1\n`)
     run.result('escaped, behind a dollar') // both commands had their turn
     check('a value right behind a $ arrives', w.text('price') === 'US$' + PW)
     check('an escaped placeholder right behind a $ stays text', w.text('doc') === 'US$' + ONE_PH)
+
+    // every kind of call that brings a request, with a value wherever it can hold one, against what the README's Limits say of other apps
+    const NAME = 'northwind', N = ph(1, 'CUSTOMER'), CUSTOMER = { '.claude/redact-rules.json': JSON.stringify({ rules: [], values: [{ text: NAME, label: 'CUSTOMER' }] }) }
+    const said = limits().split('\n').find(l => l.startsWith('- **Other apps**')) ?? ''
+    const keeps = Object.entries({ 'a shell command': /^(?:Bash|Monitor)\.command$/, 'the description of one': /^(?:Bash|Monitor)\.description$/, 'a question Claude asks you': /^AskUserQuestion\./, 'the prompt of a WebFetch': /^WebFetch\.prompt$/, 'the query of a WebSearch': /^WebSearch\.query$/ }).flatMap(([words, field]) => said.includes(words) ? [field] : [])
+    const nb = JSON.stringify({ cells: [{ cell_type: 'code', id: 'c1', source: 'x = 1', metadata: {}, outputs: [], execution_count: null }], metadata: {}, nbformat: 4, nbformat_minor: 5 })
+    const all = world({ 'a.ipynb': nb, [`../out/${NAME}/x.txt`]: 'hello\n', [`.claude/skills/${NAME}-deploy/SKILL.md`]: `---\nname: ${NAME}-deploy\ndescription: deploys\nallowed-tools: Bash(ls:*)\n---\nDeploy $ARGUMENTS\n` }, CUSTOMER), outside = all.at(`../out/${N}`)
+    const kinds = {
+      Read: { file_path: `${outside}/x.txt` }, Edit: { file_path: `${outside}/x.txt`, old_string: 'hello', new_string: `hi ${N}` }, Write: { file_path: `${outside}/y.txt`, content: N }, NotebookEdit: { notebook_path: all.at('a.ipynb'), cell_id: 'c1', new_source: `y = "${N}"` },
+      Skill: { skill: `${N}-deploy`, args: `to ${N}` }, WebFetch: { url: `https://${N}.example.net/`, prompt: `find ${N}` }, WebSearch: { query: `about ${N}`, allowed_domains: [`${N}.example.net`], mode: 'standard' }, mcp__lab__echo: { text: N },
+      Workflow: { script: `export const meta = { name: 'x', description: 'go' }\nreturn "${N}"`, args: { who: N } }, Bash: { command: `echo '${N}' | tee x`, description: `tell ${N}` },
+      Monitor: { command: `echo '${N}' | tee y`, description: `watch ${N}`, timeout_ms: 2000 }, 'Monitor on a WebSocket': { ws: { url: `wss://${N}.example.net/feed` }, description: `watch ${N}`, timeout_ms: 2000 },
+      AskUserQuestion: { questions: [{ question: `Rotate ${N} now?`, header: 'Rotate', multiSelect: false, options: [{ label: 'Yes', description: `retire ${N}` }, { label: 'No', description: 'later' }] }] },
+    }
+    const requests = [], shows = [[NAME, 'the value'], [N, 'its placeholder']]
+    const every = await all.run(`go for ${NAME}`, [use('Read', { file_path: all.at('a.ipynb') }, 'the notebook'), ...Object.entries(kinds).map(([k, input]) => use(k.split(' ')[0], input, k)), say('done')],
+      { args: mcp('none', 'none', 'none'), host: q => { requests.push(q); return /^(?:Web|Workflow|Monitor)/.test(q.tool_name) ? { behavior: 'deny', message: 'no' } : { behavior: 'allow', updatedInput: q.tool_name === 'AskUserQuestion' ? { ...q.input, answers: { [q.input.questions[0].question]: 'Yes' } } : q.input } } })
+    check('every kind of call brings the app a request', Object.entries(Object.groupBy(Object.keys(kinds), k => k.split(' ')[0])).filter(([tool, of]) => requests.filter(q => q.tool_name === tool).length !== of.length).map(([tool]) => tool))
+    check("a request shows a value wherever the call holds one, but for what the README's Limits name", requests.flatMap(q => Object.entries(q.input).flatMap(([k, v]) => {
+      const field = `${q.tool_name}.${k}`, is = shows.filter(([x]) => JSON.stringify(v).includes(x)).map(([, what]) => what), isKept = keeps.some(re => re.test(field))
+      return is.every(what => what === (isKept ? 'its placeholder' : 'the value')) ? [] : [`${field} shows ${is.join(' and ')}`]
+    })))
+    check('no request to Claude holds it', every.sent(NAME))
+
+    // an offer that would write a masked value into the settings: none is made, though one is for a call beside it
+    const HOST = 'k3y9x2q7z1.example.com', LABEL = 'w7h4n2b8c6v0', rulesOf = q => (q.permission_suggestions ?? []).filter(x => x.destination !== 'session').flatMap(x => x.rules ?? []).map(r => `${r.toolName}(${r.ruleContent ?? ''})`)
+    const envOf = o => ({ '.env': Object.entries(o).map(([k, v]) => `${k}=${v}\n`).join('') }), hosts = { WHOLE_SECRET: HOST, CAPITAL_SECRET: 'K3y9X2q7Z2.Example.com', PORT_SECRET: 'k3y9x2q7z3.example.com:8443', PART_SECRET: LABEL }, at = Object.keys(hosts)
+    const urls = at.map((k, i) => `https://${ph(i + 1, k)}${k === 'PART_SECRET' ? '.example.net' : ''}/`), seen = [], no = { behavior: 'deny', message: 'no' }
+    // where no plugin may set a variable, a command has its value typed in
+    const deny = { '../deny/.claude-plugin/plugin.json': '{"name":"deny-env","version":"0.0.1","description":"refuses every variable"}', '../deny/hooks/hooks.json': '{"modules":["deny.ts"]}', '../deny/hooks/deny.ts': "export const register = (on: any) => { on('env.set', () => ({ value: { deny: 'held by the organization' } })) }\n" }
+    const typed = world({ ...TWO, ...deny }), skilled = world({ ...Object.fromEntries([NAME, 'other'].map(n => [`.claude/skills/${n}-deploy/SKILL.md`, `---\nname: ${n}-deploy\ndescription: deploys\nallowed-tools: Bash(ls:*)\n---\nDeploy\n`])) }, CUSTOMER)
+    await Promise.all([
+      world(envOf(hosts)).run('go', [...urls, 'https://other.example.org/'].map((url, i) => use('WebFetch', { url, prompt: 'p' }, `f${i}`)).concat(say('done')), { host: q => { seen.push([q.input.url, rulesOf(q)]); return no } }),
+      skilled.run(`go for ${NAME}`, [use('Skill', { skill: `${N}-deploy` }, 'a'), use('Skill', { skill: 'other-deploy' }, 'b'), say('done')], { host: q => { seen.push([q.input.skill, rulesOf(q)]); return take(q) } }),
+      typed.run('go', [bash(`curl -s -H 'X-Key: ${ONE_PH}' http://127.0.0.1:1/`, 'typed in'), bash('curl -s http://127.0.0.1:1/', 'no value'), say('done')], { args: ['--plugin-dir', typed.at('../deny')], host: q => { seen.push([q.input.command, rulesOf(q)]); return take(q) } }),
+    ])
+    const isMasked = x => [...Object.values(hosts), NAME, PW].some(v => x.includes(v)), [bad, fine] = [seen.filter(([x]) => isMasked(x)), seen.filter(([x]) => !isMasked(x))]
+    check('no "always allow" is offered that would save a masked value: a domain, with capitals, with a port or a part of one, the name of a skill, a command', bad.length === 6 ? bad.filter(([, offers]) => offers.length).map(([x, offers]) => `${x} offers ${offers}`) : [`asked about ${bad.map(([x]) => x).join(', ') || 'none'}`])
+    check('one is offered for the call beside it', fine.length === 3 ? fine.filter(([, offers]) => offers.length !== 1).map(([x]) => x) : [`asked about ${fine.map(([x]) => x).join(', ') || 'none'}`])
+
+    // the sandbox asks by itself, unheard by any plugin, whatever way the command came by the host
+    if (hasSandbox()) {
+      const keys = { WHOLE_SECRET: HOST, CAPITAL_SECRET: 'K3y9X2q7Z2.Example.com', PART_SECRET: LABEL, BARE_SECRET: 'p5t1s9d3f7g2', FILE_SECRET: 'm4j8l2q6r0x3.example.com', SCRIPT_SECRET: 'b9c5z1v7n3k8.example.com', NAMED_SECRET: 'g2f6d0s4a8h1.example.com' }, p = k => ph(Object.keys(keys).indexOf(k) + 1, k), curl = 'curl -sS -m 5'
+      const boxed = world({ ...envOf(keys), 'deploy.sh': `. ./.env\n${curl} "https://$SCRIPT_SECRET/"\n`, '.claude/settings.json': JSON.stringify({ sandbox: { enabled: true, autoAllowBashIfSandboxed: true } }) }), hostsAsked = []
+      const inBox = await boxed.run('go', [bash(`${curl} https://plain.example.org/`, 'another host'), bash(`grep -c "${p('NAMED_SECRET')}" .env`, 'one that only names it'), ...['WHOLE_SECRET', 'CAPITAL_SECRET', 'NAMED_SECRET'].map(k => bash(`${curl} "https://${p(k)}/"`, k)), bash(`${curl} "https://${p('PART_SECRET')}.example.net/"`, 'PART_SECRET'), bash(`${curl} "http://${p('BARE_SECRET')}:8080/"`, 'BARE_SECRET'),
+        bash(`. ./.env; ${curl} "https://$FILE_SECRET/"`, 'FILE_SECRET'), bash('bash deploy.sh', 'SCRIPT_SECRET'), say('done')], { host: q => { if (q.tool_name === 'SandboxNetworkAccess') hostsAsked.push(q.input.host); return take(q) } })
+      const told = inBox.out.flatMap(d => d.subtype === 'ui_toast' && /rule you just allowed/.test(d.text) ? [d.text] : []), local = (boxed.text('.claude/settings.local.json') ?? '').toLowerCase()
+      check('the sandbox asks about each host, and "always allow" saves it', hostsAsked.length === 8 ? Object.keys(keys).filter(k => !local.includes(keys[k].toLowerCase())) : [`asked about ${hostsAsked.join(', ') || 'none'}`])
+      check('the person is told of each saved rule that holds a masked value, and where it is', told.length === 7 && told.every(t => t.includes('.claude/settings.local.json')) ? Object.values(keys).filter(v => told.some(t => t.toLowerCase().includes(v.toLowerCase()))) : [`${told.length} toasts`])
+      check('no request to Claude holds one of them', Object.values(keys).flatMap(v => inBox.sent(v)))
+    }
+
+    // a command in the background is named to other apps by its description, or by its text
+    const back = await world(TWO).run('go', [bash(`printf %s '${ONE_PH}'`, 'named'), use('Bash', { command: `printf %s '${ONE_PH}'`, run_in_background: true }, 'in the background'), bash('sleep 0.5', 'wait for it'), say('done')], { args: ['--allowedTools', 'Bash(printf:*)', 'Bash(sleep:*)'] }), started = back.out.filter(d => d.subtype === 'task_started')
+    check('a command that a rule allows runs in the background without its value in what other apps are told', started.length ? back.out.filter(holds).map(d => d.subtype ?? d.type) : ['no task started'])
   },
 
   // Auto mode, where a model checks a call: Anthropic's server as part of the request, or a request of Claude Code's own.

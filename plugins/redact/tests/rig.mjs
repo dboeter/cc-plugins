@@ -192,6 +192,8 @@ export function world(files = {}, home = {}) {
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const works = (...cmd) => { try { execFileSync(cmd[0], cmd.slice(1), { stdio: 'pipe' }); return true } catch { return false } }
 export const hasTmux = () => works('tmux', '-V')
+// what Claude Code's sandbox runs on
+export const hasSandbox = () => works('bwrap', '--version') && works('socat', '-V')
 
 // A page at https://127.0.0.1, as WebFetch takes no http and no name without a dot: its address, and the certificate file
 // Claude Code has to trust for it. Undefined without openssl to make one.
