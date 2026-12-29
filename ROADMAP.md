@@ -11,13 +11,16 @@ No milestones yet.
 
 Tickets that are part of no milestone.
 
-- [x] T-135 Resolve PR #31 merge conflict with main (done on 2026-12-06)
-- [x] T-109 Fix the desktop folder tail for ~ paths and tighten its tests (done on 2026-12-05)
+- [x] T-343 redact: one shell-ready placeholder, so auto mode reviews a Bash call without the secret or a prompt (closed: implemented on 2026-12-25)
+- [x] T-135 Resolve PR #31 merge conflict with main (closed: implemented on 2026-12-06)
+- [x] T-109 Fix the desktop folder tail for ~ paths and tighten its tests (closed: implemented on 2026-12-05)
 
 ## Untracked work
 
 Commits with no ticket.
 
+- 2026-12-15 1be08056: docs(redact): the pane section names Claude's view's ⚠ mark (1 file, 2 lines)
+- 2026-12-14 369334c9: feat(redact): Claude's view marks a value a row kept before it was masked, as the model still reads it there (3 files, 76 lines)
 - 2026-12-01 9277207d: fix(redact): a shown desktop value cuts at its end, rather than draw under its Hide and Forget buttons (2 files, 14 lines)
 - 2026-12-01 c9898664: fix(redact): the desktop shows the env files folder's last folders, as it cuts any text at its end (2 files, 29 lines)
 - 2026-12-01 6cf7a5df: fix(redact): a message to another session or a teammate carries its placeholders escaped, as its vault may number other values so; a fork's carried number over 9 digits reserves nothing (3 files, 63 lines)
@@ -26,8 +29,6 @@ Commits with no ticket.
 - 2026-11-30 0d046ef3: feat(redact): the desktop pane gets a status panel, a primary tab, and rows with a state dot and sentence-case native buttons (3 files, 149 lines)
 - 2026-11-30 f5445e80: docs(redact): a shown desktop value draws in every attached desktop app; a fork reserves numbers from its newest 4096 rows (2 files, 3 lines)
 - 2026-11-30 e48cd57c: docs(redact): SendMessage's message is masked as it leaves; a shown desktop value draws on its Session row only (2 files, 8 lines)
-- 2026-11-30 548c9582: feat(redact): a desktop pane row's show draws its value for 10 s, or until hide (3 files, 70 lines)
-- 2026-11-30 a3c7cb84: fix(redact): a message sent to another agent or session is masked again as it leaves, and the Agent prompt restore is kept as decided (3 files, 43 lines)
 
 ## Backlog
 

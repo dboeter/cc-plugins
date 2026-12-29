@@ -3,7 +3,7 @@
 // rule: paths and git output stay readable. Repeats that can fail are bounded
 // a secret's name: a keyword anywhere in it, or `_pass`/`_pwd` as its end (`DB_PASS`, not `DB_PASSPORT`)
 const NAME = String.raw`\w{0,64}(?:(?:token|secret|password|passwd|api[_-]?key|private[_-]?key|access[_-]?key|credential)\w{0,64}|_(?:pass|pwd))`
-const STOP = String.raw`\s'"\`,;&<>()[\]{}⟦⟧`
+const STOP = String.raw`\s'"\`,;&<>()[\]{}`
 const VAL = String.raw`[^${STOP}]+`
 const END = String.raw`(?![^${STOP}])`
 // an unquoted value that reads as code stays: a `$` reference, a call or index, a keyword or literal, a dotted path, the name itself

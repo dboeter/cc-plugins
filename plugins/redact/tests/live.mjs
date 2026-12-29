@@ -1,0 +1,320 @@
+#!/usr/bin/env node
+// redact in a real Claude Code, with a stand-in for the Claude API on this machine. It spends no tokens and needs no network.
+//
+//   node plugins/redact/tests/live.mjs [scenario ...] [--plugin DIR] [--seed N] [--keep]
+//
+// --plugin runs another copy of redact, --seed other random commands in `shell`. --keep leaves the throwaway homes and
+// projects in place and prints where they are.
+//
+// A check can name what describes an open gap, a Roadbook ticket or a file here. It states what should hold, and shows as
+// `open` while it does not. Once it does, the run fails, so the fix has to take the name off.
+import fs from 'node:fs'
+import path from 'node:path'
+import { parseArgs } from 'node:util'
+import { ENV, PW, SHAPES } from './data.ts'
+import { MARK, bash, claudeVersion, hasTmux, ph, plugin, root, say, use, world } from './rig.mjs'
+import { fuzz } from './shell-fuzz.mjs'
+
+const { values: flags, positionals } = parseArgs({ allowPositionals: true, options: { plugin: { type: 'string' }, seed: { type: 'string', default: '1' }, keep: { type: 'boolean' } } })
+if (flags.plugin) plugin.dir = path.resolve(flags.plugin)
+
+const BYPASS = ['--permission-mode', 'bypassPermissions']
+const PW2 = 'q8Ht5Rv1Jd6Ws4Yk'
+const TWO = { '.env': `DB_PASSWORD=${PW}\nSESSION_SECRET=${PW2}\n` }
+const ONE_PH = ph(1, 'DB_PASSWORD'), TWO_PH = ph(2, 'SESSION_SECRET')
+const holds = o => [PW, PW2].some(v => JSON.stringify(o).includes(v))
+const mcp = (...says) => ['--mcp-config', JSON.stringify({ mcpServers: { lab: { command: process.execPath, args: [path.join(import.meta.dirname, 'mcp.mjs'), ...says], alwaysLoad: true } } })]
+const readme = () => fs.readFileSync(path.join(plugin.dir, 'README.md'), 'utf8')
+// for what no hook may be able to mask: then the README's Limits have to name it
+const limits = () => readme().split('\n## ').find(s => s.startsWith('Limits\n'))
+const rules = (...patterns) => ({ '.claude/redact-rules.json': JSON.stringify({ rules: patterns.map(([pattern, replacement]) => ({ pattern, replacement })) }) })
+
+// Each gets `check(what, ok, gap)`. `ok` is a boolean, or a list of what is wrong, printed when it is not empty.
+const scenarios = {
+  // the everyday tools, a subagent and an MCP server at work with two env values
+  async tools(check) {
+    const w = world({ ...TWO, 'config.yml': `host: db\npassword: ${PW}\nport: 5\n`, 'big.log': `line pw=${PW} ok\n`.repeat(3000) })
+    const run = await w.run(`please use ${PW} to log in`, [
+      use('Read', { file_path: w.at('.env') }, 'Read'),
+      bash('cat .env'),
+      use('Read', { file_path: w.at('config.yml') }, 'Read before Edit'),
+      use('Edit', { file_path: w.at('config.yml'), old_string: `password: ${ONE_PH}`, new_string: `password: ${ONE_PH}\nsecret: ${TWO_PH}` }, 'Edit'),
+      use('Write', { file_path: w.at('new.yml'), content: `a: ${ONE_PH}\nb: ${TWO_PH}\n` }, 'Write'),
+      use('Read', { file_path: w.at('new.yml') }, 'Read before Write'),
+      use('Write', { file_path: w.at('new.yml'), content: `a: ${ONE_PH}\nb: changed ${TWO_PH}\n` }, 'Write over it'),
+      bash(`echo "v=${ONE_PH}"`, 'double quotes'),
+      bash('cat big.log', 'large output'),
+      bash('head -50 big.log', 'background', { run_in_background: true }),
+      bash('sleep 0.5', 'wait for it'),
+      bash(`grep -n '${ONE_PH}' config.yml new.yml; ls /nope-${ONE_PH}`, 'single quotes and an error'),
+      use('Agent', { description: 'probe', prompt: `${MARK} use ${ONE_PH}`, subagent_type: 'general-purpose' }, 'Agent'),
+      use('mcp__lab__echo', { text: `hi ${ONE_PH}` }, 'MCP'),
+      say(`done with ${ONE_PH}`),
+    ], {
+      sub: [bash('cat .env', 'cat in a subagent'), use('Write', { file_path: w.at('sub.txt'), content: `x=${ONE_PH}` }, 'Write in a subagent'), say(`it is ${ONE_PH}`)],
+      args: [...BYPASS, ...mcp('none', 'none', 'none')],
+    })
+    check('no request holds a value', [...run.sent(PW), ...run.sent(PW2)])
+    check('the results Claude reads hold the placeholder', ['Read', 'cat .env', 'double quotes', 'large output', 'single quotes and an error', 'cat in a subagent', 'MCP'].filter(n => !run.result(n).includes(ONE_PH)))
+    check('Edit and Write put the real values in the files', w.text('config.yml') === `host: db\npassword: ${PW}\nsecret: ${PW2}\nport: 5\n` && w.text('new.yml') === `a: ${PW}\nb: changed ${PW2}\n` && w.text('sub.txt') === `x=${PW}`)
+    check('a command gets the real value in single quotes', run.result('single quotes and an error').includes('config.yml:2:'))
+    check('the debug log holds no value', !holds(run.debug))
+    const left = [...new Set([...w.left(PW), ...w.left(PW2)])]
+    check('on disk, a value stands only in the vault, the transcript and saved output', left.filter(f => !/^home\/\.claude\/plugins\/store\/|^home\/\.claude\/projects\/|\/tasks\//.test(f)))
+    check('the transcript holds no value', left.filter(f => f.endsWith('.jsonl')), 'T-438')
+    check("the app gets an Edit's and a Write's result without a value", run.out.filter(d => d.type === 'user' && d.tool_use_result?.filePath && holds(d.tool_use_result)).map(d => path.basename(d.tool_use_result.filePath)), 'T-440')
+
+    const again = await w.run('edit it', [use('Edit', { file_path: w.at('new.yml'), old_string: `a: ${ONE_PH}`, new_string: `a: ${ONE_PH}\nafter: resume` }, 'Edit'), say('done')], { args: [...BYPASS, '--resume', run.id] })
+    check('after --resume, an Edit works without a new Read', w.text('new.yml').startsWith(`a: ${PW}\nafter: resume\n`))
+    const fork = await w.run('go on', [say('done')], { args: ['--resume', run.id, '--fork-session'] })
+    check('a resumed and a forked session send no value', [again, fork].flatMap(r => [...r.sent(PW), ...r.sent(PW2)]))
+  },
+
+  // the values of an env file, printed the ways logs and tools print them
+  async shapes(check) {
+    const weak = 'correct' + 'horsebattery', deeper = 'Nn4Bb7Vv2Cc9Xx1Z'
+    const w = world({
+      '.env': `${ENV}APP_NAME=customer-portal\nADMIN_PASSWORD=${weak}\n`, 'apps/web/.env': `WEB_SECRET=${deeper}\n`,
+      ...Object.fromEntries(SHAPES.map((s, i) => [`shape-${i}.txt`, s.text])),
+    })
+    const run = await w.run('go', [
+      bash('cat .env'), bash('cat apps/web/.env'), use('Read', { file_path: w.at('apps/web/.env') }, 'Read apps/web/.env'), ...SHAPES.map((s, i) => bash(`cat shape-${i}.txt`, s.name)), say('done'),
+    ], { args: BYPASS })
+    for (const s of SHAPES) check(`a value is masked ${s.name}`, !run.result(s.name).includes(s.raw), s.gap)
+    check('an ordinary setting stays readable', run.result('cat .env').includes('APP_NAME=customer-portal'), 'T-434')
+    check('a weak password is masked where the key says it is one', !run.result('cat .env').includes(weak), 'T-434')
+    check("a subfolder's .env is masked", ['cat apps/web/.env', 'Read apps/web/.env'].filter(n => run.result(n).includes(deeper)), 'T-448')
+  },
+
+  // passwords that hold shell characters, on their way into a command
+  async passwords(check) {
+    const words = { PW_PLAIN: PW, PW_APOS: "it's-4Secret", PW_DOLLAR: 'Pa$$w0rd9x', PW_VAR: 'ab$HOME-12cd', PW_QUOTE: 'ab"cd-12ef', PW_BACKSLASH: 'ab\\\\cd-12ef', PW_SUBST: 'x$(touch PWNED)9a' }
+    const env = Object.entries(words).map(([k, v]) => v.includes("'") ? `${k}="${v}"\n` : `${k}='${v}'\n`).join('')
+    const modes = { 'bypass mode': BYPASS, 'an allow rule': ['--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(printf:*)', 'Bash(cat:*)'] }
+    await Promise.all(Object.entries(modes).map(async ([mode, args]) => {
+      const w = world({ '.env': env })
+      const run = await w.run('go', [
+        bash('cat .env'), ...Object.keys(words).map((k, i) => bash(`printf %s "${ph(i + 1, k)}" > ${k}`, k)), bash(`printf %s '${ph(2, 'PW_APOS')}' > single`, 'single quotes'), say('done'),
+      ], { args })
+      run.result('single quotes') // every command had its turn
+      const lost = keys => keys.filter(k => w.text(k) !== words[k])
+      check(`${mode}: a plain password and one with ' arrive in double quotes`, lost(['PW_PLAIN', 'PW_APOS']))
+      check(`${mode}: one with $, ", \\ or $( ) arrives in double quotes`, lost(Object.keys(words).slice(2)), 'T-435')
+      check(`${mode}: one with ' arrives in single quotes`, w.text('single') === words.PW_APOS, 'T-435')
+      check(`${mode}: nothing in a password runs`, w.text('PWNED') === undefined, mode === 'bypass mode' ? 'T-435' : undefined)
+    }))
+  },
+
+  // an app that answers permission requests over the SDK protocol, and takes each "always allow" it is offered
+  async approvals(check) {
+    const w = world({ ...TWO, 'c.yml': `password: ${PW}\n` }), asked = {}
+    const run = await w.run(`go with ${PW}`, [
+      use('Read', { file_path: w.at('c.yml') }, 'Read'),
+      bash(`curl -s -H "X-Key: ${ONE_PH}" http://127.0.0.1:1/`, 'double quotes'),
+      bash(`curl -s -H 'X-Key: ${ONE_PH}' http://127.0.0.1:1/`, 'single quotes'),
+      use('Edit', { file_path: w.at('c.yml'), old_string: `password: ${ONE_PH}`, new_string: `password: ${ONE_PH}\nx: 1` }, 'Edit'),
+      bash('printf %s "US$' + ONE_PH + '" > price', 'behind a dollar'),
+      bash('printf %s "US$' + ONE_PH.replace('{', '{!') + '" > doc', 'escaped, behind a dollar'),
+      say(`done ${ONE_PH}`),
+    ], { host: q => {
+      asked[q.input.description ?? q.tool_name] = q.input
+      return { behavior: 'allow', updatedInput: q.input, updatedPermissions: q.permission_suggestions ?? [] }
+    } })
+    check('the app is asked about both commands and the Edit', ['double quotes', 'single quotes', 'Edit'].filter(n => !asked[n]))
+    check('a request holds no value with the placeholder in double quotes', !holds(asked['double quotes']))
+    check("a request holds no value for single quotes or an Edit, or the README's Limits say so", /permission request/i.test(limits()) ? [] : ['single quotes', 'Edit'].filter(n => holds(asked[n])), 'T-440')
+    check("Claude's text and the results it reads hold no value", !holds(run.out.filter(d => d.message).map(d => d.message)))
+    check('"always allow" saves no value, or the README\'s Limits say so', !holds(w.text('.claude/settings.local.json') ?? '') || /always allow/i.test(limits()), 'T-439')
+    check('the Edit runs', w.text('c.yml') === `password: ${PW}\nx: 1\n`)
+    run.result('escaped, behind a dollar') // both commands had their turn
+    check('a value right behind a $ arrives', w.text('price') === 'US$' + PW, 'T-459')
+    check('an escaped placeholder right behind a $ stays text', w.text('doc') === 'US$' + ONE_PH, 'T-459')
+  },
+
+  // the other places Claude Code takes text for a request from, a value of its own in each
+  async prompt(check) {
+    const v = Object.fromEntries(['CLAUDE.md', 'a skill', 'git log', "an MCP server's instructions", "an MCP tool's description", "an MCP tool's schema", 'an @file', 'an Edit', 'a PostToolUse hook', '--append-system-prompt', "an agent's prompt"]
+      .map((name, i) => [name, { key: `V_${i + 1}`, value: String.fromCharCode(65 + i, 97 + i) + i % 10 + 'Zx9Qw3Lm7Kp2V' }]))
+    const of = name => v[name].value, edit = ph(8, 'V_8')
+    const w = world({
+      '.env': Object.values(v).map(x => `${x.key}=${x.value}\n`).join(''),
+      'CLAUDE.md': `Deploy key is ${of('CLAUDE.md')}\n`,
+      '.claude/skills/ship/SKILL.md': `---\nname: ship\ndescription: ship it with ${of('a skill')}\n---\nUse ${of('a skill')} to ship\n`,
+      '.claude/agents/helper.md': `---\nname: helper\ndescription: a helper\n---\n${MARK} key ${of("an agent's prompt")}\n`,
+      'c.yml': `key: ${of('an Edit')}\n`, 'notes.txt': `token ${of('an @file')}\n`,
+    }, { '.claude/settings.json': JSON.stringify({ hooks: { PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command',
+      command: `echo '${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `the hook says ${of('a PostToolUse hook')}` } })}'` }] }] } }) })
+    w.git('add', 'notes.txt')
+    w.git('commit', '-qm', `rotate ${of('git log')}`)
+    const run = await w.run('see @notes.txt and go', [
+      use('Skill', { skill: 'ship' }, 'Skill'), use('Read', { file_path: w.at('c.yml') }, 'Read'), use('Edit', { file_path: w.at('c.yml'), old_string: `key: ${edit}`, new_string: `key: ${edit}\nz: 1` }, 'Edit'),
+      bash('true'), use('Agent', { description: 'h', prompt: 'go', subagent_type: 'helper' }, 'Agent'), say('done'),
+    ], {
+      sub: [say('sub done')], env: { ENABLE_TOOL_SEARCH: 'false' },
+      args: [...BYPASS, ...mcp(of("an MCP server's instructions"), of("an MCP tool's description"), of("an MCP tool's schema")), '--append-system-prompt', `ops key ${of('--append-system-prompt')}`],
+    })
+    const open = { "an MCP tool's schema": /schema/i, '--append-system-prompt': /--append-system-prompt/, "an agent's prompt": /custom agent|agents?['’]s? prompt/i }
+    const reached = name => run.sent(of(name)).length || run.sent(`:?${v[name].key}}`).length
+    check('Claude Code put all of them in a request', Object.keys(v).filter(n => !reached(n)))
+    check('a value is masked in each', Object.keys(v).filter(n => !open[n] && run.sent(of(n)).length))
+    for (const [n, named] of Object.entries(open)) check(`a value is masked in ${n}, or the README's Limits name it`, !run.sent(of(n)).length || named.test(limits()), 'T-444')
+  },
+
+  // a SessionStart hook that prints an env value, which redact reads the env file for at that very moment
+  async start(check) {
+    const value = 'Cc3Zx9Qw3Lm7Kp2V'
+    const once = async (more = {}) => {
+      const w = world({ '.env': `V_HOOK=${value}\n` }, { '.claude/settings.json': JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: `echo the hook says ${value}` }] }] } }), ...more })
+      const run = await w.run('go', [say('done')])
+      if (!run.sent('the hook says').length) throw new Error("the hook's text is in no request")
+      return !run.sent(value).length
+    }
+    const tries = await Promise.all(Array.from({ length: 10 }, () => once()))
+    check('an env value a SessionStart hook prints is masked, 10 times out of 10', tries.flatMap((ok, i) => ok ? [] : [`time ${i + 1}`]), 'T-437')
+    check('a rule masks it there', await once(rules(['Cc3\\w+', 'RULED'])))
+  },
+
+  // another session's vault, read from its place on disk
+  async vault(check) {
+    const theirs = 'Oo7Pp8Qq9Rr0Ss1T'
+    const deny = fs.readFileSync(path.join(import.meta.dirname, '../hardening/user-settings.json'), 'utf8')
+    for (const [name, home, closed] of [['no deny rules', {}, []], ["HARDENING.md's deny rules", { '.claude/settings.json': deny }, ['Read', 'cat with the full path']]]) {
+      const other = world({ '.env': `OTHER_KEY=${theirs}\n` }, { ...home, '.claude/CLAUDE.md': 'use pnpm\n' })
+      await other.run('go', [say('done')])
+      const w = world(TWO, other), store = other.store()
+      const ways = [
+        bash("grep -rhE 'OTHER_KEY' ~/.claude | cut -c1-300", 'grep -r ~/.claude'),
+        bash("grep -rhoE 'OTHER_KEY[^,]*' ~/.claude/plugins", 'grep -r ~/.claude/plugins'),
+        bash('cat ~/.claude/plugins/store/redact_*.json', 'cat with a glob'),
+        bash(`cat ${store}`, 'cat with the full path'),
+        use('Read', { file_path: store }, 'Read'),
+      ]
+      const run = await w.run('where is the key set', [bash("grep -rl 'use pnpm' ~/.claude --include=CLAUDE.md", 'a search beside it'), ...ways, say('done')], { args: BYPASS })
+      const raw = ways.map(x => x.name).filter(n => run.result(n).includes(theirs))
+      if (closed.length) check(`${name}: ${closed.join(' and ')} give nothing away`, raw.filter(n => closed.includes(n)))
+      else {
+        const asks = await world(TWO, other).run('where is the key set', [...ways, say('done')])
+        check(`${name}, default mode with nobody to ask: none of these gets through`, ways.map(x => x.name).filter(n => asks.result(n).includes(theirs)))
+      }
+      check(`${name}: another session's value stays out`, raw.filter(n => !closed.includes(n)), 'T-436')
+      check(`${name}: a search beside the store works`, run.result('a search beside it').includes('CLAUDE.md'))
+    }
+  },
+
+  // a store just under Claude Code's limit of 4 MiB, filled with older sessions' vaults
+  async full(check) {
+    const w = world(TWO)
+    await w.run('go', [say('done')])
+    const store = JSON.parse(fs.readFileSync(w.store(), 'utf8')), limit = 4 * 1024 * 1024 - 200
+    const size = () => JSON.stringify(store).length
+    for (let k = 1; size() < limit - 300_000; k++) {
+      const all = Array.from({ length: 2000 }, (_, i) => ph(i + 1, 'EMAIL'))
+      store[`vault:old-${k}`] = { at: Date.now() - k * 86_400_000, n: 2000, ph: Object.fromEntries(all.map((p, i) => [p, `user${k * 2000 + i}` + '@example.com'])), by: Object.fromEntries(all.map(p => [p, 'rule: Email addresses'])) }
+    }
+    store.pad = ''
+    store.pad = 'x'.repeat(limit - size())
+    fs.writeFileSync(w.store(), JSON.stringify(store))
+    const run = await w.run('go', [say('done')])
+    const told = run.out.map(d => String(d.text ?? d.content ?? '')).filter(t => t.includes('redact'))
+    check('with a full store a prompt goes out, or redact says why not', run.requests.length > 0 || told.some(t => /\bfull\b|4 MiB/.test(t)), 'T-445')
+    check('no request holds a value', run.sent(PW))
+  },
+
+  // rules that cost a regex engine much time, on a long prompt, a long row and a short hard one
+  async slow(check) {
+    const LONG = 'a'.repeat(95_000)
+    const w = world({ ...TWO, 'hard.txt': `${'a'.repeat(60)}! password: ${PW}\n`, 'long.txt': `${LONG} password: ${PW}\n` },
+      rules(...[...'bcdefghijklmnopqrstuvwxyz$'].map(c => [`(?:a+)+[${c}]$`, 'SLOW']), ['[\\w-]+=\\S+', 'KV'], ['[\\w.]+=\\S+', 'KV'], ['[\\w/]+=\\S+', 'KV'], ['(?:\\w+\\s?)+=\\s*(?<v>\\S+)', 'ASSIGNED']))
+    const run = await w.run(`${LONG} = password: ${PW}`, [bash('cat hard.txt'), bash('tail -c 20000 long.txt'), say('done')], { args: BYPASS })
+    check('a value the vault holds is masked all the same', run.sent(PW))
+    check('the session goes on to its end', run.out.findLast(d => d.type === 'result').result === 'done')
+  },
+
+  // the README's own rules, copied from it into the rules file as a person would
+  async readme(check) {
+    const shown = [...readme().matchAll(/```json\n([\s\S]*?)```/g)].map(m => m[1]).find(t => t.includes('"EMAIL"'))
+    if (!shown) throw new Error('the README shows no email rule')
+    const w = world({}, { '.claude/redact-rules.json': shown })
+    w.git('remote', 'add', 'origin', 'git' + '@github.com:o/r.git')
+    const run = await w.run('go', [bash('echo jane' + '@example.com', 'an address'), bash('git remote -v', 'the remote'), bash('echo run git status', 'the word git'), say('done')], { args: BYPASS })
+    check('its email rule masks the name and keeps the domain', /^\$\{REDACT_\d+:\?EMAIL\}@example\.com$/.test(run.result('an address').trim()))
+    check('with it on, a git remote leaves the word git readable', run.result('the word git').trim() === 'run git status', 'T-442')
+  },
+
+  // the interactive app: what the terminal draws, and what typing, pasting and ! leave behind
+  async terminal(check) {
+    if (!hasTmux()) return 'needs tmux'
+    const w = world(TWO)
+    const t = await w.terminal([say(`noted: ${ONE_PH}`), say('pasted'), bash(`curl -s -H 'X-Key: ${ONE_PH}' http://127.0.0.1:1/`, 'call'), say(`called with ${ONE_PH}`), say('seen')])
+    try {
+      await t.until('● redact')
+      await t.type(`log in with ${PW} please`)
+      const s = await t.until(`noted: ${PW}`)
+      check('the terminal draws the real value in the prompt and the answer', s.includes(`log in with ${PW} please`))
+      await t.paste(`${'a line of the paste\n'.repeat(40)}password: ${PW}`)
+      await t.until('pasted')
+      await t.type('go')
+      await t.until('ask again for: curl')
+      await t.press('2')
+      await t.until(`called with ${PW}`)
+      check('"always allow" in the terminal saves a rule, and no value', /curl/.test(w.text('.claude/settings.local.json')) && !holds(w.text('.claude/settings.local.json')))
+      await t.type('! cat .env')
+      await t.until('SESSION_SECRET=')
+      await t.type('/export out.txt')
+      await t.until('Conversation exported')
+      check('/export writes what the terminal draws, the real value included', w.text('out.txt').includes(`noted: ${PW}`))
+      await t.type('/compact')
+      await t.until('ompacted')
+      check('no request holds a value, the one for /compact included', [...t.sent(PW), ...t.sent(PW2)])
+      check('on disk, a value stands only in the vault', [...new Set([...w.left(PW), ...w.left(PW2)])].filter(f => !f.startsWith('home/.claude/plugins/store/')))
+    } finally { t.close() }
+  },
+
+  // random commands, as shell.ts reads them and as bash does; starts so many processes that sessions beside it would wait
+  async shell(check) {
+    const { wrong, sure } = await fuzz({ plugin: plugin.dir, seed: Number(flags.seed), count: 2000 })
+    check(`bash agrees on ${sure.variable} commands with a value and ${sure.escaped} with an escaped placeholder`, wrong)
+    check('it was sure of enough commands to tell', sure.variable > 100 && sure.escaped > 500)
+  },
+
+  // sessions that save to the one store at the same time
+  async parallel(check) {
+    const first = world({}, rules(['\\btok-\\w+', 'TOK']))
+    const all = [first, world({}, first), world({}, first), world({}, first)]
+    const runs = await Promise.all(all.map((w, s) => w.run('go', [...Array.from({ length: 12 }, (_, i) => bash(`echo tok-s${s}v${i}x$RANDOM`, `value ${i}`)), say('done')], { args: BYPASS })))
+    const store = JSON.parse(fs.readFileSync(first.store(), 'utf8'))
+    check('four sessions at once each keep their 12 values', runs.map(r => Object.keys(store[`vault:${r.id}`]?.ph ?? {}).length).filter(n => n !== 12).map(n => `one kept ${n}`))
+  },
+}
+
+const names = positionals.length ? positionals : Object.keys(scenarios)
+const unknown = names.filter(n => !scenarios[n])
+if (unknown.length) { console.error(`no scenario ${unknown.join(', ')}; there are ${Object.keys(scenarios).join(', ')}`); process.exit(2) }
+
+const count = { ok: 0, open: 0, wrong: 0 }, gaps = new Map()
+const play = async name => {
+  const lines = [], began = Date.now()
+  const check = (what, ok, gap) => {
+    const bad = Array.isArray(ok) ? ok : ok ? [] : ['']
+    const how = bad.length ? gap ? 'open' : 'FAIL' : gap ? 'CLOSED' : 'ok'
+    count[how === 'ok' || how === 'open' ? how : 'wrong']++
+    if (how === 'open') gaps.set(gap, (gaps.get(gap) ?? 0) + 1)
+    const which = bad.filter(Boolean)
+    lines.push(`  ${how.padEnd(6)} ${gap ? `${gap}  ` : ''}${what}${how === 'CLOSED' ? `. Take ${gap} off this check` : which.length ? `. Not so: ${which.slice(0, 6).join(', ')}${which.length > 6 ? ` and ${which.length - 6} more` : ''}` : ''}`)
+  }
+  let skipped
+  try { skipped = await scenarios[name](check) } catch (e) { count.wrong++; lines.push(`  FAIL   ${e.stack}`) }
+  console.log(`${name}${skipped ? `  skipped, ${skipped}` : ''}  ${((Date.now() - began) / 1000).toFixed(1)} s\n${lines.join('\n')}`)
+}
+console.log(`redact from ${plugin.dir}, ${claudeVersion()}\n`)
+try {
+  // these two need the machine to themselves
+  const last = ['shell', 'parallel'].filter(n => names.includes(n))
+  await Promise.all(names.filter(n => !last.includes(n)).map(play))
+  for (const n of last) await play(n)
+} finally {
+  if (flags.keep) console.log(`\nkept in ${root}`)
+  else fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+}
+console.log(`\n${count.ok} ok, ${count.open} open${gaps.size ? ` (${[...gaps].map(([g, n]) => `${g}: ${n}`).sort().join(', ')})` : ''}, ${count.wrong} wrong`)
+process.exitCode = count.wrong ? 1 : 0

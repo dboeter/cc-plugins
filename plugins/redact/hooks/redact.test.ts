@@ -1,5 +1,7 @@
 import { test, expect, mock } from 'claude-code/testing'
 import { COMPACT_NOTE, EXAMPLES, PLACEHOLDER_GUIDE, SUBAGENT_NOTE, composeEnvFiles, envValues, fresh, isEnvSecret, mask, migrate, restore } from './redact'
+import { expands, quoteEscaped } from './shell'
+import { VARS } from './vars'
 
 // Fixtures are split so no literal matches ~/dotagents/scripts/git-hooks/lib/secret-content.ere,
 // which dotagents' pre-push gate runs over every added line (this file came from there), and
@@ -11,9 +13,9 @@ const ACME = 'acme' + '_k3y9x2q7'
 const MAIL = 'ann' + '@example.com'
 
 // A placeholder, spelled with escapes so no file of this plugin holds one a restore would fill in.
-const ph = (label: string, n: number | string = 1) => `⟦${label}_${n}⟧`
+const ph = (label: string, n: number | string = 1) => '${REDACT_' + n + ':?' + label + '}'
 // the same, escaped: restore writes it as the literal placeholder
-const esc = (label: string, n: number | string = 1) => `⟦!${label}_${n}⟧`
+const esc = (label: string, n: number | string = 1) => '${!REDACT_' + n + ':?' + label + '}'
 type Patterns = Parameters<typeof mask>[2]
 // the examples as patterns, on; a pattern of a regex, a label and options
 const EX: Patterns = EXAMPLES.map(r => ({ re: new RegExp(r.pattern, 'gd'), label: r.replacement }))
@@ -74,7 +76,7 @@ test('distinct values get distinct numbers, and a value keeps its placeholder', 
   const h = fresh()
   const other = 'bob' + '@example.com'
   expect(mask(`${MAIL} ${other} ${MAIL}`, h, EX)).toBe(`${ph('EMAIL', 1)} ${ph('EMAIL', 2)} ${ph('EMAIL', 1)}`)
-  expect(mask(`${GH} then ${other}`, h, EX)).toBe(`${ph('API_KEY', 1)} then ${ph('EMAIL', 2)}`)
+  expect(mask(`${GH} then ${other}`, h, EX)).toBe(`${ph('API_KEY', 3)} then ${ph('EMAIL', 2)}`)
 })
 
 test('a value once matched is masked wherever it comes back, as a whole word, with no rule on', () => {
@@ -94,7 +96,7 @@ test('a held value comes back in another case: an ignoreCase rule\'s value or an
   expect(mask(`id ${ACME.toUpperCase()}`, h, [ci])).toBe(`id ${ph('SECRET', '1b')}`)
   // the rule off: the known pass matches it in any case, a new spelling the next letter
   expect(mask(`a ${ACME.toUpperCase()} b ${MIXED} c ${ACME}`, h, [])).toBe(`a ${ph('SECRET', '1b')} b ${ph('SECRET', '1c')} c ${ph('SECRET')}`)
-  expect(h.v.n).toEqual({ SECRET: 1 })
+  expect(h.v.n).toBe(1)
   expect(h.v.by?.[ph('SECRET', '1c')]).toBe('a pattern')
   expect(h.v.ci?.[ph('SECRET', '1c')]).toBe(true)
   // a lowercase folder named by a title-case value restores as the folder is spelled
@@ -134,7 +136,7 @@ test('a credential URL is no email address: one differing only in its password\'
   expect(mask(url('hunter2PASS'), h, [rule])).toBe(ph('DB_URL', 2))
   // a plain address in another case still masks, as a variant of its placeholder
   mask(MAIL, h, EX)
-  expect(mask(MAIL.toUpperCase(), h, [])).toBe(ph('EMAIL', '1b'))
+  expect(mask(MAIL.toUpperCase(), h, [])).toBe(ph('EMAIL', '3b'))
 })
 
 test('a held value comes back URL-encoded and masks as a variant of its placeholder; slashes, quotes and mailto: still mask', () => {
@@ -212,7 +214,7 @@ test("your patterns leave a placeholder whole, so restore gives the text back", 
   const h = fresh()
   const s = `key ${GH} and ABCDE 42`
   const masked = mask(s, h, [...EX, { re: /[A-Z]{4,}/g, label: 'SECRET' }, { re: /\d+/g, label: 'SECRET' }])
-  expect(masked).toBe(`key ${ph('API_KEY')} and ${ph('SECRET', 1)} ${ph('SECRET', 2)}`)
+  expect(masked).toBe(`key ${ph('API_KEY')} and ${ph('SECRET', 2)} ${ph('SECRET', 3)}`)
   expect(restore(masked, h)).toBe(s)
   const escaped = `doc ${esc('API_KEY', 42)}`
   expect(mask(escaped, h, [...EX, { re: /[A-Z]{4,}/g, label: 'SECRET' }, { re: /\d+/g, label: 'SECRET' }])).toBe(escaped)
@@ -231,7 +233,7 @@ test('masking twice is masking once', () => {
   const h = fresh()
   const patterns = [...EX, pat('(?<=PASS=)\\w+')]
   const once = mask(`PASS=two ${MAIL} ${GH}`, h, patterns)
-  const numbers = { ...h.v.n }
+  const numbers = h.v.n
   expect(mask(once, h, patterns)).toBe(once)
   expect(h.v.n).toEqual(numbers)
 })
@@ -252,15 +254,16 @@ test('a pattern that can match empty inserts no placeholders', () => {
   expect(m1('a xx b', [{ re: /x*/g, label: 'SECRET' }])).toBe(`a ${ph('SECRET')} b`)
 })
 
-// The world beneath the plugin in a test: one session, a clock, a store and files whose contents
-// a test reads, HOME at /h, and the prompt as it entered (`entered()`). Registered before the
-// test's first call on `$`. `links` maps a path to where it lands.
+// The world beneath the plugin in a test: one session (a new `session.id` is a /clear), a clock, a
+// store and files whose contents a test reads, HOME at /h, and the prompt as it entered
+// (`entered()`). Registered before the test's first call on `$`. `links` maps a path to where it lands.
 const world = (on: any, entries: Record<string, unknown> = {}, given: Record<string, string> = {}, links: Record<string, string> = {}) => {
   const store = new Map(Object.entries(entries))
   const files = new Map(Object.entries(given))
   let last = ''
   const clock = mock.clock(on, { now: 40 * DAY })
-  on('session.id', () => ({ value: 's1' }))
+  const session = { id: 's1' }
+  on('session.id', () => ({ value: session.id }))
   on('store.get', (_$: any, e: any) => ({ value: store.get(e.key) }))
   on('store.set', (_$: any, e: any) => { store.set(e.key, e.value); return { value: undefined } })
   on('store.delete', (_$: any, e: any) => { store.delete(e.key); return { value: undefined } })
@@ -274,7 +277,7 @@ const world = (on: any, entries: Record<string, unknown> = {}, given: Record<str
   on('fs.stat', (_$: any, e: any) => ({ value: { kind: 'file', size: files.get(e.path)?.length ?? 0, mtimeMs: mtimes.get(e.path) ?? 0, isLink: e.path in links, realPath: links[e.path] ?? e.path } }))
   on('prompt.submit', (_$: any, e: any) => { last = e.text; return { text: e.text } })
   const entered = async ($: any, text: string) => { await $.prompt.submit({ text, origin: { kind: 'composer' } }); return last }
-  return { store, files, entered, mtimes, reads, clock }
+  return { store, files, entered, mtimes, reads, clock, session }
 }
 const DAY = 24 * 3600 * 1000
 // the rules file, a rules file of these rules, and the rules a file holds
@@ -285,7 +288,7 @@ const rulesOf = (files: Map<string, string>) => JSON.parse(files.get(RULES)!).ru
 // a rules file with both examples on
 const ON = EXAMPLES.map(r => ({ ...r, enabled: true }))
 const BOTH = { [RULES]: file(ON) }
-const HOLDS_GH = { 'vault:s1': { at: 39 * DAY, n: { API_KEY: 1 }, ph: { [ph('API_KEY')]: GH } } }
+const HOLDS_GH = { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('API_KEY')]: GH } } }
 // the toasts the plugin showed, in order
 const toasted = (on: any) => {
   const toasts: string[] = []
@@ -347,14 +350,14 @@ test('what the first request carries is masked: context blocks, the system promp
   on('prompt.attachment', () => ({ text: `the file says ${ANT}` }))
   on('tool.describe', (_$: any, e: any) => ({ description: e.description }))
   const ctx: any = await $.prompt.context({ blocks: [] } as any)
-  expect(ctx.blocks.map((b: any) => b.text)).toEqual([`deploy key ${ph('API_KEY')}`, `The address is ${ph('EMAIL')}.`, '2026-10-17'])
+  expect(ctx.blocks.map((b: any) => b.text)).toEqual([`deploy key ${ph('API_KEY')}`, `The address is ${ph('EMAIL', 2)}.`, '2026-10-17'])
   const sys: any = await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: [], tools: [], outputStyle: null, traits: [] } as any)
   expect(sys.sections.map((s: any) => s.id)).toEqual(['intro', 'env', 'redact:placeholders'])
-  expect(sys.sections.slice(0, 2).map((s: any) => s.text)).toEqual(['You are Claude.', `key ${ph('API_KEY', 2)}`])
-  expect(sys.sections[2]).toMatchObject({ id: 'redact:placeholders', scope: 'session', text: expect.stringContaining('⟦LABEL_n⟧') })
-  expect(((await $.prompt.attachment({ type: 'file', text: 'x', origin: { kind: 'engine' } } as any)) as any).text).toBe(`the file says ${ph('API_KEY', 2)}`)
+  expect(sys.sections.slice(0, 2).map((s: any) => s.text)).toEqual(['You are Claude.', `key ${ph('API_KEY', 3)}`])
+  expect(sys.sections[2]).toMatchObject({ id: 'redact:placeholders', scope: 'session', text: expect.stringContaining('${REDACT_n:?LABEL}') })
+  expect(((await $.prompt.attachment({ type: 'file', text: 'x', origin: { kind: 'engine' } } as any)) as any).text).toBe(`the file says ${ph('API_KEY', 3)}`)
   const described = async (tool: string) => ((await $.tool.describe({ tool, description: `mail ${other}` } as any)) as any).description
-  expect(await described('mcp__x__post')).toBe(`mail ${ph('EMAIL', 2)}`)
+  expect(await described('mcp__x__post')).toBe(`mail ${ph('EMAIL', 4)}`)
   expect(await described('Bash')).toBe(`mail ${other}`)
 })
 
@@ -365,7 +368,7 @@ test("a command's arguments are masked before it runs, a skill's text before the
   on('skill.prompt', () => ({ text: `use GITHUB_TOKEN=${GH}` }))
   await $.command.run({ command: 'deploy', args: `to ${MAIL}` } as any)
   expect(args).toEqual([`to ${ph('EMAIL')}`])
-  expect(((await $.skill.prompt({ skill: 'ship', text: 'x' } as any)) as any).text).toBe(`use GITHUB_TOKEN=${ph('API_KEY')}`)
+  expect(((await $.skill.prompt({ skill: 'ship', text: 'x' } as any)) as any).text).toBe(`use GITHUB_TOKEN=${ph('API_KEY', 2)}`)
   await $.command.run({ command: 'redact', args: `add ${'bob' + '@example.com'}` } as any)
   expect(rulesOf(files).at(-1).pattern).toBe('bob' + '@example.com')
 })
@@ -378,6 +381,244 @@ test('a tool gets the real values back in its input, nested ones too, remote too
   await $.tool.call({ tool: 'mcp__x__post', body: { headers: [`Authorization: token ${ph('API_KEY')}`] } } as any)
   await $.tool.call({ tool: 'WebFetch', url: `https://h/?k=${ph('API_KEY')}`, prompt: 'p' } as any)
   expect(ran.map(e => e.command ?? e.body?.headers[0] ?? e.url)).toEqual([`gh auth login --with-token <<< ${GH}`, `Authorization: token ${GH}`, `https://h/?k=${GH}`])
+})
+
+// Beneath the plugin: the permission rules' answer (`decision`)
+// to redact's query (the call itself, with an id, is let through), the variables set (`env`), and each Bash call as it ran with the variables it had.
+const shell = (on: any, decision = 'ask', env = new Map<string, string>()) => {
+  const ran: { command: string; env: Record<string, string> }[] = [], asked: string[] = []
+  on('tool.check', (_$: any, e: any) => { if (e.tool_use_id) return { decision: 'allow' } as any; asked.push(e.input.command); return { decision } as any })
+  on('env.set', (_$: any, e: any) => { if (e.value === undefined) env.delete(e.name); else env.set(e.name, e.value); return { value: {} } as any })
+  on('tool.call', async (_$: any, e: any) => { ran.push({ command: e.command, env: Object.fromEntries(env) }); return { result: {} } as any })
+  return { ran, asked, env }
+}
+
+test('a Bash command that needs a permission runs as written, its value in a variable for that call only', async ($, on) => {
+  world(on, HOLDS_GH)
+  const { ran, asked, env } = shell(on)
+  const command = `curl -H "Authorization: Bearer ${ph('API_KEY')}" https://h/`
+  await $.tool.call({ tool: 'Bash', command, description: `use ${ph('API_KEY')}` } as any)
+  expect(ran).toEqual([{ command, env: { REDACT_1: GH } }])
+  expect(asked).toEqual([`curl -H "Authorization: Bearer ${GH}" https://h/`])
+  expect(env.size).toBe(0)
+})
+
+test('a Bash command the permission rules settle has its value filled in, so a rule still matches it', async ($, on) => {
+  world(on, HOLDS_GH)
+  const { ran } = shell(on, 'allow')
+  await $.tool.call({ tool: 'Bash', command: `curl -d "${ph('API_KEY')}" h` } as any)
+  expect(ran).toEqual([{ command: `curl -d "${GH}" h`, env: {} }])
+})
+
+test('where bash would not expand the placeholder, the value is filled in', async ($, on) => {
+  world(on, HOLDS_GH)
+  const { ran } = shell(on)
+  await $.tool.call({ tool: 'Bash', command: `echo '${ph('API_KEY')}' > .env` } as any)
+  await $.tool.call({ tool: 'Bash', command: `echo "${ph('API_KEY')}" '${ph('API_KEY')}'` } as any)
+  await $.tool.call({ tool: 'Bash', command: `echo "${ph('API_KEY')} ${esc('API_KEY', 5)}"` } as any)
+  expect(ran).toEqual([`echo '${GH}' > .env`, `echo "${GH}" '${GH}'`, `echo "${GH} \\${ph('API_KEY', 5)}"`].map(command => ({ command, env: {} })))
+})
+
+test('another spelling of a value has no variable: it is filled in, and a shortened number is the first spelling', async ($, on) => {
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, vn: { [ph('K')]: 1 }, ph: { [ph('K')]: 'Acme9x', [ph('K', '1b')]: 'ACME9X' } } })
+  const { ran } = shell(on)
+  await $.tool.call({ tool: 'Bash', command: `a "${ph('K', '1b')}" "${ph('K')}"` } as any)
+  await $.tool.call({ tool: 'Bash', command: 'a "$REDACT_1"' } as any)
+  expect(ran).toEqual([{ command: 'a "ACME9X" "Acme9x"', env: {} }, { command: 'a "$REDACT_1"', env: { REDACT_1: 'Acme9x' } }])
+  for (const name of ['$REDACT_1b', '${REDACT_1b}']) {
+    const no: any = await $.tool.call({ tool: 'Bash', command: `a "${name}"` } as any)
+    expect([name, no.deny]).toEqual([name, expect.stringContaining('$REDACT_1b')])
+  }
+  expect(ran.length).toBe(2)
+})
+
+test('a value numbered past the last variable is filled in', async ($, on) => {
+  world(on, { 'vault:s1': { at: 39 * DAY, n: VARS + 1, ph: { [ph('API_KEY', VARS)]: GH, [ph('API_KEY', VARS + 1)]: ANT } } })
+  const { ran } = shell(on)
+  await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY', VARS)}"` } as any)
+  await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY', VARS + 1)}"` } as any)
+  expect(ran).toEqual([{ command: `a "${ph('API_KEY', VARS)}"`, env: { ['REDACT_' + VARS]: GH } }, { command: `a "${ANT}"`, env: {} }])
+  const no: any = await $.tool.call({ tool: 'Bash', command: `a "$REDACT_${VARS + 1}"` } as any)
+  expect(no.deny).toContain(`$REDACT_${VARS + 1}`)
+  expect(ran.length).toBe(2)
+})
+
+test('a placeholder shortened to a plain variable has it set, whatever the permission rules say; one whose value is gone is refused, a number never given left alone', async ($, on) => {
+  // the second value was forgotten, or its number came with a fork's rows
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 2, ph: { [ph('API_KEY')]: GH } } })
+  const { ran, env } = shell(on, 'allow')
+  await $.tool.call({ tool: 'Bash', command: 'a "$REDACT_1" "${REDACT_1}" "$REDACT_3" "$REDACT_1B"' } as any)
+  await $.tool.call({ tool: 'Bash', command: 'a "${REDACT_1:?No token}"' } as any)
+  expect(ran).toEqual([{ command: 'a "$REDACT_1" "${REDACT_1}" "$REDACT_3" "$REDACT_1B"', env: { REDACT_1: GH } }, { command: 'a "${REDACT_1:?No token}"', env: { REDACT_1: GH } }])
+  const no: any = await $.tool.call({ tool: 'Bash', command: 'a "$REDACT_1" "$REDACT_2"' } as any)
+  expect(no.deny).toContain('set $REDACT_2 for')
+  expect(ran.length).toBe(2)
+  expect(env.size).toBe(0)
+})
+
+test('a Monitor command gets no variables: a shortened placeholder is refused, one in full filled in', async ($, on) => {
+  world(on, HOLDS_GH)
+  const { ran } = shell(on)
+  const no: any = await $.tool.call({ tool: 'Monitor', command: 'tail -f log | grep "$REDACT_1"' } as any)
+  expect(no.deny).toContain('$REDACT_1')
+  for (const command of [`tail -f log | grep "${ph('API_KEY')}"`, 'tail -f "$HOME/log"']) await $.tool.call({ tool: 'Monitor', command } as any)
+  expect(ran).toEqual([{ command: `tail -f log | grep "${GH}"`, env: {} }, { command: 'tail -f "$HOME/log"', env: {} }])
+})
+
+// filling in leaves `$REDACT_n` as it is, so the command would run with whatever the variable holds
+test("a shortened placeholder is refused while a call of the session before holds its variable; written in full it gets its own value", async ($, on) => {
+  const { session } = world(on, { 'vault:s1': { at: 39 * DAY, n: 2, ph: { [ph('API_KEY')]: GH, [ph('EMAIL', 2)]: MAIL } }, 'vault:s2': { at: 39 * DAY, n: 1, ph: { [ph('API_KEY')]: ANT } } })
+  const env = new Map<string, string>(), ran: { command: string; key?: string }[] = []
+  let end = () => {}
+  on('tool.check', (_$: any, e: any) => ({ decision: e.tool_use_id ? 'allow' : 'ask' }) as any)
+  on('env.set', (_$: any, e: any) => { if (e.value === undefined) env.delete(e.name); else env.set(e.name, e.value); return { value: {} } as any })
+  on('tool.call', async (_$: any, e: any) => { ran.push({ command: e.command, key: env.get('REDACT_1') }); if (e.command.startsWith('slow')) await new Promise<void>(r => { end = r }); return { result: {} } as any })
+  const slow = $.tool.call({ tool: 'Bash', command: `slow "${ph('API_KEY')}" "${ph('EMAIL', 2)}"` } as any)
+  for (let i = 0; !ran.length && i < 100; i++) await new Promise<void>(r => (globalThis as any).setTimeout(r, 5))
+  expect(ran).toEqual([{ command: `slow "${ph('API_KEY')}" "${ph('EMAIL', 2)}"`, key: GH }])
+  session.id = 's2'
+  // the second number is one this session does not hold at all
+  for (const tool of ['Bash', 'Monitor']) for (const name of ['$REDACT_1', '${REDACT_1}', '$REDACT_2', '${#REDACT_1}', '${!REDACT_1}', '${REDACT_1:-x}', '${REDACT_1:?No token}']) {
+    const no: any = await $.tool.call({ tool, command: `a "${name}"` } as any)
+    expect([tool, name, no.deny]).toEqual([tool, name, expect.stringContaining('in full')])
+  }
+  await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY')}"` } as any)
+  expect(ran.slice(1)).toEqual([{ command: `a "${ANT}"`, key: GH }])
+  // the variable is free again once that call ends
+  end(); await slow
+  await $.tool.call({ tool: 'Bash', command: 'a "$REDACT_1"' } as any)
+  expect(ran.at(-1)).toEqual({ command: 'a "$REDACT_1"', key: ANT })
+  expect(env.size).toBe(0)
+})
+
+test('calls running at once share a variable until the last one ends', async ($, on) => {
+  world(on, HOLDS_GH)
+  const env = new Map<string, string>()
+  const ends: (() => void)[] = [], started: string[] = []
+  on('tool.check', (_$: any, e: any) => ({ decision: e.tool_use_id ? 'allow' : 'ask' }) as any)
+  on('env.set', (_$: any, e: any) => { if (e.value === undefined) env.delete(e.name); else env.set(e.name, e.value); return { value: {} } as any })
+  on('tool.call', async (_$: any, e: any) => { started.push(e.command); await new Promise<void>(r => ends.push(r)); return { result: {} } as any })
+  const one = $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY')}"` } as any)
+  const two = $.tool.call({ tool: 'Bash', command: `b "${ph('API_KEY')}"` } as any)
+  for (let i = 0; started.length < 2 && i < 100; i++) await new Promise<void>(r => (globalThis as any).setTimeout(r, 5))
+  ends[0]!(); await Promise.race([one, two])
+  expect(env.get('REDACT_1')).toBe(GH)
+  ends[1]!(); await Promise.all([one, two])
+  expect(env.size).toBe(0)
+})
+
+test('a variable that cannot be set has the value filled in, and a command that names it short is refused; a tool that throws still unsets it', async ($, on) => {
+  world(on, HOLDS_GH)
+  const toasts = toasted(on)
+  const ran: string[] = [], set: unknown[] = []
+  let deny: string | undefined = 'held by the organization', isHook = false
+  on('tool.check', (_$: any, e: any) => ({ decision: e.tool_use_id ? 'allow' : 'ask' }) as any)
+  on('env.set', (_$: any, e: any) => { set.push(e.value); if (isHook) throw new Error('refused by a hook'); return { value: { deny } } as any })
+  on('tool.call', async (_$: any, e: any) => { ran.push(e.command); if (e.command.startsWith('b')) throw new Error('boom'); return { result: {} } as any })
+  await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY')}"` } as any)
+  expect(ran).toEqual([`a "${GH}"`])
+  const no: any = await $.tool.call({ tool: 'Bash', command: 'rm -r "/srv/$REDACT_1"' } as any)
+  expect(no.deny).toContain('$REDACT_1')
+  expect(ran.length).toBe(1)
+  isHook = true
+  await $.tool.call({ tool: 'Bash', command: `c "${ph('API_KEY')}"` } as any)
+  expect(ran.at(-1)).toBe(`c "${GH}"`)
+  isHook = false
+  deny = undefined
+  await $.tool.call({ tool: 'Bash', command: `b "${ph('API_KEY')}"` } as any).catch(() => {})
+  expect(ran.at(-1)).toBe(`b "${ph('API_KEY')}"`)
+  expect(set.at(-1)).toBeUndefined()
+  expect(toasts).toEqual([])
+})
+
+test('a variable that cannot be unset is named to the person, as later commands can read it', async ($, on) => {
+  world(on, HOLDS_GH)
+  const toasts = toasted(on)
+  on('tool.check', (_$: any, e: any) => ({ decision: e.tool_use_id ? 'allow' : 'ask' }) as any)
+  on('env.set', (_$: any, e: any) => ({ value: e.value === undefined ? { deny: 'no' } : {} }) as any)
+  on('tool.call', async () => ({ result: {} }) as any)
+  await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY')}"` } as any)
+  expect(toasts).toEqual([expect.stringContaining('could not unset REDACT_1')])
+})
+
+test('expands: whether bash expands every placeholder in a command by itself', () => {
+  const p = ph('K')
+  for (const s of [
+    `a ${p}`, `a "x ${p}"`, `a 'b' "${p}"`, `a "it's ${p}"`, `a "$(b "${p}")"`, `a "$(b 'c')" "${p}"`, `a \\ "${p}"`, `a "\\"${p}\\""`,
+    `cat <<EOF\nk=${p}\nEOF`, `cat <<EOF\nit's ${p}\nEOF\necho "${p}"`, `cat <<'EOF'\nno\nEOF\necho "${p}"`, `cat <<-EOF\n\tk=${p}\n\tEOF`,
+    `cat <<A <<B\n${p}\nA\n${p}\nB`, `a <<< "${p}" 'x'`, `a # it's\nb "${p}"`, `(a 'b'; c "${p}")`,
+  ]) expect([s, expands(s)]).toEqual([s, true])
+  for (const s of [
+    `a '${p}'`, `a "${p}" '${p}'`, `a \\${p}`, `a "\\${p}"`, `a $'${p}'`, `ssh h 'k=${p} b'`,
+    `cat <<'EOF'\n${p}\nEOF`, `cat <<"EOF"\n${p}\nEOF`, `cat <<\\EOF\n${p}\nEOF`, `cat <<A <<'B'\nx\nA\n${p}\nB`, `cat <<'EOF'\n${p}`,
+    `a "$(b '${p}')"`, 'a `b` "' + p + '"', `a 'b "${p}"`,
+    `cat <<EOF\n$(b '${p}')\nEOF`, `cat <<EOF\n$(b "${p}")\nEOF`, 'cat <<EOF\n`b`' + p + '\nEOF', `a "\${x:-'${p}'}"`, `case x in x) a '${p}';; esac`,
+  ]) expect([s, expands(s)]).toEqual([s, false])
+})
+
+test('every variable is set under its own number', async ($, on) => {
+  const ns = Array.from({ length: VARS }, (_, i) => i + 1)
+  world(on, { 'vault:s1': { at: 39 * DAY, n: VARS, ph: Object.fromEntries(ns.map(n => [ph('K', n), `v${n}x`])) } })
+  const { ran, env } = shell(on)
+  await $.tool.call({ tool: 'Bash', command: ns.map(n => ph('K', n)).join(' ') } as any)
+  expect(ran[0]!.env).toEqual(Object.fromEntries(ns.map(n => [`REDACT_${n}`, `v${n}x`])))
+  expect(env.size).toBe(0)
+})
+
+test('an escaped placeholder is quoted where bash would expand its literal text', () => {
+  const e = esc('K')
+  for (const [s, want] of [
+    [`a "x ${e}"`, `a "x \\${e}"`], [`a ${e} b`, `a '${e}' b`], [`a "$(b "${e}")"`, `a "$(b "\\${e}")"`],
+    [`cat <<EOF\nit's ${e}\nEOF`, `cat <<EOF\nit's \\${e}\nEOF`],
+    ...[`a '${e}'`, `a "\\${e}"`, `a \\${e}`, `a "$(cat <<'EOF'\nit's a case: ${e} \`b\`\nEOF\n)"`, `a # ${e}`, 'a `b`'].map(s => [s, s]),
+  ] as [string, string][]) expect([s, quoteEscaped(s)]).toEqual([s, want])
+  for (const s of ['a `b` "' + e + '"', `case x in x) a "${e}";; esac`, `cat <<EOF\n$(a "${e}")\nEOF`]) expect([s, quoteEscaped(s)]).toEqual([s, undefined])
+})
+
+// restore reads a label of any length, so the check of the quoting must too: one it missed would go unquoted
+test('a placeholder with a long label is read whole', () => {
+  const label = 'K'.repeat(300), e = esc(label), p = ph(label)
+  for (const [s, want] of [
+    [`a "x ${e}"`, `a "x \\${e}"`], [`a ${e} b`, `a '${e}' b`], [`cat <<EOF\nk: ${e}\nEOF`, `cat <<EOF\nk: \\${e}\nEOF`],
+  ] as [string, string][]) expect([s, quoteEscaped(s)]).toEqual([s, want])
+  expect(expands(`a "${p}"`)).toBe(true)
+  for (const s of [`a \\${p}`, `a "\\${p}"`, `a '${p}'`]) expect([s, expands(s)]).toEqual([s, false])
+})
+
+// there bash expands inside single quotes, takes a # into a word, or reads on past an error, so no quotes of redact's hold
+test('an escaped placeholder beside arithmetic, [[ ]], an array or an extended glob is refused; as text they change nothing, nor for a live one', () => {
+  const e = esc('K'), p = ph('K')
+  for (const s of [
+    `[[ a =~ x|#${e} ]]`, `[[ a =~ (x|#${e}\n) ]]`, `a $((${e}))`, `a "$(( '${e}' ))"`, `((${e}))`, `(\\\n( ${e} ))`, `a $[ ${e} ]`, `x[${e}]=1`, `x['${e}']=1`, `x=( < )a <<'EOF'\n${e}\nEOF`, `a +(b|#${e}\n)`, `a !(#${e}\n)`,
+  ]) expect([s, quoteEscaped(s)]).toEqual([s, undefined])
+  for (const [s, want] of [
+    [`[ -f x ] && a "${e}"`, `[ -f x ] && a "\\${e}"`], [`a "x[0] [[y]] ((z)) $[1] ${e}"`, `a "x[0] [[y]] ((z)) $[1] \\${e}"`], [`(a; (b ${e}))`, `(a; (b '${e}'))`],
+    ...[`a 'x[0] ((z)) ${e}'`, `cat <<'EOF'\nx[0] [[y]] ((z))\n${e}\nEOF`].map(s => [s, s]),
+  ] as [string, string][]) expect([s, quoteEscaped(s)]).toEqual([s, want])
+  for (const s of [`if [[ -n a ]]; then b "${p}"; fi`, `a $((1+2)) "${p}"`, `x[0]=1; a "${p}"`, `x=(1 2); a "${p}"`, `a $((${p}))`]) expect([s, expands(s)]).toEqual([s, true])
+})
+
+// bash joins a line ending in a backslash with the next before it looks for words and delimiters
+test('a continued line, an escaped blank or a # after a substitution is not read as a comment or a delimiter', () => {
+  const e = esc('K'), p = ph('K')
+  for (const [s, want] of [
+    [`a \\\n  -b "${e}"`, `a \\\n  -b "\\${e}"`], [`a &&\\\n  b ${e}`, `a &&\\\n  b '${e}'`], [`a "x \\\n${e}"`, `a "x \\\n\\${e}"`],
+    [`a x\\ #${e}`, `a x\\ #'${e}'`], [`a \\;#${e}`, `a \\;#'${e}'`], [`a \\\n#${e}`, `a \\\n#${e}`],
+    [`cat <<A\nx\\\\\nA\nb ${e}`, `cat <<A\nx\\\\\nA\nb '${e}'`], [`cat <<'A'\nx\\\nA\nb ${e}`, `cat <<'A'\nx\\\nA\nb '${e}'`],
+  ] as [string, string][]) expect([s, quoteEscaped(s)]).toEqual([s, want])
+  for (const s of [`cat <<A\nx\\\nA\n${e}\nA`, `cat <<A\n${e}\nx\\\ny\nA`, `a x\\\n#${e}`, `a <\\\n<A\n${e}\nA`, `a $\\\n'${e}'`, `a $(b)#${e}`]) expect([s, quoteEscaped(s)]).toEqual([s, undefined])
+  expect(expands(`a \\\n  -H "k: ${p}" \\\n  b`)).toBe(true)
+  for (const s of [`cat <<A\nx\\\nA\n${p}\nA`, `a x\\\n#${p}`]) expect([s, expands(s)]).toEqual([s, false])
+})
+
+test('a shell command with an escaped placeholder runs with it as text, or is refused where the quoting is unclear', async ($, on) => {
+  world(on, HOLDS_GH)
+  const { ran } = shell(on)
+  for (const tool of ['Bash', 'Monitor']) await $.tool.call({ tool, command: `gh pr create --body "${esc('API_KEY')}"` } as any)
+  expect(ran.map(r => r.command)).toEqual(Array(2).fill(`gh pr create --body "\\${ph('API_KEY')}"`))
+  const no: any = await $.tool.call({ tool: 'Bash', command: 'a `b` "' + esc('API_KEY') + '"' } as any)
+  expect(no.deny).toContain('single quotes')
+  expect(ran.length).toBe(2)
 })
 
 test("a field a tool hands to a model or a search provider keeps its placeholders: WebFetch's prompt, WebSearch's query", async ($, on) => {
@@ -395,6 +636,7 @@ test("auto mode's classifier never gets a held value: such a call goes to the pe
   on('tool.judge', async () => { asked++; return { decision: 'allow' } as any })
   const held: any = await $.tool.judge({ tool: 'Bash', input: { command: `gh auth login --with-token <<< ${GH}` }, tool_use_id: 't1' } as any)
   expect(held.decision).toBe('ask')
+  expect(held.reason).toContain('double quotes')
   expect(asked).toBe(0)
   const plain: any = await $.tool.judge({ tool: 'Bash', input: { command: 'ls' }, tool_use_id: 't2' } as any)
   expect(plain.decision).toBe('allow')
@@ -454,14 +696,14 @@ test('the terminal draws the real values; a remote surface keeps the placeholder
 })
 
 test('a vault not used for 30 days is dropped at the start of a session', async ($, on) => {
-  const { store } = world(on, { 'vault:old': { at: 1, n: {}, ph: {} }, 'vault:s1': { at: 39 * DAY, n: {}, ph: {} }, other: [] })
+  const { store } = world(on, { 'vault:old': { at: 1, n: 0, ph: {} }, 'vault:s1': { at: 39 * DAY, n: 0, ph: {} }, other: [] })
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   expect([...store.keys()]).toEqual(['vault:s1', 'other'])
 })
 
 test("a session's start refreshes its vault's time, so pruning goes by last use, not last change", async ($, on) => {
-  const { store, clock } = world(on, { 'vault:s1': { at: 15 * DAY, n: { API_KEY: 1 }, ph: { [ph('API_KEY')]: GH } } })
+  const { store, clock } = world(on, { 'vault:s1': { at: 15 * DAY, n: 1, ph: { [ph('API_KEY')]: GH } } })
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   expect((store.get('vault:s1') as any).at).toBe(40 * DAY)
@@ -525,7 +767,7 @@ test('a new rules file holds the two examples, off: no rule masks, env files alo
   expect(await m.find({ text: /0 of 2 on/ })).toBeDefined()
   expect(await m.find({ text: /^1\. Example: API keys and tokens/ })).toBeDefined()
   expect(await m.find({ text: /^2\. Example: email addresses$/ })).toBeDefined()
-  expect(await m.find({ text: / → ⟦EMAIL_n⟧/ })).toBeDefined()
+  expect(await m.find({ text: / → \$\{REDACT_n:\?EMAIL\}/ })).toBeDefined()
   expect(await m.find({ text: /○ off/ })).toBeDefined()
 })
 
@@ -624,10 +866,10 @@ test('a rule turns on and off, from the prompt by number or name, the pane or th
   await m.press({ key: 'tab-rules' })
   await m.press({ key: 'turn-0' })
   expect(rulesOf(files)[0].enabled).toBe(true)
-  expect(await entered($, `key ${GH}`)).toBe(`key ${ph('API_KEY')}`)
+  expect(await entered($, `key ${GH}`)).toBe(`key ${ph('API_KEY', 2)}`)
   // turned on by hand
   files.set(RULES, file([{ ...EXAMPLES[1], enabled: true }]))
-  expect(await entered($, `mail ${other}`)).toBe(`mail ${ph('EMAIL', 2)}`)
+  expect(await entered($, `mail ${other}`)).toBe(`mail ${ph('EMAIL', 3)}`)
 })
 
 test('a rule added to the file by hand masks from now on, on with no enabled; /redact keeps the other keys', async ($, on) => {
@@ -646,7 +888,7 @@ test('a rules file that does not parse keeps the last rules read, says so, and i
   const run = runner($, toasted(on))
   expect(await entered($, `key ${GH}`)).toBe(`key ${ph('API_KEY')}`)
   files.set(RULES, '{ broken')
-  expect(await entered($, `mail ${MAIL}`)).toBe(`mail ${ph('EMAIL')}`)
+  expect(await entered($, `mail ${MAIL}`)).toBe(`mail ${ph('EMAIL', 2)}`)
   expect(await light($)).toBe('⚠ redact: rules file broken (/redact rules)')
   expect(await run('add x_[0-9]+')).toContain('not saved')
   expect(files.get(RULES)).toBe('{ broken')
@@ -657,7 +899,7 @@ test('a patterns file of the version before moves into the rules file once: its 
   const old = '# redact: your own patterns\n#\n\noff private-key\noff bearer\noff email\n\n# mine\nID min=4 i: (?<pre>id=)(?<v>\\w+)\nZZ bogus: zz\n'
   const { files, entered } = world(on, {}, { [OLD]: old })
   const toasts = toasted(on)
-  expect(await entered($, `id=Ab12 ${GH} ${MAIL}`)).toBe(`id=${ph('ID')} ${ph('API_KEY')} ${MAIL}`)
+  expect(await entered($, `id=Ab12 ${GH} ${MAIL}`)).toBe(`id=${ph('ID', 2)} ${ph('API_KEY')} ${MAIL}`)
   expect(rulesOf(files)).toEqual([{ ...EXAMPLES[0], enabled: true }, EXAMPLES[1],
     { name: 'mine', pattern: '(?<pre>id=)(?<v>\\w+)', replacement: 'ID', enabled: true, min: 4, ignoreCase: true }])
   expect(files.get(OLD)).toBe(old)
@@ -681,7 +923,7 @@ test('the pane lists every rule by its replacement, and adds and removes one', a
   const m = await mount($)
   await m.press({ key: 'tab-rules' })
   expect(await m.find({ text: /1\. first_/ })).toBeDefined()
-  expect(await m.find({ text: / → ⟦FIRST_n⟧/ })).toBeDefined()
+  expect(await m.find({ text: / → \$\{REDACT_n:\?FIRST\}/ })).toBeDefined()
   await m.press({ key: 'new-rule' })
   await m.input({ key: 'add', text: 'acme_[a-z0-9]{8}', kind: 'submit' })
   expect(rulesOf(files)).toEqual([{ pattern: 'first_[0-9]+', replacement: 'FIRST', enabled: true }, { pattern: 'acme_[a-z0-9]{8}', replacement: 'SECRET', enabled: true }])
@@ -705,7 +947,7 @@ test('the pane lists what this session masked, the whole value on the terminal o
   expect(await m.find({ text: new RegExp(`^ +${GH}$`) })).toBeDefined()
   expect(await m.find({ text: /^rule unknown$/ })).toBeDefined()
   await m.press({ key: `forget-${ph('API_KEY')}` })
-  expect((store.get('vault:s1') as any)).toMatchObject({ n: { API_KEY: 1 }, ph: {} })
+  expect((store.get('vault:s1') as any)).toMatchObject({ n: 1, ph: {} })
   expect(await m.find({ text: /forgot .*no longer use/ })).toBeDefined()
   const r: any = await $.tool.call({ tool: 'Bash', command: `echo ${ph('API_KEY')}` })
   expect(r.deny).toContain(ph('API_KEY'))
@@ -718,7 +960,7 @@ test('the pane names the rule that masked each value; the model reads it masked 
   const session = mock.session(on)
   await entered($, `GITHUB_TOKEN=${GH} id ${ACME}`)
   expect((store.get('vault:s1') as any).by).toEqual({
-    [ph('API_KEY')]: expect.stringMatching(/^rule: Example: API keys and tokens/), [ph('SECRET')]: 'rule: acme_[a-z0-9]{8}' })
+    [ph('API_KEY')]: expect.stringMatching(/^rule: Example: API keys and tokens/), [ph('SECRET', 2)]: 'rule: acme_[a-z0-9]{8}' })
   const m = await mount($)
   expect(await m.find({ text: new RegExp(`^ +${ACME}$`) })).toBeDefined()
   expect(await m.find({ text: /^rule: acme_/ })).toBeDefined()
@@ -747,6 +989,34 @@ test('the pane toggles the terminal to draw placeholders, as the model reads the
   await draw()
   // the toggle redraws what is mounted, so the first message is drawn again with its value
   expect([drawn[0], drawn.at(-1)]).toEqual([`uses ${ph('API_KEY')}`, `uses ${GH}`])
+})
+
+test('in Claude\'s view a held value a row carries unmasked, sent before it was masked, is marked', async ($, on) => {
+  world(on, HOLDS_GH)
+  const drawn: unknown[] = []
+  for (const component of ['AssistantMessage', 'UserMessage', 'ToolUse', 'ToolResult'] as const) {
+    on('ui.render', { component } as any, ($$: any, e: any) => {
+      drawn.push(e.props.text ?? e.props.input ?? e.props.output)
+      const { Text } = $$.ui.resolve(e)
+      return h(Text, {}, 'row') as any
+    })
+  }
+  const m = await mount($)
+  const rows = async (surface: 'terminal' | 'mobile') => {
+    drawn.length = 0
+    const at = (component: any, props: object) => $.ui.mount({ plugin: 'redact', surface, component, requestId: `${component}-${surface}-${Math.random()}`, props: props as any })
+    await at('AssistantMessage', { text: `old ${GH}, new ${ph('API_KEY')}`, isFirstOfReply: true })
+    await at('UserMessage', { text: `old ${GH}` })
+    await at('ToolUse', { input: { command: `echo ${GH}` } })
+    await at('ToolResult', { output: { stdout: GH } })
+    return [...drawn]
+  }
+  const mark = `⚠${GH}`
+  expect(await rows('terminal')).toEqual([`old ${GH}, new ${GH}`, `old ${GH}`, { command: `echo ${GH}` }, { stdout: GH }])
+  await m.press({ key: 'raw' })
+  expect(await rows('terminal')).toEqual([`old ${mark}, new ${ph('API_KEY')}`, `old ${mark}`, { command: `echo ${mark}` }, { stdout: mark }])
+  // every other surface draws the rows as the engine keeps them, unmarked
+  expect(await rows('mobile')).toEqual([`old ${GH}, new ${ph('API_KEY')}`, `old ${GH}`, { command: `echo ${GH}` }, { stdout: GH }])
 })
 
 test('a long pattern on a narrow pane keeps its remove button in the tree', async ($, on) => {
@@ -862,7 +1132,7 @@ test('a large vault masks a large row in time', () => {
 test('the pane opens on Session, a long value cut to its ends until revealed, and forgets all at once', async ($, on) => {
   const KEY = 'PRIV' + 'ATE KEY-----'
   const pem = `-----BEGIN RSA ${KEY}\nMIIEowIBAAKCAQEA\nabc+/=`
-  const { store } = world(on, { 'vault:s1': { at: 39 * DAY, n: { API_KEY: 1, PRIVATE_KEY: 1 }, ph: { [ph('API_KEY')]: GH, [ph('PRIVATE_KEY')]: pem } } })
+  const { store } = world(on, { 'vault:s1': { at: 39 * DAY, n: 2, ph: { [ph('API_KEY')]: GH, [ph('PRIVATE_KEY')]: pem } } })
   const m = await mount($)
   expect(await m.find({ key: 'cur-forget' })).toBeDefined()
   expect(await m.find({ type: 'Text', text: /^Rules$/ })).toBeUndefined()
@@ -876,7 +1146,7 @@ test('the pane opens on Session, a long value cut to its ends until revealed, an
   await m.press({ key: `pick-${ph('API_KEY')}` })
   expect(await m.find({ key: 'cur-reveal' })).toBeUndefined()
   await m.press({ key: 'forget-all' })
-  expect(store.get('vault:s1')).toMatchObject({ n: { API_KEY: 1, PRIVATE_KEY: 1 }, ph: {} })
+  expect(store.get('vault:s1')).toMatchObject({ n: 2, ph: {} })
   expect(await m.find({ text: /forgot 2/ })).toBeDefined()
 })
 
@@ -889,12 +1159,12 @@ test('tabs switch between Session and Rules, h shows help, and test previews mas
   const m = await mount($)
   expect(await m.find({ text: /^Test$/ })).toBeDefined()
   expect(await m.find({ text: /^Rules$/ })).toBeDefined()
-  expect(await m.find({ text: new RegExp(`^Claude gets: id ${ph('SECRET')} ok$`) })).toBeDefined()
+  expect(await m.find({ text: `Claude gets: id ${ph('SECRET')} ok` })).toBeDefined()
   expect(await m.find({ text: /· by rule: acme_/ })).toBeDefined()
   await m.press({ key: 'clear-test' })
   expect(await m.find({ text: /^Claude gets/ })).toBeUndefined()
   await m.input({ key: 'test', text: `key ${GH}`, kind: 'submit' })
-  expect(await m.find({ text: new RegExp(`^Claude gets: key ${ph('API_KEY')}`) })).toBeDefined()
+  expect(await m.find({ text: `Claude gets: key ${ph('API_KEY')}` })).toBeDefined()
   expect(store.get('vault:s1')).toBeUndefined()
   await m.press({ key: 'help' })
   expect(await m.find({ text: /^Writing a rule$/ })).toBeDefined()
@@ -936,7 +1206,7 @@ test('a /redact line keeps its arguments out of the rows the model reads', async
 })
 
 test('a short value with a line break shows its size alone, none of its characters', async ($, on) => {
-  world(on, { 'vault:s1': { at: 39 * DAY, n: { SECRET: 1 }, ph: { [ph('SECRET')]: 'ab\ncd12' } } })
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('SECRET')]: 'ab\ncd12' } } })
   const m = await mount($)
   expect(await m.find({ text: /\(2 lines, 7 chars\)/ })).toBeDefined()
   expect(await m.find({ text: /cd12/ })).toBeUndefined()
@@ -964,7 +1234,7 @@ test('a session starts with the secret-shaped values of the env files where it s
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
   const vault = store.get('vault:s1') as any
-  expect(vault.ph).toEqual({ [ph('GITHUB_TOKEN')]: GH, [ph('DB_PASS' + 'WORD')]: ACME })
+  expect(vault.ph).toEqual({ [ph('GITHUB_TOKEN')]: GH, [ph('DB_PASS' + 'WORD', 2)]: ACME })
   expect(vault.by[ph('GITHUB_TOKEN')]).toBe('.env: GITHUB_TOKEN')
   expect(toasts).toEqual(['redact: masked 2 values from .env files (/redact)'])
   expect(await entered($, `use ${GH} on port 3000, debug true`)).toBe(`use ${ph('GITHUB_TOKEN')} on port 3000, debug true`)
@@ -999,7 +1269,7 @@ test('the equivalents seed too: .envrc, .dev.vars, *.env, a compose file\'s env_
   await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
   const vault = store.get('vault:s1') as any
   expect(Object.values(vault.ph).sort()).toEqual([K(1), K(2), K(3), K(4), K(5)])
-  expect(vault.by[ph('F_KEY')]).toBe('config/web.env: F_KEY')
+  expect(Object.entries(vault.by).find(([p]) => p.endsWith('?F_KEY}'))?.[1]).toBe('config/web.env: F_KEY')
 })
 
 test('envSkip in the rules file keeps its keys out of seeding; the pane\'s ✗ on a seeded row adds its key, so it stays out when the file changes', async ($, on) => {
@@ -1091,7 +1361,7 @@ test('an env file changed during the session is read again before the next promp
   expect(await entered($, 'hi')).toBe('hi')
   expect(Object.keys((store.get('vault:s1') as any).ph)).toEqual([ph('A_KEY')])
   files.set('/p/.env', `A_KEY=${ACME}\nB_KEY=${GH}`)
-  expect(await entered($, `use ${GH}`)).toBe(`use ${ph('B_KEY')}`)
+  expect(await entered($, `use ${GH}`)).toBe(`use ${ph('B_KEY', 2)}`)
 })
 
 test('prompt.compose appends a session-scoped placeholder guide while active or vaulted, and omits it when off and empty', async ($, on) => {
@@ -1107,9 +1377,9 @@ test('prompt.compose appends a session-scoped placeholder guide while active or 
   const active: any = await $.prompt.compose(req)
   expect(active.sections[0]).toEqual(shared)
   expect(active.sections[1]).toMatchObject({ id: 'redact:placeholders', scope: 'session' })
-  expect(active.sections[1].text).toContain('⟦LABEL_n⟧')
-  expect(active.sections[1].text).toContain('⟦!LABEL_n⟧')
-  expect(active.sections[1].text).not.toMatch(/⟦!?\w+_\d+⟧/)
+  expect(active.sections[1].text).toContain('${REDACT_n:?LABEL}')
+  expect(active.sections[1].text).toContain('${!REDACT_n:?LABEL}')
+  expect(active.sections[1].text).not.toMatch(/\$\{!?REDACT_\d+/)
   // turning everything off after a value is vaulted keeps the guide because vaulted values stay masked
   files.set(RULES, JSON.stringify({ envFiles: false, rules: ON }))
   await $.prompt.submit({ text: `token ${GH}`, origin: { kind: 'composer' } } as any)
@@ -1147,13 +1417,13 @@ test('session.compact adds a placeholder preservation instruction only when the 
   // non-empty vault without instructions: adds note
   await entered($, `token ${GH}`)
   await $.session.compact(base)
-  expect(seen.at(-1)).toContain('⟦LABEL_n⟧')
+  expect(seen.at(-1)).toContain('${REDACT_n:?LABEL}')
   // precompute trigger and subagent compaction also preserve placeholders
   await $.session.compact({ ...base, trigger: 'precompute', agentId: 'sub-1' })
-  expect(seen.at(-1)).toContain('⟦LABEL_n⟧')
+  expect(seen.at(-1)).toContain('${REDACT_n:?LABEL}')
   // appends to existing instructions without clobbering them
   await $.session.compact({ ...base, instructions: 'Focus on API routes.' })
-  expect(seen.at(-1)).toMatch(/^Focus on API routes\.\n\n.*⟦LABEL_n⟧/)
+  expect(seen.at(-1)).toMatch(/^Focus on API routes\.\n\n.*\$\{REDACT_n:\?LABEL\}/)
   // idempotent when already present
   const existing = seen.at(-1)!
   await $.session.compact({ ...base, instructions: existing })
@@ -1180,7 +1450,7 @@ test('agent.spawn briefs fresh non-fork, non-workflow subagents while active or 
   // active: appends note (and handles empty prompt cleanly)
   files.set(RULES, JSON.stringify({ envFiles: true, rules: [] }))
   await $.agent.spawn(base)
-  expect(prompts.at(-1)).toMatch(/^Inspect \.env\n\nNote: Tokens shaped like ⟦LABEL_n⟧/)
+  expect(prompts.at(-1)).toMatch(/^Inspect \.env\n\nNote: Tokens shaped like \$\{REDACT_n:\?LABEL\}/)
   await $.agent.spawn({ ...base, prompt: '' })
   expect(prompts.at(-1)).toBe(SUBAGENT_NOTE)
   // idempotent
@@ -1319,7 +1589,7 @@ test('env seeding leaves benign URLs, addresses, paths and timezones readable in
   const vault = store.get('vault:s1') as any
   expect(vault.ph).toEqual({
     [ph('GITHUB_TOKEN')]: GH,
-    [ph('DATABASE_URL')]: 'postgres://user:s3cr3t@localhost:5432/mydb',
+    [ph('DATABASE_URL', 2)]: 'postgres://user:s3cr3t@localhost:5432/mydb',
   })
 })
 
@@ -1395,7 +1665,7 @@ test("a forked session reserves the carried rows' placeholder numbers: an old on
   expect(again.deny).toContain('is no placeholder')
   expect(ran).toEqual([])
   // an escaped placeholder in a row reserves nothing
-  expect((store.get('vault:s1') as any).n).toEqual({ API_KEY: 3 })
+  expect((store.get('vault:s1') as any).n).toBe(3)
   expect((store.get('vault:s0') as any).ph).toEqual({ [ph('API_KEY')]: GH })
 })
 
@@ -1403,34 +1673,28 @@ test("a forked session reserves a carried variant's number too", async ($, on) =
   const { store, entered } = world(on, {}, BOTH)
   on('session.messages', () => ({ value: [{ role: 'user', text: `see ${ph('API_KEY', '4b')}`, toolUses: [] }] }) as any)
   expect(await entered($, `key ${GH}`)).toBe(`key ${ph('API_KEY', 5)}`)
-  expect((store.get('vault:s1') as any).n).toEqual({ API_KEY: 5 })
+  expect((store.get('vault:s1') as any).n).toBe(5)
 })
 
 // A carried row can hold any text (a file, a tool's output): a placeholder-shaped one numbered past
-// what a vault ever mints reserves nothing, so the counter never reaches where +1 stops counting.
+// what a fork reserves is skipped, so the counter never reaches where +1 stops counting.
 test("a carried placeholder with a number too large to count from reserves nothing, so new values stay apart", async ($, on) => {
   const { store, entered } = world(on, {}, BOTH)
-  on('session.messages', () => ({ value: [{ role: 'user', text: `see ${ph('API_KEY', 9007199254740992)} and ${ph('API_KEY', 1234567890)}, ${ph('EMAIL', 999999999)}`, toolUses: [] }] }) as any)
+  on('session.messages', () => ({ value: [{ role: 'user', text: `see ${ph('API_KEY', 9007199254740992)} and ${ph('EMAIL', 1000000000000)}`, toolUses: [] }] }) as any)
   expect(await entered($, `key ${GH}`)).toBe(`key ${ph('API_KEY')}`)
   expect(await entered($, `key ${ANT}`)).toBe(`key ${ph('API_KEY', 2)}`)
   expect((store.get('vault:s1') as any).ph).toEqual({ [ph('API_KEY')]: GH, [ph('API_KEY', 2)]: ANT })
-  // 9 digits still reserve
-  expect((store.get('vault:s1') as any).n.EMAIL).toBe(999999999)
 })
 
-// A label's counter that a carried row set to the most a fork reserves goes on under LABEL_X, so no
-// value is minted a number the next fork would skip: its rows keep both reserved.
-test('a label reserved at 9 nines mints under LABEL_X', async ($, on) => {
-  const { store, entered } = world(on, {}, BOTH)
-  on('session.messages', () => ({ value: [{ role: 'user', text: `see ${ph('API_KEY', 999999999)}`, toolUses: [] }] }) as any)
-  expect(await entered($, `key ${GH}`)).toBe(`key ${ph('API_KEY_X')}`)
-  expect((store.get('vault:s1') as any).n).toEqual({ API_KEY: 999999999, API_KEY_X: 1 })
-})
-
-test("the fork's own fork, carrying both, reserves LABEL_X's number too", async ($, on) => {
+test('a fork whose rows hold the highest number it reserves numbers on from there, its values apart', async ($, on) => {
   const { entered } = world(on, {}, BOTH)
-  on('session.messages', () => ({ value: [{ role: 'user', text: `see ${ph('API_KEY', 999999999)} and ${ph('API_KEY_X')}`, toolUses: [] }] }) as any)
-  expect(await entered($, `key ${ANT}`)).toBe(`key ${ph('API_KEY_X', 2)}`)
+  on('session.messages', () => ({ value: [{ role: 'user', text: `see ${ph('EMAIL', 999999999999)}`, toolUses: [] }] }) as any)
+  expect(await entered($, `keys ${GH} ${ANT}`)).toBe(`keys ${ph('API_KEY', 1000000000000)} ${ph('API_KEY', 1000000000001)}`)
+})
+
+test('a vault of the old format is not read: the session starts one of its own', async ($, on) => {
+  const { entered } = world(on, { 'vault:s1': { at: 39 * DAY, n: { API_KEY: 1 }, ph: { API_KEY_1: ANT } } }, BOTH)
+  expect(await entered($, `keys ${GH} ${ANT}`)).toBe(`keys ${ph('API_KEY')} ${ph('API_KEY', 2)}`)
 })
 
 test('a new session whose rows cannot be read starts its vault from 1', async ($, on) => {

@@ -7,9 +7,9 @@ import { DAY, PROPS, RULES, file, mount, world } from './pane-helpers'
 // Fixtures split as in redact.test.ts, so no literal is secret-shaped.
 const GH = 'ghp_' + 'a'.repeat(36)
 const PASS = 'hunter2' + 'isgood'
-const ph = (label: string, n = 1) => `⟦${label}_${n}⟧`
+const ph = (label: string, n = 1) => '${REDACT_' + n + ':?' + label + '}'
 const ON = EXAMPLES.map(r => ({ ...r, enabled: true }))
-const TWO = { 'vault:s1': { at: 39 * DAY, n: { API_KEY: 1, SECRET: 1 }, ph: { [ph('API_KEY')]: GH, [ph('SECRET')]: PASS }, by: { [ph('SECRET')]: 'rule: pass' } } }
+const TWO = { 'vault:s1': { at: 39 * DAY, n: 2, ph: { [ph('API_KEY')]: GH, [ph('SECRET')]: PASS }, by: { [ph('SECRET')]: 'rule: pass' } } }
 
 const texts = async (m: any): Promise<string[]> => (await m.findAll({ type: "Text" })).map((t: any) => t.text as string)
 const toasted = (on: any) => {
@@ -121,7 +121,7 @@ test('menu: mask the selection puts it in the vault, so later text masks it, and
   const m = await menu($, { selection: { text: `  ${PASS}\n` } })
   await m.press({ key: 'redact-mask' })
   expect((store.get('vault:s1') as any).ph[ph('SECRET')]).toBe(PASS)
-  expect(toasts.at(-1)).toMatch(new RegExp(`masked as ${ph('SECRET').replace(/[[\]⟦⟧]/g, '.')}: this exact text, as a whole word, from now on.*already sent`))
+  expect(toasts.at(-1)).toMatch(new RegExp(`masked as ${ph('SECRET').replace(/[${}?]/g, '\\$&')}: this exact text, as a whole word, from now on.*already sent`))
   await $.prompt.submit({ text: `log in with ${PASS}`, origin: { kind: 'composer' } } as any)
   expect(sent).toBe(`log in with ${ph('SECRET')}`)
 })
@@ -131,7 +131,7 @@ test('menu: a value already masked is not masked twice', async ($, on) => {
   const toasts = toasted(on)
   const m = await menu($, { selection: { text: PASS } })
   await m.press({ key: 'redact-mask' })
-  expect((store.get('vault:s1') as any).n.SECRET).toBe(1)
+  expect((store.get('vault:s1') as any).n).toBe(2)
   expect(toasts.at(-1)).toMatch(/already masked/)
 })
 
@@ -227,7 +227,7 @@ test('widget: a pick while it shows updates its count', async ($, on) => {
 
 test('menu: no mask row for part of a placeholder', async ($, on) => {
   world(on, TWO)
-  expect(await (await menu($, { selection: { text: 'API_KEY_1⟧ failed' } })).find({ key: 'redact-mask' })).toBeUndefined()
+  expect(await (await menu($, { selection: { text: '1:?API_KEY} failed' } })).find({ key: 'redact-mask' })).toBeUndefined()
 })
 
 test('chip: a broken rules file says so as a warning', async ($, on) => {
@@ -260,7 +260,7 @@ test('a held placeholder beside its raw value: the new match still counts', asyn
 
 test('a control character inside a held value is drawn as a mark, never joining the value', async ($, on) => {
   const V = 'demo' + '-4242x'
-  const held = { 'vault:s1': { at: 39 * DAY, n: { SECRET: 1 }, ph: { [ph('SECRET')]: V } } }
+  const held = { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('SECRET')]: V } } }
   const { all, field } = await testOn($, on, 'demo\u0000-4242x', held)
   expect(all).not.toContain(V)
   expect(field ?? '').not.toContain(V)
@@ -271,7 +271,7 @@ test('a control character inside a held value is drawn as a mark, never joining 
 
 test('desktop: a rule written around a held value (\\bV\\b) shows its placeholder on Rules and in the Session heading', async ($, on) => {
   const src = `\\b${PASS}\\b`
-  world(on, { 'vault:s1': { at: 39 * DAY, n: { SECRET: 1 }, ph: { [ph('SECRET')]: PASS }, by: { [ph('SECRET')]: `rule: ${src}` } } },
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('SECRET')]: PASS }, by: { [ph('SECRET')]: `rule: ${src}` } } },
     { [RULES]: file([{ pattern: src, enabled: true }]) })
   const m = await mount($, { surface: 'desktop' })
   expect((await texts(m)).join('\n')).not.toContain(PASS)
@@ -291,7 +291,7 @@ test('the /redact test toast hides a held value inside a word and says Claude ge
 
 test('a held value holding � is not formed by drawing a control character as �', async ($, on) => {
   const V = 'demo' + '�-4242x'
-  const held = { 'vault:s1': { at: 39 * DAY, n: { SECRET: 1 }, ph: { [ph('SECRET')]: V } } }
+  const held = { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('SECRET')]: V } } }
   const { all, field } = await testOn($, on, 'demo\u0000-4242x', held)
   expect(all).not.toContain(V)
   expect(field ?? '').not.toContain(V)
@@ -316,7 +316,7 @@ test('desktop: a settings pattern\'s skip reason hides a held value too', { opti
 
 test('desktop: a Session heading whose line break draws as ⏎ forms no held value', async ($, on) => {
   const V = 'tok' + '⏎1234x'
-  world(on, { 'vault:s1': { at: 39 * DAY, n: { SECRET: 1 }, ph: { [ph('SECRET')]: V }, by: { [ph('SECRET')]: 'rule: tok\n1234x' } } })
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('SECRET')]: V }, by: { [ph('SECRET')]: 'rule: tok\n1234x' } } })
   expect((await texts(await mount($, { surface: 'desktop' }))).join('\n')).not.toContain(V)
 })
 
@@ -334,7 +334,7 @@ test('/redact test with a vault that cannot be read: a toast, the sample kept, n
 
 test('desktop: a held value with a line break, in a Session heading, stays hidden', async ($, on) => {
   const V = 'tokabc' + '\n1234x'
-  world(on, { 'vault:s1': { at: 39 * DAY, n: { SECRET: 1 }, ph: { [ph('SECRET')]: V }, by: { [ph('SECRET')]: `rule: ${V}` } } })
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('SECRET')]: V }, by: { [ph('SECRET')]: `rule: ${V}` } } })
   const all = (await texts(await mount($, { surface: 'desktop' }))).join('\n')
   expect(all).not.toContain('tokabc⏎1234x')
   expect(all).not.toContain(V)
@@ -343,7 +343,7 @@ test('desktop: a held value with a line break, in a Session heading, stays hidde
 
 test('desktop: a rule name drawn with its number forms no held value', async ($, on) => {
   const V = '1. hunter2' + 'isgood'
-  world(on, { 'vault:s1': { at: 39 * DAY, n: { SECRET: 1 }, ph: { [ph('SECRET')]: V } } },
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('SECRET')]: V } } },
     { [RULES]: file([{ name: 'hunter2' + 'isgood', pattern: 'zz_[0-9]+', replacement: 'ZZ', enabled: true }]) })
   const m = await mount($, { surface: 'desktop' })
   await m.press({ key: 'tab-rules' })
@@ -352,7 +352,7 @@ test('desktop: a rule name drawn with its number forms no held value', async ($,
 
 test('a toast\'s redact: prefix is hidden with the rest', async ($, on) => {
   const V = 'redact: no rule' + ' matched'
-  world(on, { 'vault:s1': { at: 39 * DAY, n: { SECRET: 1 }, ph: { [ph('SECRET')]: V } } }, { [RULES]: file(EXAMPLES, { envFiles: false }) })
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('SECRET')]: V } } }, { [RULES]: file(EXAMPLES, { envFiles: false }) })
   on('ui.open', () => ({ value: { isPlaced: true } }) as any)
   const toasts = toasted(on)
   await $.command.run({ command: 'redact', args: 'test plain words' } as any)
@@ -363,7 +363,7 @@ test('a toast\'s redact: prefix is hidden with the rest', async ($, on) => {
 
 test('the /redact test toast hides a held value that spans its prefix and a CRLF', async ($, on) => {
   const V = 'redact: → tok' + '\r\n1234x'
-  world(on, { 'vault:s1': { at: 39 * DAY, n: { SECRET: 1 }, ph: { [ph('SECRET')]: V } } }, { [RULES]: file(ON) })
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('SECRET')]: V } } }, { [RULES]: file(ON) })
   on('ui.open', () => ({ value: { isPlaced: true } }) as any)
   const toasts = toasted(on)
   await $.command.run({ command: 'redact', args: `test tok\r\n1234x ${GH}` } as any)

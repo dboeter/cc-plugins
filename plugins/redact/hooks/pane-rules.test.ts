@@ -45,14 +45,14 @@ test("a rule shows the placeholder it writes, its number as n", async ($, on) =>
   world(on, {}, { [RULES]: file([{ name: 'Vendor tokens', pattern: 'tok_[0-9]+', replacement: 'API_KEY', enabled: true }]) })
   const m = await rulesTab($)
   expect(await m.find({ text: /^1\. Vendor tokens$/ })).toBeDefined()
-  expect(await m.find({ text: /^ → ⟦API_KEY_n⟧$/ })).toBeDefined()
+  expect(await m.find({ text: /^ → \$\{REDACT_n:\?API_KEY\}$/ })).toBeDefined()
   expect(await m.find({ text: / as API_KEY/ })).toBeUndefined()
 })
 
 test('a pattern from settings shows its placeholder too, SECRET when it names none', { options: { patterns: ['ACME: acme_[a-z0-9]{8}', 'x_[0-9]+'] } }, async ($, on) => {
   world(on, {}, { [RULES]: file([]) })
   const m = await rulesTab($)
-  expect((await m.findAll({ text: /^ → ⟦/ })).map((x: any) => x.text)).toEqual([' → ⟦ACME_n⟧', ' → ⟦SECRET_n⟧'])
+  expect((await m.findAll({ text: /^ → \$\{/ })).map((x: any) => x.text)).toEqual([' → ${REDACT_n:?ACME}', ' → ${REDACT_n:?SECRET}'])
 })
 
 // the Text a Button draws as its glyph, and its color props
@@ -195,9 +195,9 @@ test('new rule opens a form: the name shows the placeholder as you type, the swi
   expect(await m.find({ key: 'add' })).toBeUndefined()
   expect((await m.find({ key: 'new-rule' }))?.props.hotkey).toBe('a')
   await m.press({ key: 'new-rule' })
-  expect(await m.find({ text: /⟦SECRET_n⟧/ })).toBeDefined()
+  expect(await m.find({ text: /\$\{REDACT_n:\?SECRET\}/ })).toBeDefined()
   await m.input({ key: 'new-name', text: 'Employee ID', kind: 'change' })
-  expect(await m.find({ text: /⟦EMPLOYEE_ID_n⟧/ })).toBeDefined()
+  expect(await m.find({ text: /\$\{REDACT_n:\?EMPLOYEE_ID\}/ })).toBeDefined()
   await m.press({ key: 'new-i' })
   await m.input({ key: 'add', text: String.raw`\be\d{6}\b`, kind: 'submit' })
   expect(rulesOfFile(files).at(-1)).toEqual({ name: 'Employee ID', pattern: String.raw`\be\d{6}\b`, replacement: 'EMPLOYEE_ID', enabled: true, ignoreCase: true })
@@ -301,7 +301,7 @@ test('a name with no letter to start a label masks as SECRET; cancel closes the 
   const m = await rulesTab($)
   await m.press({ key: 'new-rule' })
   await m.input({ key: 'new-name', text: '123', kind: 'change' })
-  expect(await m.find({ text: /⟦SECRET_n⟧/ })).toBeDefined()
+  expect(await m.find({ text: /\$\{REDACT_n:\?SECRET\}/ })).toBeDefined()
   await m.input({ key: 'add', text: 'zz', kind: 'change' })
   await m.press({ key: 'new-cancel' })
   expect(await m.find({ key: 'add' })).toBeUndefined()
