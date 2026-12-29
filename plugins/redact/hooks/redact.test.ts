@@ -448,10 +448,11 @@ test('a placeholder shortened to a plain variable has it set, whatever the permi
   world(on, { 'vault:s1': { at: 39 * DAY, n: 2, ph: { [ph('API_KEY')]: GH } } })
   const { ran, env } = shell(on, 'allow')
   await $.tool.call({ tool: 'Bash', command: 'a "$REDACT_1" "${REDACT_1}" "$REDACT_3" "$REDACT_1B"' } as any)
-  expect(ran).toEqual([{ command: 'a "$REDACT_1" "${REDACT_1}" "$REDACT_3" "$REDACT_1B"', env: { REDACT_1: GH } }])
+  await $.tool.call({ tool: 'Bash', command: 'a "${REDACT_1:?No token}"' } as any)
+  expect(ran).toEqual([{ command: 'a "$REDACT_1" "${REDACT_1}" "$REDACT_3" "$REDACT_1B"', env: { REDACT_1: GH } }, { command: 'a "${REDACT_1:?No token}"', env: { REDACT_1: GH } }])
   const no: any = await $.tool.call({ tool: 'Bash', command: 'a "$REDACT_1" "$REDACT_2"' } as any)
   expect(no.deny).toContain('set $REDACT_2 for')
-  expect(ran.length).toBe(1)
+  expect(ran.length).toBe(2)
   expect(env.size).toBe(0)
 })
 
@@ -477,7 +478,7 @@ test("a shortened placeholder is refused while a call of the session before hold
   expect(ran).toEqual([{ command: `slow "${ph('API_KEY')}" "${ph('EMAIL', 2)}"`, key: GH }])
   session.id = 's2'
   // the second number is one this session does not hold at all
-  for (const tool of ['Bash', 'Monitor']) for (const name of ['$REDACT_1', '${REDACT_1}', '$REDACT_2']) {
+  for (const tool of ['Bash', 'Monitor']) for (const name of ['$REDACT_1', '${REDACT_1}', '$REDACT_2', '${#REDACT_1}', '${!REDACT_1}', '${REDACT_1:-x}', '${REDACT_1:?No token}']) {
     const no: any = await $.tool.call({ tool, command: `a "${name}"` } as any)
     expect([tool, name, no.deny]).toEqual([tool, name, expect.stringContaining('in full')])
   }
@@ -510,15 +511,19 @@ test('a variable that cannot be set has the value filled in, and a command that 
   world(on, HOLDS_GH)
   const toasts = toasted(on)
   const ran: string[] = [], set: unknown[] = []
-  let deny: string | undefined = 'held by the organization'
+  let deny: string | undefined = 'held by the organization', isHook = false
   on('tool.check', (_$: any, e: any) => ({ decision: e.tool_use_id ? 'allow' : 'ask' }) as any)
-  on('env.set', (_$: any, e: any) => { set.push(e.value); return { value: { deny } } as any })
+  on('env.set', (_$: any, e: any) => { set.push(e.value); if (isHook) throw new Error('refused by a hook'); return { value: { deny } } as any })
   on('tool.call', async (_$: any, e: any) => { ran.push(e.command); if (e.command.startsWith('b')) throw new Error('boom'); return { result: {} } as any })
   await $.tool.call({ tool: 'Bash', command: `a "${ph('API_KEY')}"` } as any)
   expect(ran).toEqual([`a "${GH}"`])
   const no: any = await $.tool.call({ tool: 'Bash', command: 'rm -r "/srv/$REDACT_1"' } as any)
   expect(no.deny).toContain('$REDACT_1')
   expect(ran.length).toBe(1)
+  isHook = true
+  await $.tool.call({ tool: 'Bash', command: `c "${ph('API_KEY')}"` } as any)
+  expect(ran.at(-1)).toBe(`c "${GH}"`)
+  isHook = false
   deny = undefined
   await $.tool.call({ tool: 'Bash', command: `b "${ph('API_KEY')}"` } as any).catch(() => {})
   expect(ran.at(-1)).toBe(`b "${ph('API_KEY')}"`)

@@ -136,7 +136,7 @@ function putVar($: EngineInterface, vars: Vars, n: number, v: string | undefined
   return run
 }
 // A placeholder the model shortened to a plain variable, `$REDACT_n` or `${REDACT_n}`, its letters kept.
-const SHORT = /\$(?:REDACT_(\d+[a-z]*)(?!\w)|\{REDACT_(\d+[a-z]*)(?!\w|:\?[A-Z]))/g
+const SHORT = /\$(?:REDACT_(\d+[a-z]*)(?!\w)|\{[#!]?REDACT_(\d+[a-z]*)(?!\w|:\?[A-Z][A-Z0-9_]*\}))/g
 // Puts a Bash command's values in the environment it starts with, so it runs as the model wrote
 // it: auto mode's server reviewed that text, and refuses a call a hook changed since. `asIs` false
 // where the placeholders are to be filled in instead: one bash would not expand, a variant
@@ -179,7 +179,7 @@ export async function giveBack($: EngineInterface, vars: Vars, lent: readonly nu
     vars.out.delete(n)
     const not = await putVar($, vars, n, undefined).then(r => r.deny, () => 'failed')
     // one that was refused its value holds none to read
-    if (not && !await v.set.then(r => r.deny, () => undefined)) stuck.push(n)
+    if (not && !await v.set.then(r => r.deny, () => 'failed')) stuck.push(n)
   }
   return stuck
 }
