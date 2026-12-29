@@ -477,19 +477,20 @@ export const migrate = (t: string) => {
 // its saves wait in; whether the terminal draws placeholders (`raw`), the settings patterns that
 // did not compile and how many did (`extra`), and the status line last set. These helpers sit at
 // the top of the file because the engine only follows `$` into such functions.
-// `loose` has the places of the rules that are on and can miss a match, `warned` the patterns the
-// person was told that of. `rewritten` and `asked` name the shell calls now running whose command
-// redact changed, and those a permission rule asks about with their values in them; `reach` says how
-// near a call came to the store, until its row is kept, `recorded` names the calls whose row is made of a
-// masked record, `tasks` has the command of an output that comes back later, by its id, and `calls` what
-// tool.call knew of a call now running. `preamble` has the shell commands of a skill that is loading, by its name. `withheld` is what the person was last told of a row that was left out.
+// `loose` has the places of the rules that are on and can miss a match, `warned` the patterns the person was told that of.
+// `rewritten` and `asked` name the shell calls now running whose command redact changed, and those a permission rule asks
+// about with their values in them; `reach` says how near a call came to the store, until its row is kept, `recorded` names
+// the calls whose row is made of a masked record, `tasks` has the command of an output that comes back later, by its id,
+// and `calls` what tool.call knew of a call now running. `again` has the folders whose env files are to be read again after
+// "forget all". `preamble` has the shell commands of a skill that is loading, by its name. `withheld` is what the person
+// was last told of a row that was left out.
 type Tab = 'session' | 'rules'
 // help and guide open Session with its help shown: the Help tab became a toggle on each tab
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
 // A value from the rules file's `values`: its text, label, ignoreCase, and its index in the raw list
 type Val = { text: string; label: string; ci: boolean; at: number }
 type Kept = { rules: unknown[]; compiled: Pattern[]; loose: number[]; warned: Set<string>; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; done: Promise<void> }; bang?: string; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; calls: Map<string, { source?: Source; isCarrying: boolean }>; preamble: Map<string, string>; homes?: Promise<Homes>; others?: Others; withheld?: string; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; done: Promise<void> }; bang?: string; again?: string[]; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; calls: Map<string, { source?: Source; isCarrying: boolean }>; preamble: Map<string, string>; homes?: Promise<Homes>; others?: Others; withheld?: string; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -720,9 +721,9 @@ const hold = async ($: EngineInterface, k: Kept) => {
 // file, and for a prompt, as Claude Code puts a plan in the first one of a new session: no other text gets this session
 // another one's values.
 const meet = async ($: EngineInterface, k: Kept, s: string, source?: Source) => {
-  if (!s.includes('@') || !holdsPh(s) || (source && !await isOfPlan($, k, source))) return
+  if (s.search(STAMPED) < 0) return
   const h = await hold($, k), all = [...s.matchAll(STAMPED)].filter(m => m[2] !== stampOf(h.id) && !h.met?.has(m[0]))
-  if (!all.length) return
+  if (!all.length || (source && !await isOfPlan($, k, source))) return
   const keys = (await $.store.keys()).filter(key => key.startsWith(VAULT))
   for (const of of new Set(all.map(m => m[2]!))) {
     const key = keys.find(x => stampOf(x.slice(VAULT.length)) === of), v: any = key === undefined ? undefined : await $.store.get(key)
@@ -801,6 +802,7 @@ const forget = async ($: EngineInterface, k: Kept, p: string) => {
 const forgetAll = async ($: EngineInterface, k: Kept) => {
   const h = await hold($, k)
   const n = Object.keys(h.v.ph).filter(p => drop(h, p)).length
+  k.again = [...new Set([...k.env?.seen.keys() ?? []].map(parent))]
   k.env = k.envLoad = k.valuesAt = undefined
   const not = await unsaved($, k, h)
   badge($, k, h)
@@ -1063,18 +1065,19 @@ const draw = async ($: EngineInterface, k: Kept, surface: string, v: unknown): P
   return h.byValue.size ? unmasked(h) : undefined
 }
 
+// what failed in redact's own words, which hold no value
+const ownCause = (error: { kind: string; message?: string }) => [FULL_OWN, TOO_MANY].find(x => error.message?.includes(x)) ?? (error.kind === 'timeout' && !error.message ? 'it took too long' : undefined)
 // Why something failed, for the person, Claude or the debug log. The cause can quote a value: what the
 // vault holds, a rule matches or the person picked (`also`) is hidden in it before it is cut, as a part of
-// a value is not known for one. With no vault to hide it with, or too long to hide it in the second a
-// .catch has, it is not given. Never throws, as a .catch calls it.
+// a value is not known for one. With no vault to hide it with it is not given, nor where that could take
+// the second that a .catch has: past it, what the hook was to mask goes out. Never throws, as a .catch calls it.
 const cause = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], error: { kind: string; message?: string }, also?: string) => {
   const what = error.kind === 'timeout' ? 'it took too long' : 'it failed', message = error.message
-  if (!message || message.length > 100_000) return what
-  // redact's own words hold no value
-  const own = [FULL_OWN, TOO_MANY].find(x => message.includes(x))
-  if (own) return own
+  const own = ownCause(error)
+  if (own || !message || message.length > 5000) return own ?? what
   const h = await hold($, k).catch(() => undefined)
   if (!h) return 'the vault could not be read'
+  if (h.byValue.size > 3000) return what
   try {
     const t = trialOf(h)
     if (also) mint(t, also, 'SECRET', PICKED)
@@ -1135,6 +1138,8 @@ const seed = async ($: EngineInterface, h: Held, dir: string, seen: Seen, skip: 
   }
   return added
 }
+// a folder as the pane names its env files, from the one the session works in
+const relativeTo = (cwd: string, d: string) => d === cwd ? '' : `${d.startsWith(`${cwd}/`) ? d.slice(cwd.length + 1) : d}/`
 // One env value in the vault, and the parts of it that come back alone; whether it was new.
 const put = (h: Held, { key, value }: { key: string; value: string }, file: string, skip: readonly string[]) => {
   if (skip.includes(key) || !isEnvSecret(key, value)) return false
@@ -1182,15 +1187,16 @@ const rowSource = (k: Kept, s: string): { source: Source; printed?: string } => 
   if (selected && isEnvPath(selected[1]!)) return { source: { names: [selected[1]!], whole: selected[1]! }, printed: selected[2]! }
   return { source: { names: [s] } }
 }
-// Puts the values of an env file outside the folder the session starts in in the vault, once a call or a row gets to it, before
-// what was printed of it is masked. What a call names by a path is read there, with the env files next to it. Any other way
-// leads redact to look for all of them, once the call ran: a name in code or in a loop, behind a `cd` or a substitution, in the
-// project and in each folder the call names; a search that names none, in the folders it looks through. That takes no more than
-// time, as only a file that is there puts something in the vault. A script that is written counts as such a call, as running it
-// names nothing. Where redact can't read a file as it was, on another machine,
-// in another commit or as another user, the lines that were printed go in, but for those that stand in another file the command
-// names. Nothing looks for such files before that, and no prompt or hook's text has redact look through folders. `printed` is
-// absent before a call runs, as its command can remove what it prints. A failure is logged, never thrown, as in seedHere.
+// Puts the values of an env file outside the folder the session starts in in the vault, once a call or a row gets to it,
+// before what was printed of it is masked. What a call names by a path is read there, with the env files next to it. Any
+// other way leads redact to look for all of them, once the call ran: a name in code or in a loop, behind a `cd` or a
+// substitution, in the project and in each folder the call names; a search that names none, in the folders it looks
+// through. That takes no more than time, as only a file that is there puts something in the vault. A script that is written
+// counts as such a call, as running it names nothing. Where redact can't read a file as it was, on another machine, in
+// another commit or as another user, the lines that were printed go in, but for those that stand in another file the
+// command names. Nothing looks for such files before that, and no prompt or hook's text has redact look through folders.
+// `printed` is absent before a call runs, as its command can remove what it prints. A failure is logged, never thrown, as
+// in seedHere.
 const envTouched = async ($: EngineInterface, k: Kept, s: Source, printed?: string) => {
   if (k.envOn === false) return
   const { command, code } = s, texts = code === undefined ? s.names : [...s.names, code], shown = printed === undefined ? [] : envPathsPrinted(printed)
@@ -1235,10 +1241,9 @@ const envTouched = async ($: EngineInterface, k: Kept, s: Source, printed?: stri
     for (const d of await envFolders($, [...roots])) dirs.add(d)
     let added = 0
     const files = new Set<string>()
-    const relative = (d: string) => d === cwd ? '' : `${d.startsWith(`${cwd}/`) ? d.slice(cwd.length + 1) : d}/`
     for (const dir of [...dirs].slice(0, 300)) {
-      const n = await seed($, h, dir, k.env.seen, k.envSkip, relative(dir)).catch(() => 0) // no such folder
-      if (n) files.add(`${relative(dir)}.env`)
+      const n = await seed($, h, dir, k.env.seen, k.envSkip, relativeTo(cwd, dir)).catch(() => 0) // no such folder
+      if (n) files.add(`${relativeTo(cwd, dir)}.env`)
       added += n
     }
     if (printed !== undefined) {
@@ -1322,7 +1327,10 @@ const seedHere = async ($: EngineInterface, k: Kept, dir?: string) => {
     if (k.envOn === false) return
     const h = await hold($, k)
     if (k.env?.id !== h.id) k.env = { id: h.id, seen: new Map() }
-    const n = await seed($, h, dir ?? await $.session.cwd(), k.env.seen, k.envSkip)
+    const here = dir ?? await $.session.cwd()
+    let n = await seed($, h, here, k.env.seen, k.envSkip)
+    // and those that a call got to before the person forgot them all
+    for (const d of k.again?.splice(0) ?? []) n += await seed($, h, d, k.env.seen, k.envSkip, relativeTo(join(here, '.'), d)).catch(() => 0)
     await keep($, k, h)
     badge($, k, h)
     if (n) told($, `redact: masked ${n} value${n > 1 ? 's' : ''} from .env files (/redact)`)
@@ -1648,7 +1656,7 @@ export const register: Register = (on, options) => {
 
   // Every row a conversation keeps, a subagent's too: what the transcript stores and the next
   // request sends. The model's response holds no value it never saw, and a notice is never sent.
-  // Failing, the row's text is withheld: the catch puts one line in its place, and nothing in it throws.
+  // Failing, the row's text is withheld: the catch puts one line in its place, which nothing in it can stop.
   on('session.append', async ($, e, next) => {
     if (e.door === 'response') return next(e)
     // a /redact line's arguments (a pattern being added) are emptied in any row, a notice too:
@@ -1671,8 +1679,10 @@ export const register: Register = (on, options) => {
     await done()
     for (const id of ids) { kept.reach.delete(id); kept.recorded.delete(id) }
     return next(content === e.message.content ? e : { ...e, message: { ...e.message, content } })
-  }).catch(async ($, e, next) => {
-    const said = `${await failure($, kept, fromSettings, e.origin.kind === 'tool' ? `${e.origin.tool}'s answer` : `a row (${e.door})`, next.error)}, so it was withheld`
+  }).catch(($, e, next) => {
+    // Nothing here waits or takes time: past its second the row would go on as it is. The log has a cause that has to be masked.
+    const what = e.origin.kind === 'tool' ? `${e.origin.tool}'s answer` : `a row (${e.door})`, said = `redact could not mask ${what} (${ownCause(next.error) ?? 'the debug log says why'}), so it was withheld`
+    void failure($, kept, fromSettings, what, next.error)
     // the rows of a turn mostly fail for the same reason, so the person is told once
     if (kept.withheld !== said) told($, kept.withheld = said)
     return next({ ...e, message: { ...e.message, content: blocks(e.message.content, () => `${said}. Tell the user.`) } })

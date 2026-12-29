@@ -1161,6 +1161,15 @@ test('a store that fills up during a turn says so in what is withheld, and to th
   expect(await answered(`it says ${ACME}, mail ${MAIL}`, 't4')).toBe(`it says ${ph('A_KEY', 403)}, mail ${ph('EMAIL', 404)}`)
 })
 
+test('after forget all, an env file elsewhere that a call got to before is read again too', async ($, on) => {
+  const { run, store } = await monorepo($, on)
+  expect(await run({ tool: 'Bash', command: 'cut -d= -f2 apps/web/.env' }, GH)).toBe(WEB)
+  await (await mount($)).press({ key: 'forget-all' })
+  expect((store.get('vault:s1') as any).ph).toEqual({})
+  expect(await run({ tool: 'Bash', command: 'cat server.log' }, `token ${GH} and ${ACME}`)).toBe(`token ${ph('WEB_SECRET', 4)} and ${ph('A_KEY', 3)}`)
+  expect((store.get('vault:s1') as any).by[ph('WEB_SECRET', 4)]).toBe('apps/web/.env: WEB_SECRET')
+})
+
 test('a masking that fails says why, with no value in it that the vault holds or a rule matches', async ($, on) => {
   const { store, ops } = world(on, HOLDS_GH, BOTH)
   const logs: string[] = [], toasts = toasted(on)
@@ -1178,6 +1187,16 @@ test('a masking that fails says why, with no value in it that the vault holds or
   expect(logs.filter(l => l.includes('disk error')).map(l => l.replace(/ \([^)]*disk error.*/, ''))).toEqual(['redact could not mask this prompt', 'redact could not mask an injected file', 'redact could not mask a row (prompt)'])
   for (const said of [...logs, ...toasts, r.drop]) { expect(said).not.toContain(GH); expect(said).not.toContain(MAIL) }
   expect((store.get('vault:s1') as any).n).toBe(1)
+})
+
+test('a row that fails is withheld at once, whatever the cause: nothing it waits for can let it through', async ($, on) => {
+  const { ops } = world(on, HOLDS_GH, BOTH)
+  const session = mock.session(on), toasts = toasted(on)
+  ops.set = () => ({ deny: `disk error near ${GH}` })
+  await $.session.append({ door: 'tool-result', origin: { kind: 'tool', tool: 'Bash' }, uuid: 'u1', message: { type: 'user', role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: [{ type: 'text', text: `mail ${MAIL}` }] }] } } as any)
+  const said = "redact could not mask Bash's answer (the debug log says why), so it was withheld"
+  expect((session.appended() as any[])[0].message.content[0].content[0].text).toBe(`${said}. Tell the user.`)
+  expect(toasts).toEqual([said])
 })
 
 test('a value too long for a message is hidden in the cause as a whole, no part of it left', async ($, on) => {
