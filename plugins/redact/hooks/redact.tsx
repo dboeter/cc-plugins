@@ -2052,7 +2052,7 @@ export const register: Register = (on, options) => {
           <Box flexDirection="column" marginTop={1}>
             {section('sec-know', 'Good to know')}
             {row('once masked', 'a value keeps its placeholder for the whole session')}
-            {row('spellings', 'another case or URL-encoding of a value keeps its number, with a letter after it (1b)')}
+            {row('spellings', 'another case, URL-encoding or escape of a value keeps its number, with a letter after it (1b)')}
             {row('forget', 'Claude can no longer use the placeholder, nor its other spellings. If the value shows up again, it gets a new number.')}
             {row('unknown', "a tool call with a placeholder this session doesn't hold is refused")}
             {row(notation('LABEL', ESC), `writes the placeholder as plain text`)}
