@@ -2174,7 +2174,7 @@ test('an env file elsewhere that never answers holds up what a call printed once
   let asked = 0
   ops.read = async (path: string) => { if (path === '/p/apps/web/.env') { asked++; await new Promise(() => {}) } }
   const first = run({ tool: 'Bash', command: 'npm test' }, 'ok')
-  for (let i = 0; !asked && i < 100; i++) await new Promise<void>(go => (globalThis as any).setTimeout(go, 5))
+  await until(() => asked > 0)
   await clock.advance(5_000)
   const inTime = (p: Promise<unknown>) => Promise.race([p, new Promise(go => (globalThis as any).setTimeout(() => go('waits'), 1500))])
   expect(await inTime(first)).toBe('ok')
@@ -2291,11 +2291,12 @@ test('after a cd, a key that changed in the folder the session started in masks 
 })
 
 // A named pipe, as the local .env files of 1Password are: `cat` waits for the program behind it.
-const pipe = (on: any, answers: () => string) => {
-  const runs: [string, number][] = []
-  on('process.run', async (_$: any, e: any) => { runs.push([e.argv.join(' '), e.init?.timeoutMs]); return { value: { exitCode: 0, stdout: answers(), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } as any })
+const pipe = (on: any, answers: () => string | Promise<string>) => {
+  const runs: string[] = []
+  on('process.spawn', async function* (_$: any, e: any) { runs.push(e.argv.join(' ')); const text = await answers(); if (text) yield { stream: 'stdout', text }; return { value: { code: 0, signal: null } } } as any)
   return runs
 }
+const until = async (isSo: () => boolean) => { for (let i = 0; !isSo() && i < 200; i++) await new Promise<void>(go => (globalThis as any).setTimeout(go, 5)) }
 test('an env file that is a named pipe is read with cat, once a session', async ($, on) => {
   const { files, kinds, reads, mtimes, entered, session } = world(on, {}, { '/p/.env': '', '/p/.env.local': `B_KEY=${ANT}` }), runs = pipe(on, () => `A_KEY=${ACME}\n`)
   kinds.set('/p/.env', 'other')
@@ -2303,36 +2304,48 @@ test('an env file that is a named pipe is read with cat, once a session', async 
   on('session.cwd', () => ({ value: '/p' }))
   // its time changes as it is read
   for (const [i, text] of ['use', 'and', 'then'].entries()) { mtimes.set('/p/.env', i + 1); expect(await entered($, `${text} ${ACME} ${ANT}`)).toBe(`${text} ${ph('A_KEY')} ${ph('B_KEY', 2)}`) }
-  expect([runs, reads.get('/p/.env')]).toEqual([[['cat /p/.env', 4000]], undefined])
+  expect([runs, reads.get('/p/.env')]).toEqual([['cat /p/.env'], undefined])
   session.id = 's2'
   expect(await entered($, `use ${ACME}`)).toBe(`use ${ph('A_KEY')}`)
   expect(runs).toHaveLength(2)
 })
 
-test('a pipe that gives no answer is told of once and tried again at the next prompt, and holds that up for less long', async ($, on) => {
-  const { files, kinds, entered } = world(on, {}, { '/p/.env': '', '/p/.env.local': `B_KEY=${ANT}`, ...BOTH }), toasts = toasted(on), row = rowOf(mock.session(on))
-  let isThere = false
-  const runs = pipe(on, () => { if (!isThere) throw new Error('$.process.run(cat) aborted: still running'); return `A_KEY=${ACME}\n` })
+test('a pipe that gives no answer in 4 seconds is told of and holds nothing up again; once it answers its values are masked', async ($, on) => {
+  const { files, kinds, entered, clock } = world(on, {}, { '/p/.env': '', '/p/.env.local': `B_KEY=${ANT}` }), toasts = toasted(on), row = rowOf(mock.session(on))
+  let answer = (_: string) => {}
+  const runs = pipe(on, () => new Promise<string>(go => { answer = go }))
   kinds.set('/p/.env', 'other')
   listed(on, files)
   on('session.cwd', () => ({ value: '/p' }))
+  const first = entered($, `use ${ACME} ${ANT}`)
+  await until(() => runs.length > 0)
+  await clock.advance(4_000)
   // the others of the folder are in all the same
-  expect(await entered($, `use ${ACME} ${ANT}`)).toBe(`use ${ACME} ${ph('B_KEY')}`)
-  for (const uuid of ['u1', 'u2']) await row($, 'see .env', uuid)
-  expect(runs).toEqual([['cat /p/.env', 4000]])
-  expect(toasts.filter(t => t.includes('/p/.env'))).toEqual([`redact: values not masked: can't read /p/.env (a pipe with no answer)`])
-  await entered($, 'go on')
-  isThere = true
-  expect(await entered($, `use ${ACME}`)).toBe(`use ${ph('A_KEY', 2)}`)
-  expect(runs.slice(1)).toEqual([['cat /p/.env', 500], ['cat /p/.env', 500]])
-  expect(toasts.filter(t => t.includes("can't read"))).toHaveLength(1)
+  expect(await first).toBe(`use ${ACME} ${ph('B_KEY')}`)
+  expect(await row($, 'see .env', 'u1')).toBe('see .env')
+  expect(await entered($, `and ${ACME}`)).toBe(`and ${ACME}`)
+  expect([runs, toasts.filter(t => t.includes('/p/.env'))]).toEqual([['cat /p/.env'], [`redact: values not masked: can't read /p/.env (a pipe with no answer)`]])
+  // the person allowed it a while later
+  answer(`A_KEY=${ACME}\n`)
+  await new Promise<void>(go => (globalThis as any).setTimeout(go, 20))
+  expect(await row($, `it says ${ACME}`, 'u2')).toBe(`it says ${ph('A_KEY', 2)}`)
+  expect([runs.length, toasts.filter(t => t.includes("can't read")).length]).toEqual([1, 1])
+})
+
+test('a pipe that gives an empty text, as where the person refused it, is told of and not asked again', async ($, on) => {
+  const { files, kinds, entered } = world(on, {}, { '/p/.env': '' }), toasts = toasted(on), runs = pipe(on, () => '')
+  kinds.set('/p/.env', 'other')
+  listed(on, files)
+  on('session.cwd', () => ({ value: '/p' }))
+  for (const text of ['one', 'two']) await entered($, text)
+  expect([runs, toasts]).toEqual([['cat /p/.env'], [`redact: values not masked: can't read /p/.env (a pipe with no text)`]])
 })
 
 test('calls that get to a pipe at the same time share one read of it, as two would get a part each', async ($, on) => {
   const runs = pipe(on, () => `WEB_SECRET=${GH}\n`), { kinds, run } = await monorepo($, on, { '/p/apps/web/.env': '' })
   kinds.set('/p/apps/web/.env', 'other')
   const all = await Promise.all([1, 2, 3].map(i => $.tool.call({ tool: 'Bash', command: `cat apps/web/.env # ${i}`, tool_use_id: `t${i}` } as any)))
-  expect([all.length, runs.map(r => r[0])]).toEqual([3, ['cat /p/apps/web/.env']])
+  expect([all.length, runs]).toEqual([3, ['cat /p/apps/web/.env']])
   expect(await run({ tool: 'Bash', command: 'npm test' }, `key ${GH}`)).toBe(`key ${ph('WEB_SECRET', 2)}`)
 })
 

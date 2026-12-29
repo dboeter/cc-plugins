@@ -521,15 +521,19 @@ const scenarios = {
       try { const run = await w.run(`first ${value}`, [say('done')], { ...app, next: [`second ${value}`, `third ${value}`] }); return ['the hook says', 'first', 'second', 'third'].filter(t => !run.sent(`${t} ${ph(1, 'V_HOOK')}`).length).concat(run.sent(value)) } finally { stop() }
     }))
     check('where .env is a named pipe, the hook and three prompts are masked too, 10 times out of 10', piped.flatMap((wrong, i) => wrong.length ? [`time ${i + 1}: ${wrong}`] : []))
-    const mute = world({ '.env.local': `V_HOOK=${value}\n` }), stop = mute.pipe('.env'), waits = await mute.run(`use ${value}`, [say('done')]).finally(stop)
-    check('one that gives no answer is told of, and the other env files are read all the same', waits.out.filter(d => d.subtype === 'ui_toast' && /can't read \S+\/\.env \(a pipe with no answer\)/.test(d.text)).length === 1 ? waits.sent(value) : waits.out.filter(d => d.subtype === 'ui_toast').map(d => d.text))
+    // one that never answers, and one where the person takes six seconds to allow it
+    const mute = world({ '.env.local': `V_HOOK=${value}\n` }), slow = world({ 'notes.txt': `the key is ${value}\n` }), ends = [mute.pipe('.env'), slow.pipe('.env', `V_HOOK=${value}\n`, 6)]
+    const [none, late] = await Promise.all([mute.run(`use ${value}`, [say('done')]), slow.run('go', [bash('sleep 3.5', 'wait'), bash('cat notes.txt', 'cat'), say('done')], { args: BYPASS })]).finally(() => ends.forEach(end => end()))
+    const says = run => run.out.filter(d => d.subtype === 'ui_toast' && /can't read \S+\/\.env \(a pipe with no answer\)/.test(d.text)).length === 1
+    check('one that gives no answer is told of, and the other env files are read all the same', says(none) ? none.sent(value) : ['nobody was told'])
+    check('one that answers after 6 seconds is masked from then on', !says(late) ? ['nobody was told'] : late.result('cat').trim() === `the key is ${ph(1, 'V_HOOK')}` ? late.sent(value) : [late.result('cat').slice(0, 100)])
 
     // hooks that print an env file of a subfolder, each its own, without its path
     const keys = Object.fromEntries(['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop'].map((event, i) => [event, `${String.fromCharCode(68 + i)}${i}Zx9Qw3Lm7Kp2V`]))
-    const text = event => `require("fs").readFileSync("apps/${event}/.env", "utf8")`, says = Object.fromEntries(Object.keys(keys).map(event => [event, hook(
+    const text = event => `require("fs").readFileSync("apps/${event}/.env", "utf8")`, printing = Object.fromEntries(Object.keys(keys).map(event => [event, hook(
       event === 'Stop' ? `[ -e stopped ] || node -p 'JSON.stringify({ decision: "block", reason: ${text(event)} })'; touch stopped` : event === 'PostToolUse' ? `node -p 'JSON.stringify({ hookSpecificOutput: { hookEventName: "${event}", additionalContext: ${text(event)} } })'` : `cat apps/${event}/.env`)]))
     const hooked = await Promise.all(Object.entries(keys).map(async ([event, v]) => {
-      const run = await world(Object.fromEntries(Object.entries(keys).map(([k, x]) => [`apps/${k}/.env`, `KEY_OF_${k.toUpperCase()}=${x}\n`])), { '.claude/settings.json': JSON.stringify({ hooks: { [event]: says[event] } }) }).run('go', [bash('true'), say('done')], { args: BYPASS })
+      const run = await world(Object.fromEntries(Object.entries(keys).map(([k, x]) => [`apps/${k}/.env`, `KEY_OF_${k.toUpperCase()}=${x}\n`])), { '.claude/settings.json': JSON.stringify({ hooks: { [event]: printing[event] } }) }).run('go', [bash('true'), say('done')], { args: BYPASS })
       return [...run.sent(v).length ? [`${event}: a value was sent`] : [], ...run.sent(`:?KEY_OF_${event.toUpperCase()}}`).length ? [] : [`${event}: its text is in no request`]]
     }))
     check('what a settings hook prints of an env file in a subfolder is masked, whichever hook it is', hooked.flat())

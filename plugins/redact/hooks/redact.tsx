@@ -495,9 +495,9 @@ export const migrate = (t: string) => {
 // and `calls` what tool.call knew of a call now running. `again` has the folders whose env files are to be read again after
 // "forget all". `preamble` has the shell commands of a skill that is loading, by its name. `plans` has the plan files
 // Claude Code named, each with its time and size once settled. `allowed` are the permission rules as the settings were read
-// last. `unread` are the env files the person was told do not read, `pipes` the pipes now being read, `deaf` those that gave
-// no answer yet, true for one tried since the last prompt. `start` is the folder the session started in. `withheld` is
-// why the person was last told that a row was left out.
+// last. `unread` are the env files the person was told do not read, `pipes` those that are named pipes, `deaf` the ones of
+// these that gave no answer in time. `start` is the folder the session started in. `withheld` is why the person was last told
+// that a row was left out.
 type Tab = 'session' | 'rules'
 // help and guide open Session with its help shown: the Help tab became a toggle on each tab
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
@@ -506,7 +506,7 @@ type Val = { text: string; label: string; ci: boolean; at: number }
 // The folders of the project that hold an env file, as last looked for, when to look again, and the files as last read
 type Waiting = { id: string; next: number; seen: Seen; dirs: string[] }
 type Kept = { rules: unknown[]; compiled: Pattern[]; loose: number[]; warned: Set<string>; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; before?: Promise<Held>; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; isLate: boolean; done: Promise<void> }; bang?: string; again?: string[]; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; calls: Map<string, { source?: Source; isCarrying: boolean; isFilled: boolean; at: number }>; preamble: Map<string, string>; plans: Map<string, string>; allowed?: Set<string>; unread: Set<string>; pipes: Map<string, Promise<string>>; deaf: Map<string, boolean>; isStuck?: boolean; start?: string; waiting?: Waiting; homes?: Promise<Homes>; others?: Others; withheld?: string; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; before?: Promise<Held>; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; isLate: boolean; done: Promise<void> }; bang?: string; again?: string[]; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; calls: Map<string, { source?: Source; isCarrying: boolean; isFilled: boolean; at: number }>; preamble: Map<string, string>; plans: Map<string, string>; allowed?: Set<string>; unread: Set<string>; pipes: Map<string, Pipe>; deaf: Set<string>; isStuck?: boolean; start?: string; waiting?: Waiting; homes?: Promise<Homes>; others?: Others; withheld?: string; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -1167,28 +1167,48 @@ const prune = async ($: EngineInterface) => {
 type Seen = Map<string, { sig: string; got: any }>
 // A named pipe, as the local .env files of 1Password are, holds no text: a program answers each read, may ask the person first,
 // and gives two that read at once a part each. So one is read once a session, and with `cat`, which waits for the answer where
-// $.fs.read gives an empty text. One that gives none is tried again after the next prompt, and none is waited for as long by then.
-const PIPE_WAIT_MS = 4_000
-const piped = ($: EngineInterface, k: Kept, path: string) => {
-  const now = k.pipes.get(path)
-  if (now) return now
-  const read = $.process.run(['cat', path], { timeoutMs: k.deaf.size ? 500 : PIPE_WAIT_MS }).then(r => { if (r.exitCode) throw new Error(r.stderr); return r.stdout })
-  k.pipes.set(path, read)
-  read.then(() => { k.deaf.delete(path) }, () => { k.deaf.set(path, true) }).finally(() => k.pipes.delete(path))
-  return read
+// $.fs.read gives an empty text. It is waited for 4 seconds, the first time only. It goes on for a minute, and what comes by
+// then is read at the next prompt or call, as the person can take a while to allow it.
+type Pipe = { id?: string; text?: string; done: Promise<void> }
+const PIPE_WAIT_MS = 4_000, PIPE_LATE_MS = 60_000
+const openPipe = ($: EngineInterface, k: Kept, path: string): Pipe => {
+  const child = $.process.spawn({ argv: ['cat', path] }), p: Pipe = { id: k.vault?.id, done: Promise.resolve() }
+  const all = async () => {
+    for (let got = ''; ;) {
+      const x = await child.next()
+      if (x.done) { if (x.value?.code === 0) p.text = got; return }
+      if (x.value.stream === 'stdout') got += x.value.text
+    }
+  }
+  p.done = all().catch(() => {}).then(() => {
+    if (p.text === undefined) k.pipes.delete(path)
+    else if (k.deaf.delete(path)) k.envLoad = undefined
+  })
+  $.clock.sleep(PIPE_LATE_MS).then(() => child.return(undefined as never)).catch(() => {})
+  return p
+}
+const piped = async ($: EngineInterface, k: Kept, path: string) => {
+  const now = k.pipes.get(path), p = now && (now.text === undefined || now.id === k.vault?.id) ? now : openPipe($, k, path)
+  k.pipes.set(path, p)
+  if (p.text === undefined && !k.deaf.has(path)) await Promise.race([p.done, $.clock.sleep(PIPE_WAIT_MS)])
+  if (p.text === undefined) { k.deaf.add(path); throw new Error('no answer') }
+  return p.text
 }
 const reread = async <T,>($: EngineInterface, k: Kept, seen: Seen, path: string, parse: (t: string) => T, isPipeToo = true) => {
   const st = await $.fs.stat(path).catch(() => undefined), isPipe = st?.kind === 'other'
   const sig = !st ? 'none' : isPipe ? 'pipe' : `${st.mtimeMs}:${st.size}`
   const was = seen.get(path)
-  if (was?.sig === sig || (isPipe && (!isPipeToo || k.deaf.get(path)))) return { got: (was?.got ?? parse('')) as T, changed: false }
+  if (was?.sig === sig || (isPipe && !isPipeToo && k.pipes.get(path)?.text === undefined)) return { got: (was?.got ?? parse('')) as T, changed: false }
+  const unread = (why: string) => { if (!k.unread.has(path)) { k.unread.add(path); told($, `redact: values not masked: can't read ${path} (${why})`) } }
   let held = ''
   if (st) try { held = isPipe ? await piped($, k, path) : String(await $.fs.read(path)) } catch (err) {
     // not kept as read, so the next prompt or call that gets to it tries again; the person is told once
-    if (!k.unread.has(path)) { k.unread.add(path); told($, `redact: values not masked: can't read ${path} (${isPipe ? 'a pipe with no answer' : /\bE[A-Z]{3,}\b/.exec(String((err as Error)?.message))?.[0] ?? 'it failed'})`) }
+    unread(isPipe ? 'a pipe with no answer' : /\bE[A-Z]{3,}\b/.exec(String((err as Error)?.message))?.[0] ?? 'it failed')
     return { got: (was?.got ?? parse('')) as T, changed: false }
   }
-  k.unread.delete(path)
+  // the person can have refused it
+  if (isPipe && !held.trim()) unread('a pipe with no text')
+  else k.unread.delete(path)
   const got = parse(held)
   seen.set(path, { sig, got })
   return { got, changed: true }
@@ -1506,7 +1526,6 @@ const envRead = async ($: EngineInterface, k: Kept, again = false, dir?: string)
   const { id } = await hold($, k)
   if (k.envLoad?.id !== id || (again && k.envLoad.isDone)) {
     const started = { id, isDone: false, isLate: false, done: Promise.resolve() }
-    for (const path of k.deaf.keys()) k.deaf.set(path, false)
     started.done = seedHere($, k, dir).then(() => { started.isDone = true; started.isLate = false })
     k.envLoad = started
   }
@@ -1665,7 +1684,7 @@ export const register: Register = (on, options) => {
   const fromSettings = compile(settings.flatMap(line => lineFault(line) ? [] : [read(line)]), 'pattern from settings')
   const skipped = settings.flatMap((src, i) => lineFault(src) ? [`#${i + 1}`] : [])
   // note: the pane's answer to its last add, remove or forget
-  const kept: Kept = { rules: [], compiled: [], loose: [], warned: new Set(), note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), reach: new Map(), recorded: new Set(), tasks: new Map(), calls: new Map(), preamble: new Map(), plans: new Map(), unread: new Set(), pipes: new Map(), deaf: new Map(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
+  const kept: Kept = { rules: [], compiled: [], loose: [], warned: new Set(), note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), reach: new Map(), recorded: new Set(), tasks: new Map(), calls: new Map(), preamble: new Map(), plans: new Map(), unread: new Set(), pipes: new Map(), deaf: new Set(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
   // The tamper guard is off while redact is being developed (it refuses the work on its own
   // files); the tests turn it on with this undeclared option. Default it back to on before release.
   const guarded = options.guard === true
