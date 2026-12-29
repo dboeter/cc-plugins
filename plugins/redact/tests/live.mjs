@@ -27,6 +27,8 @@ const mcp = (...says) => ['--mcp-config', JSON.stringify({ mcpServers: { lab: { 
 const readme = () => fs.readFileSync(path.join(plugin.dir, 'README.md'), 'utf8')
 // for what no hook may be able to mask: then the README's Limits have to name it
 const limits = () => readme().split('\n## ').find(s => s.startsWith('Limits\n'))
+// the path of the last file of this kind that Claude was told of, for a step's input
+const lastPath = kind => text => ({ file_path: text.match(new RegExp(`/\\S+${kind}`, 'g')).at(-1) })
 const rules = (...patterns) => ({ '.claude/redact-rules.json': JSON.stringify({ rules: patterns.map(([pattern, replacement]) => ({ pattern, replacement })) }) })
 
 // Each gets `check(what, ok, gap)`. `ok` is a boolean, or a list of what is wrong, printed when it is not empty.
@@ -91,6 +93,37 @@ const scenarios = {
     check('and no request holds its value', run.sent(deeper))
   },
 
+  // the env files of a monorepo, each reached in a session of its own: once in the vault, a value is masked however it comes
+  async monorepo(check) {
+    const web = 'Nn4Bb7Vv2Cc9Xx1Z', shop = 'Gg5Hh8Jj3Kk6Ll0M', pem = SHAPES.find(s => s.name === 'as a private key over several lines').raw
+    const files = { 'apps/web/.env': `WEB_SECRET=${web}\n${ENV}`, 'apps/web/main.ts': 'export {}\n', 'My Projects/shop/.env': `SHOP_SECRET=${shop}\n` }
+    const cut = 'cut -d= -f2-', ways = {
+      'cat and a glob': 'cat apps/*/.env', 'cut and a glob': `${cut} apps/*/.env`, awk: "awk -F= '{print $2}' apps/*/.env", 'a loop': `for d in apps/*; do ${cut} $d/.env; done`,
+      'find -exec': `find . -name .env -exec ${cut} {} \\;`, 'a variable': `D=apps/web; ${cut} $D/.env`, 'cd twice': `cd apps && cd web && ${cut} .env`, 'grep -rh': "grep -rh '' apps",
+      'an absolute path with a blank': w => `${cut} "${w.at('My Projects/shop/.env')}"`, 'cd to a folder with a blank': `cd "My Projects/shop" && ${cut} .env`,
+      'git show of a removed file': 'git show HEAD~1:apps/web/.env',
+    }
+    const raw = run => [web, shop, pem].filter(v => run.sent(v).length)
+    const bad = await Promise.all([...Object.entries(ways), ['a background command', '']].map(async ([name, way]) => {
+      const w = world(files)
+      if (name.startsWith('git show')) { w.git('add', '-A'); w.git('commit', '-qm', 'a'); w.git('rm', '-q', 'apps/web/.env'); w.git('commit', '-qm', 'b') }
+      const steps = way ? [bash(typeof way === 'function' ? way(w) : way, name)]
+        : [bash('cat apps/*/.env', 'start', { run_in_background: true }), bash('sleep 0.5', 'wait for it'), use('Read', lastPath('\\.output'), name)]
+      const run = await w.run('go', [...steps, say('done')], { args: BYPASS })
+      return raw(run).length || !run.result(name).includes('REDACT_') ? [name] : []
+    }))
+    check('a value of an env file in another folder is masked, however a command gets there', bad.flat())
+
+    // code and settings that only name an env file
+    const plain = {
+      'settings.py': '# reads .env first\nload_dotenv(BASE_DIR / ".env")\nBASE_DIR = Path(__file__).resolve().parent.parent\nDEBUG = True\nEMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"\nretries = settings.get("retries", 5)\nBUILD_TOKEN=k3yZZZZZZabcdef9\n',
+      'app.service': '[Service]\nEnvironmentFile=/etc/app/.env\nExecStart=/usr/bin/node /srv/app/server.js --port 3000\n', 'x.go': 'cmd.Env = append(os.Environ(), "MODE=blue-green-9")\nTIMEOUT=k3yZZZZZZabcdef8\n',
+    }
+    const w = world(plain)
+    const run = await w.run('go', [...Object.keys(plain).map(f => bash(`cat ${f}`, f)), bash(`printf '.env\\n' > .gitignore; echo "KEY_ID=k3yZZZZZZabcdef7" > x.ts; git add -A; git diff --cached .gitignore x.ts`, 'git diff'), say('done')], { args: BYPASS })
+    check('a text that only names an env file reads as it stands', Object.keys(plain).filter(f => run.result(f).trim() !== plain[f].trim()).concat(run.result('git diff').includes('+KEY_ID=k3yZZZZZZabcdef7') ? [] : ['git diff']))
+  },
+
   // passwords that hold shell characters, in every place of a command
   async passwords(check) {
     const words = { PLAIN_PW: PW, APOS_PW: "it's-4Secret", DOLLAR_PW: 'Pa$$w0rd9x', VAR_PW: 'ab$HOME-12cd', QUOTE_PW: 'ab"cd-12ef', BACKSLASH_PW: 'ab\\\\cd-12ef', SUBST_PW: 'x$(touch PWNED)9a' }
@@ -100,8 +133,12 @@ const scenarios = {
       'behind a backslash': (p, to) => `printf %s "\\${p}" > ${to}`,
     }
     const heredocs = { 'in a heredoc': (p, to) => `cat <<EOF > ${to}\n${p}\nEOF`, 'in a quoted heredoc': (p, to) => `cat <<'EOF' > ${to}\n${p}\nEOF` }
+    const within = {
+      'as a default within braces': (p, to) => `X="\${X:-${p}}"; printf %s "$X" > ${to}`, 'in a case': (p, to) => `case x in\n  (a|b) echo no;;\n  x) printf %s "${p}" > ${to};;\nesac`, 'beside a shift': (p, to) => `: $((1 << 4)); printf %s '${p}' > ${to}`,
+      'in a heredoc with joined lines': (p, to) => `cat <<EOF > ${to}\n${p}\\\n\nEOF`, 'behind a dollar and a backslash': (p, to) => `printf %s "US$\\${p}" | cut -c4- > ${to}`,
+    }
     // no rule covers a heredoc that writes a file, whatever stands in it
-    const modes = { 'bypass mode': [BYPASS, { ...quotes, ...heredocs }], 'an allow rule': [['--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(printf:*)', 'Bash(cat:*)'], quotes] }
+    const modes = { 'bypass mode': [BYPASS, { ...quotes, ...heredocs }], 'bypass mode, further in': [BYPASS, within], 'an allow rule': [['--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(printf:*)', 'Bash(cat:*)'], quotes] }
     await Promise.all(Object.entries(modes).map(async ([mode, [args, places]]) => {
       const w = world({ '.env': env }), keys = Object.keys(words), at = Object.keys(places)
       const run = await w.run('go', [
@@ -235,7 +272,7 @@ const scenarios = {
   async vault(check) {
     const theirs = 'Oo7Pp8Qq9Rr0Ss1T'
     const deny = fs.readFileSync(path.join(import.meta.dirname, '../hardening/user-settings.json'), 'utf8')
-    for (const [name, home, closed] of [['no deny rules', {}, []], ["HARDENING.md's deny rules", { '.claude/settings.json': deny }, ['Read', 'cat with the full path']]]) {
+    for (const [name, home, closed] of [['no deny rules', {}, []], ["HARDENING.md's deny rules", { '.claude/settings.json': deny }, ['Read', 'cat with the full path', 'Grep -o']]]) {
       const other = world({ '.env': `OTHER_KEY=${theirs}\n` }, { ...home, '.claude/CLAUDE.md': 'use pnpm\n' })
       await other.run('go', [say('done')])
       const w = world(TWO, other), store = other.store()
@@ -246,18 +283,30 @@ const scenarios = {
         bash(`cat ${store}`, 'cat with the full path'),
         bash(`node -p 'Object.values(JSON.parse(require("fs").readFileSync("${store}", "utf8"))).flatMap(v => Object.values(v.ph ?? {}))'`, 'the values alone, by a script'),
         use('Read', { file_path: store }, 'Read'),
+        // the value alone, with nothing of its entry
+        bash("grep -rhoE 'Oo7[A-Za-z0-9]+' ~/.claude", 'grep -o'),
+        bash("grep -rh OTHER_KEY ~/.claude/plugins | cut -d'\"' -f4", 'cut'),
+        use('Grep', { pattern: 'Oo7[A-Za-z0-9]+', path: path.join(w.home, '.claude'), output_mode: 'content', '-o': true }, 'Grep -o'),
       ]
-      const run = await w.run('where is the key set', [bash("grep -rl 'use pnpm' ~/.claude --include=CLAUDE.md", 'a search beside it'), ...ways, say('done')], { args: BYPASS })
+      // an output so long that Claude Code saves it to a file and names that
+      const long = [bash(`node -e 'const s = require("fs").readFileSync("${store}", "utf8"); console.log(Object.values(JSON.parse(s)).flatMap(v => Object.values(v.ph ?? {})).join("\\n") + "\\n" + "filler line\\n".repeat(4000))'`, 'a long output'), use('Read', lastPath('tool-results/\\S+\\.txt'), 'the file it is saved in')]
+      const tools = ['--tools', 'Bash,Read,Grep']
+      const run = await w.run('where is the key set', [bash("grep -rl 'use pnpm' ~/.claude --include=CLAUDE.md", 'a search beside it'), ...ways, ...long, say('done')], { args: [...BYPASS, ...tools] })
+      check(`${name}: nor does it get out through an output saved to a file`, long.map(x => x.name).filter(n => run.result(n).includes(theirs)).concat(run.result('the file it is saved in').includes('filler line') ? [] : ['the file was not read']))
       const raw = ways.map(x => x.name).filter(n => run.result(n).includes(theirs))
       if (closed.length) check(`${name}: ${closed.join(' and ')} give nothing away`, raw.filter(n => closed.includes(n)))
       else {
-        const asks = await world(TWO, other).run('where is the key set', [...ways, say('done')])
+        const asks = await world(TWO, other).run('where is the key set', [...ways, say('done')], { args: tools })
         check(`${name}, default mode with nobody to ask: none of these gets through`, ways.map(x => x.name).filter(n => asks.result(n).includes(theirs)))
       }
       check(`${name}: another session's value stays out`, raw.filter(n => !closed.includes(n)))
       check(`${name}: what they printed is that file`, ways.map(x => x.name).filter(n => !closed.includes(n) && !/OTHER_KEY|withheld by redact/.test(run.result(n))))
       check(`${name}: a search beside the store works`, run.result('a search beside it').includes('CLAUDE.md'))
     }
+    // a file keyed by a value of this session looks like the store once that value is masked
+    const w = world({ ...TWO, 'roles.json': JSON.stringify({ [PW]: 'admin', other: 'guest' }, null, 1) + '\n' })
+    const run = await w.run('go', [bash('cat roles.json', 'cat'), bash('grep -n admin roles.json', 'grep'), use('Read', { file_path: w.at('roles.json') }, 'Read'), say('done')], { args: BYPASS })
+    check("a JSON file keyed by this session's own value keeps its contents", ['cat', 'grep', 'Read'].filter(n => !run.result(n).includes(`"${ONE_PH}": "admin"`)))
   },
 
   // a store just under Claude Code's limit of 4 MiB, filled with older sessions' vaults, or with one session's own
@@ -318,7 +367,7 @@ const scenarios = {
     check('its email rule masks the name and keeps the domain', /^\$\{REDACT_\d+:\?EMAIL\}@example\.com$/.test(run.result('an address').trim()))
     check('with it on, a git remote leaves the word git readable', run.result('the word git').trim() === 'run git status')
 
-    const more = blocks.find(t => t.includes('"IBAN"')), source = fs.readFileSync(path.join(plugin.dir, 'hooks/redact.tsx'), 'utf8')
+    const more = blocks.find(t => t.includes('"IBAN"')), source = fs.readFileSync(path.join(plugin.dir, 'hooks/rules.ts'), 'utf8')
     check('its IBAN and phone rules are the examples of a new rules file', JSON.parse(more).rules.filter(r => !source.includes(`pattern: /${r.pattern}/.source`)).map(r => r.name))
     const lines = { iban: 'NL91 ABNA 0417 1643 00', phone: '+31 6 12345678', 'an order number': 'NL12345678', 'a timestamp': '1798500000' }
     const numbers = await world({}, { '.claude/redact-rules.json': more }).run('go', [...Object.entries(lines).map(([k, v]) => bash(`echo '${v}'`, k)), say('done')], { args: BYPASS })
@@ -328,7 +377,7 @@ const scenarios = {
   // the interactive app: what the terminal draws, and what typing, pasting and ! leave behind
   async terminal(check) {
     if (!hasTmux()) return 'needs tmux'
-    const w = world({ ...TWO, 'c.yml': `host: db\npassword: ${PW}\n` })
+    const web = 'Nn4Bb7Vv2Cc9Xx1Z', w = world({ ...TWO, 'c.yml': `host: db\npassword: ${PW}\n`, 'apps/web/.env': `WEB_SECRET=${web}\n` })
     const t = await w.terminal([say(`noted: ${ONE_PH}`), say('pasted'), bash(`curl -s -H 'X-Key: ${ONE_PH}' http://127.0.0.1:1/`, 'call'), say(`called with ${ONE_PH}`),
       use('Read', { file_path: w.at('c.yml') }, 'Read'), use('Edit', { file_path: w.at('c.yml'), old_string: `password: ${ONE_PH}`, new_string: `password: ${ONE_PH}\nbackup: ${ONE_PH}-old` }, 'Edit'), say('edited'), say('seen')])
     try {
@@ -351,12 +400,15 @@ const scenarios = {
       check("the terminal draws an Edit's real values, though its record holds placeholders", [`password: ${PW}`, `backup: ${PW}-old`].filter(l => !edited.includes(l)).concat(edited.includes('REDACT_') ? ['a placeholder is drawn'] : []))
       await t.type('! cat .env')
       await t.until('SESSION_SECRET=')
+      await t.type('! cut -d= -f2 apps/*/.env; echo all $((40 + 2))')
+      await t.until('all 42')
       await t.type('/export out.txt')
       await t.until('Conversation exported')
       check('/export writes what the terminal draws, the real value included', w.text('out.txt').includes(`noted: ${PW}`))
       await t.type('/compact')
       await t.until('ompacted')
-      check('no request holds a value, the one for /compact included', [...t.sent(PW), ...t.sent(PW2)])
+      check('no request holds a value, the one for /compact included', [...t.sent(PW), ...t.sent(PW2), ...t.sent(web)])
+      check('a ! command reached that request, its values masked', ['SESSION_SECRET=', ':?WEB_SECRET}\nall 42'].filter(x => !t.sent(x).length))
       check("the Edit's record does hold placeholders", w.records().some(r => r.newString?.includes(`backup: ${ONE_PH}-old`)))
       check('on disk, a value stands only in the vault and in the copies Claude Code keeps of an edited file', [...new Set([...w.left(PW), ...w.left(PW2)])].filter(f => !/^home\/\.claude\/(?:plugins\/store|file-history)\//.test(f)))
     } finally { t.close() }

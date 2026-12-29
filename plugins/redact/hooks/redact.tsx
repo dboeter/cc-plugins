@@ -1038,7 +1038,8 @@ const envTouched = async ($: EngineInterface, k: Kept, { said, command = '', pri
     const cwd = await $.session.cwd(), home = await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'
     const isAbsolute = (p: string) => /^(?:[\\/]|[A-Za-z]:)/.test(p)
     const join = (a: string, b: string) => { const p = b.replace(/^~(?=[\\/]|$)/, home); return (isAbsolute(p) ? p : `${a.replace(/[\\/]+$/, '')}/${p}`).replace(/[\\/]\.(?=[\\/]|$)/g, '') || '/' }
-    const { moves, words } = foldersIn(command), bases = [...new Set([cwd, ...moves.map(m => join(cwd, m))])]
+    // one move can start where the last one went, or, in brackets of its own, from the first folder again
+    const { moves, words } = foldersIn(command), bases = [...new Set([cwd, ...moves.map(m => join(cwd, m)), ...moves.map((_, i) => moves.slice(0, i + 1).reduce(join, cwd))])]
     const parent = (p: string) => p.replace(/[\\/][^\\/]*$/, '') || '/'
     // a name that can be code too is a file's only where one is there
     const isThere = async (p: string) => isDotted(p) || (await Promise.all(bases.map(b => $.fs.exists(join(b, p)).catch(() => false)))).some(Boolean)

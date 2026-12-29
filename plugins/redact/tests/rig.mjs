@@ -17,7 +17,8 @@ export const claudeVersion = () => execFileSync('claude', ['--version'], { encod
 
 // built, so no file here holds a placeholder that redact would fill in
 export const ph = (n, label) => '${REDACT_' + n + ':?' + label + '}'
-// a turn of the stand-in: a tool call, whose result `run.result(name)` finds again, or text
+// a turn of the stand-in: a tool call, whose result `run.result(name)` finds again, or text; an input can be a function of
+// all that Claude reads by then
 export const use = (tool, input, name) => ({ tool, input, name })
 export const bash = (command, name = command, more = {}) => use('Bash', { command, description: name, ...more }, name)
 export const say = text => ({ text })
@@ -52,7 +53,8 @@ const standIn = (steps, sub, answerOwn = () => 'ok') => new Promise(ready => {
     const s = own ? say(answerOwn(b) ?? 'ok') : script[Math.min(turns - first[who], script.length - 1)]
     const id = `toolu_${randomUUID().slice(0, 8)}`
     if (s.tool) ids.set(s.name, id)
-    const block = s.tool ? { type: 'tool_use', id, name: s.tool, input: s.input } : { type: 'text', text: s.text }
+    const input = typeof s.input === 'function' ? s.input([...strings(b.messages)].map(([, t]) => t).join('\n')) : s.input
+    const block = s.tool ? { type: 'tool_use', id, name: s.tool, input } : { type: 'text', text: s.text }
     const usage = { input_tokens: 1000, output_tokens: 20, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
     const stop = { stop_reason: s.tool ? 'tool_use' : 'end_turn', stop_sequence: null }
     const message = { id: `msg_${requests.length}`, type: 'message', role: 'assistant', model: b.model, content: [], stop_reason: null, stop_sequence: null, usage }
@@ -61,7 +63,7 @@ const standIn = (steps, sub, answerOwn = () => 'ok') => new Promise(ready => {
     const send = (type, d) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...d })}\n\n`)
     send('message_start', { message })
     send('content_block_start', { index: 0, content_block: s.tool ? { ...block, input: {} } : { type: 'text', text: '' } })
-    send('content_block_delta', { index: 0, delta: s.tool ? { type: 'input_json_delta', partial_json: JSON.stringify(s.input) } : { type: 'text_delta', text: s.text } })
+    send('content_block_delta', { index: 0, delta: s.tool ? { type: 'input_json_delta', partial_json: JSON.stringify(input) } : { type: 'text_delta', text: s.text } })
     send('content_block_stop', { index: 0 })
     send('message_delta', { delta: stop, usage })
     send('message_stop', {})
