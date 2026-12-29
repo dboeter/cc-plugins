@@ -487,6 +487,7 @@ export const migrate = (t: string) => {
 // its saves wait in; whether the terminal draws placeholders (`raw`), the settings patterns that
 // did not compile and how many did (`extra`), and the status line last set. These helpers sit at
 // the top of the file because the engine only follows `$` into such functions.
+// `before` is the vault of the session before it in this process.
 // `loose` has the places of the rules that are on and can miss a match, `warned` the patterns the person was told that of.
 // `rewritten` and `asked` name the shell calls now running whose command redact changed, and those a permission rule asks
 // about with their values in them; `reach` says how near a call came to the store, until its row is kept, `recorded` names
@@ -727,6 +728,7 @@ const hold = async ($: EngineInterface, k: Kept) => {
     k.withheld = undefined
     k.peek?.timer.cancel(); k.peek = undefined
     const held = load($, id)
+    k.before = k.vault?.held
     k.vault = { id, held }
     held.catch(() => { if (k.vault?.held === held) k.vault = undefined })
   }
@@ -743,6 +745,14 @@ const meet = async ($: EngineInterface, k: Kept, s: string) => {
     const key = keys.find(x => stampOf(x.slice(VAULT.length)) === of), v: any = key === undefined ? undefined : await $.store.get(key)
     for (const [p, n, by, label] of all) { const value = by === of ? v?.ph?.[token(n!, label!)] : undefined; if (typeof value === 'string') (h.met ??= new Map()).set(p, value) }
   }
+}
+// Puts the values in a text that only the session before knows in this one's vault, as Claude Code can open a session with what
+// was written in the last.
+const inherit = async ($: EngineInterface, k: Kept, s: string) => {
+  const h = await hold($, k), before = await k.before?.catch(() => undefined)
+  if (!before) return
+  const trial = trialOf(before)
+  for (const p of mask(s, trial, []).match(PLAIN_PH) ?? []) { const value = s.includes(p) ? undefined : trial.v.ph[p]; if (value !== undefined) mint(h, value, labelOf(p), 'another session') }
 }
 // whether the terminal of this machine is all that draws the session
 const isTerminalOnly = async ($: EngineInterface) => { const s = await $.session.surfaces().catch(() => []); return s.length === 1 && s[0] === 'terminal' }
@@ -1573,12 +1583,11 @@ const isPlan = async ($: EngineInterface, k: Kept, path: unknown) => {
   const { vars, config } = await homes($, k), cwd = join(await $.session.cwd().catch(() => '/'), '.')
   return readings(path, vars).some(p => k.plans.has(join(cwd, p)) || config.some(c => join(cwd, p).startsWith(`${c}/plans/`)))
 }
-// The plan's file as Claude Code names it in what it says of plan mode: `… create your plan at PATH`, `plan file (PATH)`.
-const PLAN_AT = /\bplan file\b[^\n]{0,120}?(?:\bat:? |\()((?:\/|[A-Za-z]:[\\/])[^\n]{1,400}?\.md)(?![\w-])/i
 // Puts what redact masks in a plan's file as its placeholder there, before Claude Code copies that file into a request:
 // Claude's own Write and Edit do so already (tool.call), a shell command or the person may have put the value itself in it.
-// A failure is logged, never thrown, as a row waits for it.
-const settlePlans = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[]) => {
+// `isExit`: plan mode has ended by now, and Claude Code sends the plan as the person edits it in that dialog by itself, to
+// name the session. A failure is logged, never thrown, as a row waits for it.
+const settlePlans = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], isExit = false) => {
   for (const [at, was] of k.plans) try {
     const st = await $.fs.stat(at).catch(() => undefined), sig = st ? `${st.mtimeMs}:${st.size}` : ''
     if (sig === was) continue
@@ -1589,7 +1598,7 @@ const settlePlans = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[
     await done()
     await $.fs.write(at, safe)
     k.plans.set(at, '')
-    told($, 'redact: put placeholders in the plan for the values in it, as Claude Code sends that file to Claude')
+    told($, isExit ? 'redact: Claude Code may have sent Claude a value you put in the plan. The file holds its placeholder now' : 'redact: put placeholders in the plan for the values in it, as Claude Code sends that file to Claude')
   } catch (err) { $.ui.log(`redact: a plan's file not read or written: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
 }
 
@@ -1799,8 +1808,8 @@ export const register: Register = (on, options) => {
     if (typeof r.text !== 'string') return r
     // an @apps/web/.env, lines of one selected in an editor, or an output saved with values of another session in it
     const { source, printed } = rowSource(kept, r.text)
-    // plan mode's own words name the plan's file
-    const plan = e.type.startsWith('plan') ? PLAN_AT.exec(r.text)?.[1] : undefined
+    // what Claude Code says of plan mode names the plan's file
+    const plan = (e.detail as { planFilePath?: string } | undefined)?.planFilePath
     if (plan) { note(kept.plans, join('/', plan), ''); await settlePlans($, kept, fromSettings) }
     await envTouched($, kept, source, printed)
     if (/^(?:async_)?hook_/.test(e.type)) await envShown($, kept, r.text, true)
@@ -1844,7 +1853,9 @@ export const register: Register = (on, options) => {
       if (printed !== undefined) { reach = await reached($, kept, source, printed); isRaw = e.door === 'command' || e.door === 'queue' }
     }
     // the next answer can be the one that carries the plan
-    if (kept.plans.size && (e.door === 'tool-result' || e.door === 'prompt')) await settlePlans($, kept, fromSettings)
+    if (kept.plans.size && (e.door === 'tool-result' || e.door === 'prompt')) await settlePlans($, kept, fromSettings, e.origin.kind === 'tool' && e.origin.tool === 'ExitPlanMode')
+    // a plan accepted with "clear context" opens the next session, as the person edited it last
+    if (e.origin.kind === 'auto-continuation') await inherit($, kept, all)
     const { h, m, done } = await masker($, kept, fromSettings, all)
     // what an agent or the model wrote holds no value it never saw
     const isTheirs = e.door === 'compaction' || (e.origin.kind === 'tool' && BY_AGENT.test(e.origin.tool)) || (e.door === 'delivery' && !reach)

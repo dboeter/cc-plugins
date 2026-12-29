@@ -174,8 +174,8 @@ export function world(files = {}, home = {}) {
       return { ...api, out, id: end.session_id, debug: fs.readFileSync(debug, 'utf8') }
     },
 
-    // The interactive app in tmux, typed into and read off the screen.
-    async terminal(steps, { mode = 'default' } = {}) {
+    // The interactive app in tmux, typed into and read off the screen. `editor`: the shell script it opens for ctrl+g.
+    async terminal(steps, { mode = 'default', editor = '' } = {}) {
       await take()
       const api = await standIn(steps, [])
       put(own, { '.claude.json': JSON.stringify({
@@ -183,7 +183,9 @@ export function world(files = {}, home = {}) {
         projects: { [proj]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
       }) })
       const tmux = (...args) => execFileSync('tmux', ['-S', path.join(dir, 'tmux'), '-f', '/dev/null', ...args], { encoding: 'utf8', stdio: 'pipe' })
-      const env = Object.entries(envOf(api.url, {})).map(([k, v]) => `${k}=${v}`)
+      const edit = path.join(dir, 'editor.sh')
+      fs.writeFileSync(edit, `#!/bin/sh\n${editor}\n`, { mode: 0o755 })
+      const env = Object.entries(envOf(api.url, { EDITOR: edit })).map(([k, v]) => `${k}=${v}`)
       // the default mode asks the person, where auto mode would ask a model
       tmux('new-session', '-d', '-x', '150', '-y', '60', '-c', proj, 'env', '-i', ...env, 'claude', '--plugin-dir', plugin.dir, '--permission-mode', mode)
       const t = {

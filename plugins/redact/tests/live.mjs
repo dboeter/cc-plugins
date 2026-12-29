@@ -134,23 +134,52 @@ const scenarios = {
     const later = await w.run('carry it out', [use('Read', { file_path: w.at('COPY.md') }, 'Read'), use('Write', t => ({ file_path: w.at('copied.txt'), content: set(t) }), 'Write'), say('done')], { args: BYPASS })
     check('a copy of a plan in the project can be edited and carried out', fs.readFileSync(w.at('PLAN.md'), 'utf8').includes(`set K to ${PW}\n`) && w.text('copied.txt') === PW ? [...own.sent(PW), ...later.sent(PW)] : [own.result('Edit').slice(0, 120), `${w.text('copied.txt')}`])
 
-    // "clear context" in the terminal: a new session, whose first prompt is the plan
     if (!hasTmux()) return
+    // a value that the person types into the plan from the dialog that asks to approve it, in the terminal
+    const web = 'Nn4Bb7Vv2Cc9Xx1Z', editor = `echo "use ${web}" >> "$1"`, folder = { 'apps/web/.env': `WEB_SECRET=${web}\n` }
+    const inTurn = t => t.requests.flatMap((b, i) => b.tools?.some(x => x.name === 'Bash') && JSON.stringify(b).includes(web) ? [`request ${i + 1}`] : []), naming = t => t.requests.filter(b => !b.tools?.length && JSON.stringify(b).includes(web)).length
+    const planOf = w => { const dir = path.join(w.home, '.claude/plans'); return fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), 'utf8') }
+    const edited = async () => {
+      const w = world({ ...TWO, ...folder }), t = await w.terminal([bash('cat apps/web/.env', 'cat'), use('Write', all => ({ file_path: planned(all), content: '# Plan\ndo it\n' }), 'Write'), use('ExitPlanMode', {}, 'Exit'), say('all done now')], { mode: 'plan', editor })
+      try {
+        await t.until('plan mode')
+        await t.type('make a plan')
+        await t.until('Would you like to proceed?')
+        await t.press('C-g')
+        await t.until(`use ${web}`)
+        await t.press('1')
+        await t.until('may have sent')
+        await t.until('all done now')
+        return { t, file: planOf(w) }
+      } finally { t.close() }
+    }
+    // "clear context": a new session, whose first prompt is the plan
     const ruled = 'acme_Tt5Uu6Vv7Ww8', mine = 'acme_Xx9Yy8Zz7Aa6', isNew = t => t.includes('Implement the following plan')
-    const c = world({ 'a.txt': `key: ${ruled}\n`, 'b.txt': `key: ${mine}\n` }, { '.claude/settings.json': JSON.stringify({ showClearContextOnPlanAccept: true }), ...rules(['acme_\\w+', 'ACME']) })
-    const t = await c.terminal([
-      use('Read', all => ({ file_path: c.at(isNew(all) ? 'b.txt' : 'a.txt') }), 'Read'),
-      use('Write', all => isNew(all) ? { file_path: c.at('out.txt'), content: `${/set it to (\$\{[^}]+\})/.exec(all)?.[1]} ${/key: (\$\{[^}]+\})/.exec(all)?.[1]}` } : { file_path: planned(all), content: `# Plan\nset it to ${ph(1, 'ACME')}\n` }, 'Write'),
-      use('ExitPlanMode', {}, 'Exit'), say('done'),
-    ], { mode: 'plan' })
-    try {
-      await t.until('plan mode')
-      await t.type('make a plan')
-      await t.until('clear context')
-      await t.press('1')
-      for (let i = 0; i < 75 && !c.text('out.txt'); i++) await new Promise(r => setTimeout(r, 200))
-    } finally { t.close() }
-    check('a plan accepted with "clear context" gives the new session its values', c.text('out.txt') === `${ruled} ${mine}` ? [...t.sent(ruled), ...t.sent(mine)] : [`${c.text('out.txt')}`])
+    const cleared = async () => {
+      const w = world({ ...folder, 'a.txt': `key: ${ruled}\n`, 'b.txt': `key: ${mine}\n` }, { '.claude/settings.json': JSON.stringify({ showClearContextOnPlanAccept: true }), ...rules(['acme_\\w+', 'ACME']) })
+      const t = await w.terminal([
+        use('Read', all => ({ file_path: w.at(isNew(all) ? 'b.txt' : 'a.txt') }), 'Read'),
+        use('Read', all => ({ file_path: w.at(isNew(all) ? 'a.txt' : 'apps/web/.env') }), 'Read a second'),
+        use('Write', all => isNew(all) ? { file_path: w.at('out.txt'), content: `${/set it to (\$\{[^}]+\})/.exec(all)?.[1]} ${/key: (\$\{[^}]+\})/.exec(all)?.[1]}` } : { file_path: planned(all), content: `# Plan\nset it to ${ph(1, 'ACME')}\n` }, 'Write'),
+        use('ExitPlanMode', {}, 'Exit'), say('done'),
+      ], { mode: 'plan', editor })
+      try {
+        await t.until('plan mode')
+        await t.type('make a plan')
+        await t.until('clear context')
+        await t.press('C-g')
+        await t.until(`use ${web}`)
+        await t.press('1')
+        for (let i = 0; i < 75 && !w.text('out.txt'); i++) await new Promise(r => setTimeout(r, 200))
+        return { t, file: planOf(w), out: w.text('out.txt') }
+      } finally { t.close() }
+    }
+    const [e, c] = await Promise.all([edited(), cleared()])
+    check('a value typed into the plan from the dialog that asks to approve it goes out in no request of the session', e.t.sent('do it').length > 2 ? inTurn(e.t) : ['the plan is in no request'])
+    check('nor, with "clear context", in one of the session that carries it out', c.t.sent('Implement the following plan').length ? inTurn(c.t) : ['no session began with the plan'])
+    check("the request that names the session holds it, and the README's Limits say so", !naming(e.t) && !naming(c.t) || /ctrl\+g/.test(limits()))
+    check('the file holds its placeholder after that', [e.file, c.file].filter(x => x.includes(web) || !x.includes(':?WEB_SECRET}')))
+    check('a plan accepted with "clear context" gives the new session its values', c.out === `${ruled} ${mine}` ? [...c.t.sent(ruled), ...c.t.sent(mine)] : [`${c.out}`])
   },
 
   // the values of an env file, printed the ways logs and tools print them
@@ -663,8 +692,9 @@ const scenarios = {
   async terminal(check) {
     if (!hasTmux()) return 'needs tmux'
     const web = 'Nn4Bb7Vv2Cc9Xx1Z', w = world({ ...TWO, 'c.yml': `host: db\npassword: ${PW}\n`, 'apps/web/.env': `WEB_SECRET=${web}\n` })
+    const ask = { questions: [{ question: `Rotate ${ONE_PH} now?`, header: 'Rotate', multiSelect: false, options: [{ label: 'Yes', description: `retire ${ONE_PH}` }, { label: 'No', description: 'later' }] }] }
     const t = await w.terminal([say(`noted: ${ONE_PH}`), say('pasted'), bash(`curl -s -H 'X-Key: ${ONE_PH}' http://127.0.0.1:1/`, 'call'), say(`called with ${ONE_PH}`),
-      use('Read', { file_path: w.at('c.yml') }, 'Read'), use('Edit', { file_path: w.at('c.yml'), old_string: `password: ${ONE_PH}`, new_string: `password: ${ONE_PH}\nbackup: ${ONE_PH}-old` }, 'Edit'), say('edited'), say('seen')])
+      use('Read', { file_path: w.at('c.yml') }, 'Read'), use('Edit', { file_path: w.at('c.yml'), old_string: `password: ${ONE_PH}`, new_string: `password: ${ONE_PH}\nbackup: ${ONE_PH}-old` }, 'Edit'), say('edited'), use('AskUserQuestion', ask, 'ask'), say('answered'), say('seen')])
     try {
       await t.until('● redact')
       await t.type(`log in with ${PW} please`)
@@ -683,7 +713,12 @@ const scenarios = {
       await t.press('1')
       const edited = (await t.until('edited')).split('edit it').at(-1)
       check("the terminal draws an Edit's real values, though its record holds placeholders", [`password: ${PW}`, `backup: ${PW}-old`].filter(l => !edited.includes(l)).concat(edited.includes('REDACT_') ? ['a placeholder is drawn'] : []))
-      await t.type('! cat .env')
+      await t.type('ask me')
+      check('the terminal draws a question with its real value', (await t.until('Rotate')).includes(PW) ? [] : ['it draws a placeholder'])
+      await t.press('1')
+      await t.until('answered')
+      check('and the answer to it arrives', /Yes/.test(t.result('ask')) ? [] : [t.result('ask').slice(0, 160)])
+      await t.type(`! cat .env # ${PW2}`)
       await t.until('SESSION_SECRET=')
       await t.type('! cut -d= -f2 apps/*/.env; echo all $((40 + 2))')
       await t.until('all 42')
@@ -695,7 +730,9 @@ const scenarios = {
       check('no request holds a value, the one for /compact included', [...t.sent(PW), ...t.sent(PW2), ...t.sent(web)])
       check('a ! command reached that request, its values masked', ['SESSION_SECRET=', ':?WEB_SECRET}\nall 42'].filter(x => !t.sent(x).length))
       check("the Edit's record does hold placeholders", w.records().some(r => r.newString?.includes(`backup: ${ONE_PH}-old`)))
-      check('on disk, a value stands only in the vault and in the copies Claude Code keeps of an edited file', [...new Set([...w.left(PW), ...w.left(PW2)])].filter(f => !/^home\/\.claude\/(?:plugins\/store|file-history)\//.test(f)))
+      const left = [...new Set([...w.left(PW), ...w.left(PW2)])], typed = 'home/.claude/history.jsonl'
+      check('on disk, a value stands only in the vault and in the copies Claude Code keeps of an edited file', left.filter(f => f !== typed && !/^home\/\.claude\/(?:plugins\/store|file-history)\//.test(f)))
+      check('and in the prompt history as it was typed behind a !, which the README says', !left.includes(typed) || (/a `!` command, as you typed it, in `~\/\.claude\/history\.jsonl`/.test(readme()) && !w.left(PW).includes(typed)))
     } finally { t.close() }
   },
 

@@ -1098,21 +1098,21 @@ test('a placeholder of a session whose vault is gone is refused in a call, not w
   expect(ran.map(e => e.plan)).toEqual([`use ${gone} and ${stamped('API_KEY')}`])
 })
 
-// what Claude Code says as plan mode is on, off again, and in later turns
-const PLAN_SAYS = [(at: string) => `## Plan File Info:\nNo plan file exists yet. You should create your plan at ${at} using the Write tool.\nYou should build`, (at: string) => `A plan file already exists at ${at}. You can read it`, (at: string) => `Plan mode still active (see full instructions earlier). Read-only except plan file (${at}).`, (at: string) => `You have exited plan mode. The plan file is located at ${at} if you need to reference it.`]
-for (const [i, says] of PLAN_SAYS.entries()) test(`the plan is the file that Claude Code names, wherever the settings put it, and no other of that folder (${i + 1})`, async ($, on) => {
+// what Claude Code says as plan mode is on, off again and entered anew, with the plan's place beside the text
+const says = ($: any, planFilePath: string, type = 'plan_mode') => $.prompt.attachment({ type, text: 'x', origin: { kind: 'engine' }, detail: { planFilePath } } as any)
+for (const type of ['plan_mode', 'plan_mode_exit', 'plan_mode_reentry']) test(`the plan is the file that Claude Code names, wherever the settings put it, and no other of that folder: ${type}`, async ($, on) => {
   const at = '/p/My Docs/make-a-plan-tidy-quill.md'
-  on('prompt.attachment', () => ({ text: says(at) }))
+  on('prompt.attachment', () => ({ text: 'x' }))
   const { files, call } = planning($, on)
-  await $.prompt.attachment({ type: 'plan_mode', text: 'x', origin: { kind: 'engine' } } as any)
+  await says($, at, type)
   for (const file_path of [at, '/p/My Docs/setup.md', '/p/packages/api/My Docs/setup.md']) await call({ tool: 'Write', file_path, content: ph('API_KEY') })
   expect([files.get(at), files.get('/p/My Docs/setup.md'), files.get('/p/packages/api/My Docs/setup.md')]).toEqual([stamped('API_KEY'), GH, GH])
 })
 
 test('a value that a shell command or the person puts in the plan stands there as its placeholder before the next request', async ($, on) => {
-  on('prompt.attachment', () => ({ text: PLAN_SAYS[0]!(PLAN) }))
+  on('prompt.attachment', () => ({ text: 'x' }))
   const toasts = toasted(on), { files, row, call } = planning($, on, { [PLAN]: `a: ${GH}\n` })
-  await $.prompt.attachment({ type: 'plan_mode', text: 'x', origin: { kind: 'engine' } } as any)
+  await says($, PLAN)
   expect(files.get(PLAN)).toBe(`a: ${stamped('API_KEY')}\n`)
   expect(toasts).toEqual(['redact: put placeholders in the plan for the values in it, as Claude Code sends that file to Claude'])
   files.set(PLAN, `a: ${stamped('API_KEY')}\nb: ${GH}, not ${ph('OTHER', 9)} or ${esc('OTHER', 8)}\n`)
@@ -1122,6 +1122,28 @@ test('a value that a shell command or the person puts in the plan stands there a
   // nothing more to do: the file is left alone
   await row('go on')
   expect([files.get(PLAN), toasts.length]).toEqual([kept, 2])
+})
+
+test('a value that the person puts in the plan as they approve it: the file holds its placeholder after that, and they are told that it may have gone out', async ($, on) => {
+  on('prompt.attachment', () => ({ text: 'x' }))
+  const toasts = toasted(on), { files, call } = planning($, on, { [PLAN]: 'a: b\n' })
+  await says($, PLAN)
+  files.set(PLAN, `a: ${GH}\nand more\n`)
+  await call({ tool: 'ExitPlanMode', plan: 'a: b\n', planFilePath: PLAN }, 'User has approved your plan')
+  expect(files.get(PLAN)).toBe(`a: ${stamped('API_KEY')}\nand more\n`)
+  expect(toasts).toEqual(['redact: Claude Code may have sent Claude a value you put in the plan. The file holds its placeholder now'])
+})
+
+test('the session that a plan opens has the values in it that only the session before knew, and no other prompt does', async ($, on) => {
+  const { row, session, store } = planning($, on), rows = [`Implement the following plan:\n\nset K to ${GH}`, `use ${GH}`]
+  expect(await row(rows[1]!)).toBe(`use ${ph('API_KEY')}`)
+  session.id = PLAN_B
+  const first = async (kind: string, text: string) => { await $.session.append({ door: 'prompt', origin: { kind }, uuid: 'u2', message: { type: 'user', role: 'user', content: [{ type: 'text', text }] } } as any) }
+  await first('composer', rows[1]!)
+  expect(Object.values((store.get(`vault:${PLAN_B}`) as any).ph)).toEqual([ACME])
+  await first('auto-continuation', rows[0]!)
+  expect((store.get(`vault:${PLAN_B}`) as any).ph).toEqual({ [ph('API_KEY')]: ACME, [ph('API_KEY', 2)]: GH })
+  expect(await row(rows[1]!)).toBe(`use ${ph('API_KEY', 2)}`)
 })
 
 test('a plan named from the home folder is one too', async ($, on) => {
