@@ -991,6 +991,16 @@ test("the answer to a question that holds a masked value is found under the ques
   expect(r.result).toEqual(record(`Rotate ${ph('API_KEY')} now?`))
 })
 
+for (const [name, surfaces, isDrawn] of [['the terminal alone', ['terminal'], true], ['the terminal and the mobile app', ['terminal', 'mobile'], false], ['an app on the Agent SDK', [], false]] as [string, string[], boolean][]) test(`a question holds real values where ${name} shows it: ${isDrawn}`, async ($, on) => {
+  world(on, HOLDS_GH)
+  on('session.surfaces', () => ({ value: surfaces }) as any)
+  const ran: any[] = []
+  on('tool.call', async (_$: any, e: any) => { ran.push(e.questions); return { result: {} } as any })
+  const ask = (v: string) => [{ question: `Rotate ${v}?`, options: [{ label: v, description: 'x' }] }]
+  await $.tool.call({ tool: 'AskUserQuestion', questions: ask(ph('API_KEY')) } as any)
+  expect(ran).toEqual([ask(isDrawn ? GH : ph('API_KEY'))])
+})
+
 // A plan's file outlives its session. A is the session that wrote it; B has another value under the same number and label.
 const [PLAN_A, PLAN_B] = ['3b1cf2a0-1111-4222-8333-444455556666', '9d8e7f60-1111-4222-8333-444455556666'], PLAN = '/h/.claude/plans/make-it-tidy-quill.md'
 const stamped = (label: string, n: number | string = 1, of = PLAN_A) => ph(label, `${n}@${of.slice(0, 8)}`)

@@ -740,6 +740,8 @@ const meet = async ($: EngineInterface, k: Kept, s: string) => {
     for (const [p, n, by, label] of all) { const value = by === of ? v?.ph?.[token(n!, label!)] : undefined; if (typeof value === 'string') (h.met ??= new Map()).set(p, value) }
   }
 }
+// whether the terminal of this machine is all that draws the session
+const isTerminalOnly = async ($: EngineInterface) => { const s = await $.session.surfaces().catch(() => []); return s.length === 1 && s[0] === 'terminal' }
 // Whether a message's recipient reads this session's vault: a subagent of it, as SendMessage names
 // one (its id or name), or `main` when a subagent sends; a name an agent of another kind also
 // holds is not one. A list that can't be read says no, so placeholders go escaped.
@@ -1830,8 +1832,10 @@ export const register: Register = (on, options) => {
     const at = (e as any).file_path, texts = h && WRITES[e.tool] && await isPlan($, kept, at) ? WRITES[e.tool]! : []
     // a file that holds such placeholders, a plan or a copy of one, has what an Edit replaces in one of several forms
     const file = h && e.tool === 'Edit' && holdsPh(e.old_string) ? await $.fs.read(at).then(t => String(t).replaceAll('\r\n', '\n'), () => '') : '', isStamped = file.search(STAMPED) >= 0
+    // a question is only shown, so its values come back where the terminal alone shows it
+    const isShown = !!h && e.tool === 'AskUserQuestion' && !await isTerminalOnly($)
     const field = (k: string, x: unknown) => {
-      if (KEPT_FIELDS[e.tool]?.includes(k)) return x
+      if (isShown || KEPT_FIELDS[e.tool]?.includes(k)) return x
       if (k === 'old_string' && typeof x === 'string' && (texts.length || isStamped)) { const old = keptIn(file, adopt(x, h!), h!); if (old !== undefined) return old }
       return texts.includes(k) && typeof x === 'string' ? stamp(adopt(x, h!), h!) : deep(x, s => restore(s, h!, missing))
     }
@@ -1945,8 +1949,7 @@ export const register: Register = (on, options) => {
   // only while the terminal is the one surface (none, headless, restores nothing).
   on('prompt.suggest', async ($, e, next) => {
     if (!drawn(e.text)) return next(e)
-    const s = await $.session.surfaces()
-    return s.length === 1 && s[0] === 'terminal' ? next({ ...e, text: restore(e.text, await hold($, kept)) }) : next(e)
+    return await isTerminalOnly($) ? next({ ...e, text: restore(e.text, await hold($, kept)) }) : next(e)
   })
 
   // The pane's one cursor is the engine's focus ring, which the arrows and Tab walk: the row cursor
@@ -2327,7 +2330,7 @@ export const register: Register = (on, options) => {
             {row('unknown', "a tool call with a placeholder this session doesn't hold is refused")}
             {row(notation('LABEL', ESC), `writes the placeholder as plain text`)}
             {row('tools', 'all of them get real values, web and MCP tools too')}
-            {row('other apps', `only the terminal shows real values. Desktop, VS Code and mobile show placeholders${desk ? "; a row's show draws its value for 10 seconds" : ''}.`)}
+            {row('other apps', `Desktop, VS Code and mobile show placeholders, but for the real value in what they ask you to allow${desk ? ". A row's show draws its value for 10 seconds" : ''}. The terminal shows real values.`)}
             {desk && row('right-click', 'selected text in the conversation: test it here, or mask it from now on')}
           </Box>
         )}

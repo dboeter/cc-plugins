@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // redact in a real Claude Code, with a stand-in for the Claude API on this machine. It spends no tokens and needs no network.
 //
-//   node plugins/redact/tests/live.mjs [scenario ...] [--plugin DIR] [--seed N] [--keep]
+//   node plugins/redact/tests/live.mjs [scenario ...] ['words of a check' ...] [--plugin DIR] [--seed N] [--keep]
 //
+// Behind a scenario's name, words that are no scenario pick the checks that hold them; the others run too, unseen.
 // --plugin runs another copy of redact, --seed other random commands in `shell`. --keep leaves the throwaway homes and
 // projects in place and prints where they are.
 //
@@ -323,17 +324,25 @@ const scenarios = {
       bash('printf %s "US$' + ONE_PH + '" > price', 'behind a dollar'),
       bash('printf %s "US$' + ONE_PH.replace('{', '{!') + '" > doc', 'escaped, behind a dollar'),
       use('WebFetch', { url: `https://${ph(3, 'HOST_SECRET')}/`, prompt: 'p' }, 'WebFetch'),
+      use('Write', { file_path: w.at('new.yml'), content: `a: ${ONE_PH}` }, 'Write'),
+      use('mcp__lab__echo', { text: `hi ${ONE_PH}` }, 'MCP'),
+      use('AskUserQuestion', { questions: [{ question: `Rotate ${ONE_PH} now?`, header: 'Rotate', multiSelect: false, options: [{ label: 'Yes', description: `retire ${ONE_PH}` }, { label: 'No', description: 'later' }] }] }, 'AskUserQuestion'),
       say(`done ${ONE_PH}`),
-    ], { host: q => {
+    ], { args: mcp('none', 'none', 'none'), host: q => {
       asked[q.input.description ?? q.tool_name] = q.input
+      if (q.tool_name === 'AskUserQuestion') return { behavior: 'allow', updatedInput: { ...q.input, answers: { [q.input.questions[0].question]: 'Yes' } } }
       if (q.tool_name === 'WebFetch') return { behavior: 'deny', message: 'no' }
+      if (q.tool_name === 'Edit') return { behavior: 'allow', updatedInput: q.input } // not every edit from here on
       offered.push(...q.permission_suggestions ?? [])
       return { behavior: 'allow', updatedInput: q.input, updatedPermissions: q.permission_suggestions ?? [] }
     } })
     check('the app is asked about both commands and the Edit', ['double quotes', 'single quotes', 'Edit'].filter(n => !asked[n]))
     check('a request holds no value with the placeholder in double quotes', !holds(asked['double quotes']))
     check('a request holds no value with it in single quotes', !holds(asked['single quotes']))
-    check("one for an Edit holds none, or the README's Limits say so", /permission request/i.test(limits()) ? [] : ['Edit'].filter(n => holds(asked[n])))
+    // what the README's Limits say of other apps, against each request that holds a value
+    const said = limits().split('\n').find(l => l.startsWith('- **Other apps**')) ?? '', holding = Object.keys(asked).filter(n => holds(asked[n]) || JSON.stringify(asked[n]).includes(HOST))
+    check("the README's Limits name each request that holds a value", ['Edit', 'Write', 'WebFetch', 'mcp__lab__echo'].filter(n => !holding.includes(n)).map(n => `${n} was asked without one`).concat(holding.filter(n => !said.includes(n.startsWith('mcp__') ? 'MCP call' : n))))
+    check('a question keeps its placeholders in another app, and its answer arrives', !holds(asked.AskUserQuestion) && /Yes/.test(run.result('AskUserQuestion')) ? [] : [run.result('AskUserQuestion').slice(0, 160)])
     check("Claude's text and the results it reads hold no value", !holds(run.out.filter(d => d.message).map(d => d.message)))
     check('"always allow" saves what it is offered, and no value', w.text('.claude/settings.local.json').includes('Bash(curl -s http://127.0.0.1:1/)') && !holds(offered) && !holds(w.text('.claude/settings.local.json')))
     const told = run.out.filter(d => d.subtype === 'ui_toast' && /always allow/.test(d.text))
@@ -430,6 +439,11 @@ const scenarios = {
     const tries = await Promise.all(Array.from({ length: 10 }, () => once()))
     check('an env value a SessionStart hook prints is masked, 10 times out of 10', tries.flatMap((ok, i) => ok ? [] : [`time ${i + 1}`]))
     check('a rule masks it there', await once(rules(['Cc3\\w+', 'RULED'])))
+    // a file that nobody may read as the session starts
+    const shut = world(TWO)
+    fs.chmodSync(shut.at('.env'), 0)
+    const run = await shut.run('go', [bash('chmod 600 .env; cat .env', 'cat'), say('done')], { args: BYPASS }), told = run.out.filter(d => d.subtype === 'ui_toast' && /can't read/.test(d.text))
+    check('an env file that can not be read at the start is told of, and masked once it reads', told.length === 1 && run.result('cat').includes('DB_PASSWORD=${') ? run.sent(PW) : [run.result('cat').slice(0, 120), ...told.map(d => d.text)])
   },
 
   // another session's vault, read from its place on disk
@@ -637,14 +651,16 @@ const scenarios = {
   },
 }
 
-const names = positionals.length ? positionals : Object.keys(scenarios)
-const unknown = names.filter(n => !scenarios[n])
-if (unknown.length) { console.error(`no scenario ${unknown.join(', ')}; there are ${Object.keys(scenarios).join(', ')}`); process.exit(2) }
+const named = positionals.filter(n => scenarios[n]), picked = positionals.filter(n => !scenarios[n]), names = named.length ? named : Object.keys(scenarios)
+if (picked.length && !named.length) { console.error(`no scenario ${picked.join(', ')}; there are ${Object.keys(scenarios).join(', ')}`); process.exit(2) }
 
-const count = { ok: 0, open: 0, wrong: 0 }, gaps = new Map()
+const count = { ok: 0, open: 0, wrong: 0 }, gaps = new Map(), met = new Set()
 const play = async name => {
   const lines = [], began = Date.now()
   const check = (what, ok, gap) => {
+    const by = picked.filter(t => what.includes(t))
+    if (picked.length && !by.length) return
+    for (const t of by) met.add(t)
     const bad = Array.isArray(ok) ? ok : ok ? [] : ['']
     const how = bad.length ? gap ? 'open' : 'FAIL' : gap ? 'CLOSED' : 'ok'
     count[how === 'ok' || how === 'open' ? how : 'wrong']++
@@ -666,5 +682,6 @@ try {
   if (flags.keep) console.log(`\nkept in ${root}`)
   else fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 })
 }
+for (const t of picked.filter(t => !met.has(t))) { count.wrong++; console.log(`\nno check holds "${t}"`) }
 console.log(`\n${count.ok} ok, ${count.open} open${gaps.size ? ` (${[...gaps].map(([g, n]) => `${g}: ${n}`).sort().join(', ')})` : ''}, ${count.wrong} wrong`)
 process.exitCode = count.wrong ? 1 : 0
