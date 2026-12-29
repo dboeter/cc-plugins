@@ -96,8 +96,10 @@ export const pathsIn = (command: string, known: Values, depth = 0): { paths: str
     words.forEach((raw, i) => {
       const all = readings(raw, vars), before = words[i - 1] ?? '', own = /^([A-Za-z_]\w*)=/.exec(raw)
       if (own) set(own[1]!, readings(raw.slice(own[0].length), vars))
-      if (/^(?:cd|pushd|-C|--cwd|--prefix|--directory)$/.test(before)) moves.push(all)
-      else if (/^--(?:cwd|prefix|directory)=/.test(raw)) moves.push(all.map(w => w.replace(/^[^=]*=/, '')))
+      if (/^(?:-C|--(?:cwd|prefix|directory|dir|chdir|project-directory))$/.test(before)) moves.push(all)
+      else if (/^--(?:cwd|prefix|directory|dir|chdir|project-directory)=/.test(raw)) moves.push(all.map(w => w.replace(/^[^=]*=/, '')))
+      // `cd -- apps/web` too
+      if (/^(?:cd|pushd)$/.test(raw)) { const to = words.slice(i + 1, i + 5).find(w => !/^-./.test(w)); if (to !== undefined && to !== '-') moves.push(readings(to, vars)) }
       for (const w of all) {
         const path = w.replace(/^(?:--?[\w-]+|[A-Za-z_]\w*)=/, '')
         if (path && !path.startsWith('-') && path.length < 500) paths.add(path)
@@ -129,8 +131,6 @@ export const looksThrough = (command: string, paths?: readonly string[]): 'walks
   const isPicking = [...command.matchAll(PICKS)].some(m => m[1] === undefined || !paths || paths.some(p => /[$`]/.test(p)))
   return isPicking ? 'picks' : WALKS.test(command) ? 'walks' : undefined
 }
-// Whether a command holds nothing that can lead it to a file other than by the name it gives.
-export const isPlain = (command: string) => /^[\w\s./~@%+,:=|;&>-]*$/.test(command)
 // Whether a command may take a file away, or put another in its place, before it ends.
 export const removes = (command: string) => /(?:^|[\s;&|(`])(?:(?:rm|mv|unlink|shred|trash)\s|git\s+(?:\S+\s+){0,6}?(?:checkout|switch|stash|clean|reset|restore|rm|mv)\b)/.test(command)
 // Whether a command writes what it finds to a file rather than print it.
@@ -204,12 +204,15 @@ const filesOf = (name: string, args: readonly string[]) => {
   return SEARCH.test(name) && !args.some(a => /^(?:-[A-Za-z]*[ef]|--(?:regexp|file|expression|from-file)(?:=.*)?)$/.test(a)) ? all.slice(1) : all
 }
 // What git prints of files: `show`, `diff` and the like do, `log` with its patches alone, and none asked for names or numbers.
-const gitFiles = (args: readonly string[]) => {
+const gitFiles = (args: readonly string[], isFiltered: boolean) => {
   const at = args.findIndex(a => /^(?:show|diff|log|stash|blame|annotate|cat-file|grep|whatchanged)$/.test(a)), rest = args.slice(at + 1)
   if (at < 0) return []
+  const names = filesOf(args[at] === 'grep' ? 'grep' : 'git', rest)
+  // a diff has its files in headings, unless something filters it; `HEAD:.env` and `blame` have none
+  const isBare = /^(?:blame|annotate|cat-file|grep)$/.test(args[at]!), files = isBare || isFiltered ? names : names.filter(a => a.includes(':'))
   const isPatch = rest.some(a => /^(?:-p|-u|--patch|--patch-with-stat|-U\d+|--unified(?:=\d+)?|--cc|-L.*)$/.test(a))
   const isShort = /^(?:log|stash|whatchanged)$/.test(args[at]!) || rest.some(a => /^(?:--(?:stat|shortstat|numstat|dirstat|summary|name-only|name-status|no-patch|quiet|check)(?:=.*)?|-s)$/.test(a))
-  return isPatch || !isShort ? filesOf(args[at] === 'grep' ? 'grep' : 'git', rest) : []
+  return isPatch || !isShort ? files : []
 }
 // What a command picks files by, for itself or another to print, when that is a name: `find -name`, a grep that filters a
 // list, `grep -r --include`. Not what it leaves out, nor what it looks for in a file.
@@ -221,40 +224,49 @@ const picksBy = (name: string, args: readonly string[]) => {
   const isList = /^[ef]?grep$/.test(name) && !args.some(a => /^(?:-[A-Za-z]*[vrRlLcq]|--(?:invert-match|recursive|files-with|files-without|count|quiet))/.test(a)) && !filesOf(name, args).length
   return { own, others: isList ? args : [] }
 }
+// Whether a command holds nothing that can lead it to a file other than by the name it gives: no code, no quotes, and no
+// program that may work in a folder of its own, as `pnpm --filter web exec cat .env` does.
+export const isPlain = (command: string) => /^[\w\s./~@%+,:=|;&>-]*$/.test(command) && commandsIn(command).map(runs).every(c => !c.name || c.name === 'git' || [PRINTS, SILENT, THERE, OPENS].some(k => k.test(c.name)))
 // The env files a command prints. `away`: where redact can't read them, or can't tell which they are: on another machine, as
 // another user, as they were while git had other files in place, or picked by name. `here`: by a path of this machine, which
 // redact may be able to read. Only one that a command which prints files is given: not one that a search looks for or leaves
-// out, nor one that is only named.
-export const printedBy = (command: string, vars: Values = new Map(), depth = 0): { away: string[]; here: string[] } => {
-  const away = new Set<string>(), here = new Set<string>(), all = commandsIn(command).map(runs)
+// out, nor one that is only named. `given`: by its folder to a program redact does not know.
+export const printedBy = (command: string, vars: Values = new Map(), depth = 0): { away: string[]; here: string[]; given: string[] } => {
+  const away = new Set<string>(), here = new Set<string>(), given = new Set<string>(), all = commandsIn(command).map(runs)
   // a script handed to `ssh host <<EOF` runs there
   const isFed = command.includes('<<') && all.some(c => THERE.test(c.name))
   const isSwitched = all.some(c => c.name === 'git' && c.args.some(a => /^(?:checkout|switch|restore|stash|reset|pull|merge|rebase)$/.test(a)))
+  // whether a filter stands behind a diff of git's
+  const isFiltered = command.split(/[;&\n]|\|\|/).some(line => line.split('|').slice(0, -1).some(x => /\bgit\b/.test(x) && /\b(?:show|diff|log|stash|whatchanged)\b/.test(x)))
   const passesOn = /\bxargs\b|\$\(|`|\bread\b|\s-(?:exec|execdir|ok|okdir|x|X)\s/.test(command)
   const put = (to: Set<string>, words: readonly string[]) => { for (const p of words.flatMap(w => envPathsIn(w, vars))) to.add(p) }
   for (const { word, name, args, isRoot } of all) {
     const by = picksBy(name, args)
     put(away, passesOn ? [...by.own, ...by.others] : by.own)
     if (!name || SILENT.test(name)) continue
-    if (name === 'git') put(away, gitFiles(args))
+    if (name === 'git') put(away, gitFiles(args, isFiltered))
     else if (PRINTS.test(name)) put(isRoot || isFed || isSwitched ? away : here, filesOf(name, args))
     else if (THERE.test(name) || OPENS.test(name)) {
       // the command it runs there: a word of its own, or the words from the first that prints files
       const at = args.findIndex(a => PRINTS.test(nameOf(a)))
       if (THERE.test(name)) put(away, at < 0 ? [] : filesOf(nameOf(args[at]!), args.slice(at + 1)))
-      if (THERE.test(name) && depth < 2) for (const a of args) if (/\s/.test(a)) { const x = printedBy(a.replace(/^--?[\w-]+=/, ''), vars, depth + 1); for (const p of [...x.away, ...x.here]) away.add(p) }
+      if (THERE.test(name) && depth < 2) for (const a of args) if (/\s/.test(a)) { const x = printedBy(a.replace(/^--?[\w-]+=/, ''), vars, depth + 1); for (const p of [...x.away, ...x.here, ...x.given]) away.add(p) }
       const isSaved = /^(?:tar|bsdtar)$/.test(name) ? !args.some(a => /^-?[A-Za-z]*O[A-Za-z]*$|^--to-(?:stdout|command)/.test(a)) : name === 'unzip' && !args.some(a => /^-[A-Za-z]*[pc]/.test(a))
       if (OPENS.test(name) && !isSaved) put(away, filesOf(name, args).filter(a => !/^@|=@/.test(a)))
       // a program redact does not know: a file it names by its folder, as `/.env` alone is what code puts behind one
-    } else for (const p of [word, ...args].flatMap(w => envPathsIn(w, vars))) if (openAt(p) < 0 && /[^\/]\/[^\/]+$/.test(p)) here.add(p)
+    } else for (const p of [word, ...args].flatMap(w => envPathsIn(w, vars))) if (openAt(p) < 0 && /[^\/]\/[^\/]+$/.test(p)) given.add(p)
   }
-  return { away: [...away], here: [...here] }
+  return { away: [...away], here: [...here], given: [...given] }
 }
 
 // ---- The lines of one that were printed
 
+// A line without what a tool put before it: colour codes, Read's number, the graph of `git log --graph`, and who wrote it (`git blame`).
+const shownLine = (line: string) => line.replace(/\x1b\[[\d;]*[mK]/g, '').replace(/^\s*\d+(?:\t|→)/, '').replace(/^[*|][ |\\\/_]*/, '').replace(/^\^?[0-9a-f]{7,64} (?:[^\n(]{0,300} )?\([^\n]{1,300}? \d+\) ?/, '')
+// `git diff --word-diff` has a line as it was and as it is in one, `[-KEY=old-]{+KEY=new+}` or `KEY=[-old-]{+new+}`: both.
+const byWord = (line: string) => /\[-.*?-\]|\{\+.*?\+\}/.test(line) ? [line.replace(/\{\+.*?\+\}/g, '').replace(/\[-(.*?)-\]/g, '$1'), line.replace(/\[-.*?-\]/g, '').replace(/\{\+(.*?)\+\}/g, '$1')] : [line]
 const OWN = /^(?:export\s+)?[A-Za-z_][\w.-]*=/
-const HEADING = /^(?:==> (.+) <==|(?:\+\+\+|---) (?:[ab]\/)?([^\t]+)|diff --git a\/.+ b\/(.+))/
+const HEADING = /^\s*(?:==> (.+) <==|(?:\+\+\+|---) (?:[ab]\/)?([^\t]+)|diff --git a\/.+ b\/(.+))/
 const PATH_BEFORE = /^(.{1,400}?)([:-])(?:\d+\2)?(?=(?:export\s+)?[A-Za-z_][\w.-]*=)/
 // The `KEY=value` lines a tool printed of an env file, each with the file it is from. Lines of other files stay out: their
 // path stands before the line (`grep -r`), or in a heading above it (`head`, a diff). A line with neither is from `whole`,
@@ -267,21 +279,25 @@ export const printedValues = (printed: string, whole: string | undefined, string
   if (/^\s*[[{"]/.test(printed)) try { texts = stringsIn(JSON.parse(printed)) } catch {}
   for (const s of texts) {
     // a line without its number, and without the mark of a diff
-    const bare = (line: string, isDiff: boolean) => { const rest = line.replace(/^\s*\d+(?:\t|→|[:-])/, ''); return isDiff || !OWN.test(rest.trimStart()) ? rest.replace(/^\s*[+<>-] ?/, '') : rest }
-    const lines = s.split(/\r?\n/).filter(l => l.trim() && l.length <= 20_000) // no line of an env file is longer
+    const bare = (line: string, isDiff: boolean) => { const rest = line.replace(/^\s*\d+[:-]/, ''); return isDiff || !OWN.test(rest.trimStart()) ? rest.replace(/^\s*[+<>-] ?/, '') : rest }
+    const lines = s.split(/\r?\n/).filter(l => l.trim() && l.length <= 20_000).map(shownLine).flatMap(byWord) // no line of an env file is longer
     const isFile = whole !== undefined && lines.filter(l => /^#|^(?:export\s+)?[A-Za-z_][\w.-]*=/.test(bare(l, false))).length * 2 >= lines.length
     let from = whole, isDiff = false
     for (const line of lines) {
       const heading = HEADING.exec(line)
       if (heading) {
         const path = heading.slice(1).find(Boolean)!
-        isDiff ||= !line.startsWith('==>')
+        isDiff ||= !line.trimStart().startsWith('==>')
         // a file made or removed is /dev/null on one side
         if (path !== '/dev/null') from = isEnvPath(path) ? path : undefined
         continue
       }
       const rest = bare(line, isDiff)
-      if (OWN.test(rest.trimStart())) { if (from !== undefined && (from !== whole || isFile || /^(?:export\s+)?[A-Z][A-Z0-9_]*=/.test(rest))) found.push(...envValues(rest).map(x => ({ ...x, file: from!, line: from === whole ? rest.trim() : undefined }))); continue }
+      if (OWN.test(rest.trimStart())) {
+        if (from === undefined || !(from !== whole || isFile || /^(?:export\s+)?[A-Z][A-Z0-9_]*=/.test(rest))) continue
+        found.push(...envValues(rest).map(x => ({ ...x, file: from!, line: from === whole ? rest.trim() : undefined })))
+        continue
+      }
       const path = PATH_BEFORE.exec(line)
       if (path && isEnvPath(path[1]!)) found.push(...envValues(line.slice(path[0].length)).map(x => ({ ...x, file: path[1]! })))
     }
@@ -292,10 +308,10 @@ export const printedValues = (printed: string, whole: string | undefined, string
 export const envPathsPrinted = (printed: string) => {
   const found = new Set<string>()
   let left = 300
-  for (const line of printed.split(/\r?\n/)) {
-    if (line.length > 20_000 || line.search(ENV_NAME) < 0) continue
+  for (const raw of printed.split(/\r?\n/)) {
+    if (raw.length > 20_000 || raw.search(ENV_NAME) < 0) continue
     if (!left--) break
-    const path = HEADING.exec(line)?.slice(1).find(Boolean) ?? PATH_BEFORE.exec(line)?.[1]
+    const line = shownLine(raw), path = HEADING.exec(line)?.slice(1).find(Boolean) ?? PATH_BEFORE.exec(line)?.[1]
     if (path !== undefined && isEnvPath(path)) { found.add(path); continue }
     for (const p of envPathsIn(line.slice(0, 2000))) found.add(p)
     // `My Projects/shop/.env:12:…`, as a search prints it

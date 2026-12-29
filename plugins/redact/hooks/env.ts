@@ -185,6 +185,15 @@ export const isEnvSecret = (key: string, value: string) => {
   if (saysSecretPlace(words) && /^(?:[a-z][\w+.-]*:\/)?\/|^[\w.~-]+\/\S/i.test(value)) return true
   return looksSecret(words, value)
 }
+// Whether a text holds what looks like a secret: a run of characters that no name or word has, or a value behind a name that
+// says so. It only has redact look at the project's env files, so too many rather than too few.
+export const hasSecretLike = (text: string) => {
+  const part = text.slice(0, 1_000_000)
+  let left = 20_000
+  for (const m of part.matchAll(/[A-Za-z0-9]{10,}/g)) if (!left-- || tokenLikeSegment(m[0])) return true
+  for (const m of part.matchAll(/([A-Za-z_][\w.-]{0,80})["']?\s{0,3}[=:]\s{0,3}["']?([^\s"',;]{8,200})/g)) if (!left-- || isEnvSecret(m[1]!, m[2]!)) return true
+  return false
+}
 export const envValues = (text: string) => text.split(/\r?\n/).flatMap(l => lineValues(l).filter(x => x.value))
 // The password in a URL, whatever parts its scheme has (`jdbc:mysql://`), in a DSN without one, or as
 // Oracle writes it (`jdbc:oracle:thin:user/password@…`). The user can be an email address, and the

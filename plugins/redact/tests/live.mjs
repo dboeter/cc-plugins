@@ -229,6 +229,24 @@ const scenarios = {
       return raw(run).length || !run.sent('REDACT_').some(at => at.includes('messages')) ? [name] : []
     }))).flat())
 
+    // a project with a .env of its own, an app called vendor, and an older value in git: what a call prints is held against them
+    const was = 'Pp2Qq3Rr4Ss5Tt6U', vend = 'Ff1Gg2Hh3Jj4Kk5L', held = {
+      ...TWO, 'apps/web/.env': `WEB_SECRET=${web}\n`, 'apps/vendor/.env': `VENDOR_SECRET=${vend}\n`, 'apps/api/a.ts': 'x\n', 'in.sh': 'cd "$1"; shift; exec "$@"\n', 'conf.py': "import re\nprint(re.sub(r'.*=', '', open('apps/web/.env').read()))\n",
+    }, shown = {
+      'a wrapper that works in the folder': 'sh in.sh apps/web cat .env', 'cd --': `cd -- apps/web && ${cut} .env`, 'cd -P': `cd -P apps/web && ${cut} .env`, 'a program that names nothing': 'python3 conf.py', 'an app called vendor': `${cut} apps/*/.env`, 'grep in one called vendor': 'grep -rh SECRET apps',
+      'a patch that Claude reads': ['git diff > c.patch', use('Read', { file_path: 'c.patch' }, 'last')], 'a diff in colour': 'git -c color.ui=always diff', 'a diff by word': 'git diff --word-diff -- apps/web/.env', 'the graph of a log': 'git log --graph -p -- apps/web/.env', blame: 'git blame HEAD -- apps/web/.env',
+      'an old one through tee': 'git show HEAD:apps/web/.env | tee before.txt', 'an old one saved and compared': 'git show HEAD:apps/web/.env > before.txt; diff before.txt apps/web/.env', 'an old one saved, then cut': ['git show HEAD:apps/web/.env > before.txt', `${cut} before.txt`],
+      'a script written after a cd': ['cd apps/api && ls', use('Write', { file_path: 'show.py', content: "import os\nfor d in ('web',): print(open('apps/' + d + '/.env').read().split('=')[1])\n" }, 'write it'), 'cd ../.. && python3 show.py'],
+    }
+    check('what a call prints is held against the env files of the project, however it got there', (await Promise.all(Object.entries(shown).map(async ([name, way]) => {
+      const w = world({ ...held, 'apps/web/.env': `WEB_SECRET=${was}\n` }), all = [way].flat()
+      w.git('add', '-A'); w.git('commit', '-qm', 'a'); fs.writeFileSync(w.at('apps/web/.env'), held['apps/web/.env'])
+      const at = x => typeof x === 'string' ? undefined : { ...x, input: { ...x.input, file_path: w.at(x.input.file_path) } }
+      const run = await w.run('go', [...all.map((c, i) => at(c) ?? bash(c, i === all.length - 1 ? 'last' : `step ${i}`)), say('done')], { args: BYPASS })
+      const raw = [web, was, vend].filter(v => run.sent(v).length)
+      return raw.length || !run.result('last').includes('REDACT_') ? [`${name}: ${raw.length ? 'a value was sent' : run.result('last').slice(0, 120)}`] : []
+    }))).flat())
+
     // code and settings that only name an env file
     const plain = {
       'settings.py': '# reads .env first\nload_dotenv(BASE_DIR / ".env")\nBASE_DIR = Path(__file__).resolve().parent.parent\nDEBUG = True\nEMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"\nretries = settings.get("retries", 5)\nBUILD_TOKEN=k3yZZZZZZabcdef9\n',
@@ -246,7 +264,7 @@ const scenarios = {
     const said = await v.run('go', [...calls, ...beside, say('done')], { args: BYPASS })
     check('nor does a file printed beside git lose its lines', beside.map(c => c.name).filter(n => !said.result(n).includes(deploy + conf.trim())))
     // a call that leaves env files out, in a project with one and in one without
-    const out = { 'grep -v': "git ls-files scripts | grep -v '\\.env' | xargs cat", 'find !': "find scripts -type f ! -name '*.env' | xargs cat", '--exclude': `grep -rh "KEY=" --exclude='*.env' scripts`, 'git show': 'git log --oneline -3 -- .env; git show HEAD:scripts/deploy.sh', 'find -not': 'find scripts -not -name .env -type f -exec cat {} +', '--exclude=.env': 'grep -rh "KEY=" --exclude=.env scripts',
+    const out = { 'grep -v': "git ls-files scripts | grep -v '\\.env' | xargs cat", 'find !': "find scripts -type f ! -name '*.env' | xargs cat", '--exclude': `grep -rh "KEY=" --exclude='*.env' scripts`, 'git show': 'git log --oneline -3 -- .env; git show HEAD:scripts/deploy.sh', 'find -not': 'find scripts -not -name .env -type f -exec cat {} +', 'one that is not there': 'cat .env 2>/dev/null; cat $(git ls-files scripts | grep sh)', 'a diff of one that did not change': 'git diff -- .env; cat $(git ls-files scripts | grep sh)', '--exclude=.env': 'grep -rh "KEY=" --exclude=.env scripts',
       python: `python3 -c "from pathlib import Path\nfor p in Path('scripts').iterdir():\n  if not str(p).endswith('.env'): print(p.read_text())"` }
     check('nor do those of files that a call reads while it leaves env files out', (await Promise.all([{}, { 'scripts/.env': `X_SECRET=${web}\n` }].map(async (more, i) => {
       const l = world({ 'scripts/deploy.sh': deploy, ...more })
