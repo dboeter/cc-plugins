@@ -909,7 +909,7 @@ test("a vault that can't be read sends every judged call to the person, never to
   on('tool.judge', async () => { asked++; return { decision: 'allow' } as any })
   const r: any = await $.tool.judge({ tool: 'Bash', input: { command: 'ls' }, tool_use_id: 't1' } as any)
   expect(r.decision).toBe('ask')
-  expect(r.reason).toContain('failed')
+  expect(r.reason).toBe('redact: checking this call for masked values failed (the vault could not be read).')
   expect(asked).toBe(0)
 })
 
@@ -994,9 +994,11 @@ test('a vault not used for 30 days is dropped at the start of a session', async 
   expect([...store.keys()]).toEqual(['vault:s1', 'other'])
 })
 
-// a store that holds `max` characters at most, and says what the engine's own says when a save would pass that
+// a store that holds `max` characters at most, counted without indents as the engine does, and says what the engine's own says
+// when a save would pass that
+const sizeOf = (store: Map<string, unknown>) => JSON.stringify(Object.fromEntries(store)).length
 const limited = (store: Map<string, unknown>, max: number) => (e: { key: string; value: unknown }) => {
-  const all = Object.fromEntries([...store, [e.key, e.value]]), size = JSON.stringify(all, null, 2).length
+  const size = sizeOf(new Map([...store, [e.key, e.value]]))
   if (size > max) return { deny: `$.store.set: the store would be ${size} characters, over the ${max} limit` } as any
   store.set(e.key, JSON.parse(JSON.stringify(e.value)))
   return { value: undefined } as any
@@ -1006,7 +1008,7 @@ const vaultOf = (at: number, count: number, tag = 'v') => ({ at, n: count, ph: O
 test('a full store drops the vaults unused longest, only as many as it needs, and says so; the prompt goes out masked', async ($, on) => {
   const old = Object.fromEntries([5, 20, 11, 3].map(day => [`vault:d${day}`, vaultOf(day * DAY + 11 * DAY, 100)]))
   const { store, entered, ops } = world(on, { ...old, other: 'kept' }, BOTH)
-  ops.set = limited(store, JSON.stringify(Object.fromEntries(store), null, 2).length + 10)
+  ops.set = limited(store, sizeOf(store) + 10)
   const toasts = toasted(on)
   expect(await entered($, `use ${GH}`)).toBe(`use ${ph('API_KEY')}`)
   expect([...store.keys()].sort()).toEqual(['other', 'vault:d11', 'vault:d20', 'vault:d5', 'vault:s1'])
@@ -1019,10 +1021,47 @@ test('a full store drops the vaults unused longest, only as many as it needs, an
 
 test("a store full with this session's own values drops no other vault, and says what to do", async ($, on) => {
   const { store, ops } = world(on, { 'vault:s1': vaultOf(39 * DAY, 400), 'vault:other': vaultOf(38 * DAY, 2) }, BOTH)
-  ops.set = limited(store, JSON.stringify(store.get('vault:s1'), null, 2).length)
+  ops.set = limited(store, JSON.stringify(store.get('vault:s1')).length)
   const r: any = await $.prompt.submit({ text: `use ${GH}`, origin: { kind: 'composer' } } as any)
-  expect(r.drop).toBe("redact could not mask this prompt (its store is full (4 MiB) with this session's values alone. Forget some in /redact, or start a new session), so it was not sent.")
+  expect(r.drop).toBe(`redact could not mask this prompt (${OWN_FULL}), so it was not sent.`)
   expect([...store.keys()]).toEqual(['vault:s1', 'vault:other'])
+})
+const OWN_FULL = `its store is full (4 MiB) with this session's values alone. Press "forget all" in /redact, or start a new session`
+
+test("a vault near the store's limit has the others make room, the limit being on the JSON without indents", async ($, on) => {
+  const own = vaultOf(39 * DAY, 400), { store, entered, ops } = world(on, { 'vault:s1': own, 'vault:other': vaultOf(38 * DAY, 20) }, BOTH)
+  const max = sizeOf(store) + 10
+  ops.set = limited(store, max)
+  // with its indents this vault alone would be over the limit
+  expect(JSON.stringify(own, null, 2).length).toBeGreaterThan(max)
+  expect(await entered($, `use ${GH}`)).toBe(`use ${ph('API_KEY', 401)}`)
+  expect([...store.keys()]).toEqual(['vault:s1'])
+})
+
+test('a store that fills up during a turn says so in what is withheld, and to the person once; forget all makes room', async ($, on) => {
+  const { store, ops, files } = world(on, { 'vault:s1': vaultOf(39 * DAY, 400) }, { ...BOTH, '/p/.env': `A_KEY=${ACME}` })
+  listed(on, files)
+  on('session.cwd', () => ({ value: '/p' }))
+  const session = mock.session(on), toasts = toasted(on)
+  const answered = async (text: string, uuid: string) => {
+    await $.session.append({ door: 'tool-result', origin: { kind: 'tool', tool: 'Bash' }, uuid, message: { type: 'user', role: 'user', content: [{ type: 'tool_result', tool_use_id: uuid, content: [{ type: 'text', text }] }] } } as any)
+    return (session.appended() as any[]).at(-1).message.content[0].content[0].text
+  }
+  expect(await answered('plain words', 't1')).toBe('plain words')
+  toasts.length = 0
+  ops.set = limited(store, sizeOf(store))
+  const said = `redact could not mask Bash's answer (${OWN_FULL}), so it was withheld`
+  expect(await answered(`mail ${MAIL}`, 't2')).toBe(`${said}. Tell the user.`)
+  expect(await answered('other words', 't3')).toBe(`${said}. Tell the user.`)
+  expect(toasts).toEqual([said])
+  // one value less is too little room: said, and it can be forgotten no second time
+  const m = await mount($)
+  await m.press({ key: `forget-${ph('OLD', 7)}` })
+  expect(await m.find({ text: `forgot ${ph('OLD', 7)}. Claude can no longer use it. Not saved yet: ${OWN_FULL}` })).toBeDefined()
+  await m.press({ key: 'forget-all' })
+  expect(await m.find({ text: /^forgot 401\. Claude can no longer use them$/ })).toBeDefined()
+  // what an env file holds goes in again, though the file did not change
+  expect(await answered(`it says ${ACME}, mail ${MAIL}`, 't4')).toBe(`it says ${ph('A_KEY', 403)}, mail ${ph('EMAIL', 404)}`)
 })
 
 test('a masking that fails says why, with no value in it that the vault holds or a rule matches', async ($, on) => {
@@ -1042,6 +1081,27 @@ test('a masking that fails says why, with no value in it that the vault holds or
   expect(logs.filter(l => l.includes('disk error')).map(l => l.replace(/ \([^)]*disk error.*/, ''))).toEqual(['redact could not mask this prompt', 'redact could not mask an injected file', 'redact could not mask a row (prompt)'])
   for (const said of [...logs, ...toasts, r.drop]) { expect(said).not.toContain(GH); expect(said).not.toContain(MAIL) }
   expect((store.get('vault:s1') as any).n).toBe(1)
+})
+
+test('a value too long for a message is hidden in the cause as a whole, no part of it left', async ($, on) => {
+  const key = Array.from({ length: 60 }, (_, i) => `Line${i}` + 'q7Rt'.repeat(14)).join('\n')
+  const { ops } = world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('PRIVATE_KEY')]: key } } }, BOTH)
+  ops.set = () => ({ deny: `can't write ${key}` })
+  const r: any = await $.prompt.submit({ text: `mail ${MAIL}`, origin: { kind: 'composer' } } as any)
+  expect(r.drop).toContain(`can't write ${ph('PRIVATE_KEY')}`)
+  expect(r.drop).not.toContain('q7Rt')
+})
+
+test("the desktop's Mask with redact says why it failed, without the text that was picked", async ($, on) => {
+  const { store, ops } = world(on, { 'vault:s1': vaultOf(39 * DAY, 100) }, BOTH)
+  const toasts = toasted(on), picked = 'q7Rt-picked-Xx9'
+  const pick = async (id: string) => (await $.ui.mount({ plugin: 'redact', surface: 'desktop', component: 'ContextMenu', requestId: id, props: { selection: { text: picked } } } as any)).press({ key: 'redact-mask' })
+  ops.set = () => ({ deny: `can't write ${picked}` })
+  await pick('menu1')
+  expect(toasts.at(-1)).toMatch(/^redact: not masked \(.*can't write \$\{REDACT_101:\?SECRET\}/)
+  ops.set = limited(store, sizeOf(store))
+  await pick('menu2')
+  expect(toasts.at(-1)).toBe(`redact: not masked (${OWN_FULL})`)
 })
 
 test("a session's start refreshes its vault's time, so pruning goes by last use, not last change", async ($, on) => {

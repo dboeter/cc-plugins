@@ -432,8 +432,16 @@ const scenarios = {
     const many = (n, value, by) => { const all = Array.from({ length: n }, (_, i) => ph(i + 1, 'OLD')); return { n, ph: Object.fromEntries(all.map((p, i) => [p, value(i)])), by: Object.fromEntries(all.map(p => [p, by])) } }
     await Promise.all([
       // a rule with no name is kept as its pattern, with each value it matched
-      alone('a store full with its own values', many(2000, i => `v${i}-abcdefgh`, `rule: ${'x'.repeat(2000)}`), /its store is full.*Forget some in \/redact/),
-      alone('30,000 addresses in one session', many(30_000, i => `user${i}` + '@example.com', 'rule: x'), /more values than redact can look for.*Forget some in \/redact/),
+      alone('a store full with its own values', many(2000, i => `v${i}-abcdefgh`, `rule: ${'x'.repeat(2000)}`), /its store is full.*Press "forget all" in \/redact/),
+      alone('30,000 addresses in one session', many(30_000, i => `user${i}` + '@example.com', 'rule: x'), /more values than redact can look for.*Press "forget all" in \/redact/),
+      (async () => {
+        const web = `Nn4Bb7${'Vv2Cc9'.repeat(60)}`, own = world({ ...TWO, 'apps/web/.env': `WEB_SECRET=${web}\n` }), first = await own.run('go', [say('done')])
+        fill(own, store => { const v = store[`vault:${first.id}`], more = many(2000, i => `v${i}-abcdefgh`, `rule: ${'x'.repeat(2000)}`); store[`vault:${first.id}`] = { ...v, n: 5000, ph: { ...more.ph, ...v.ph }, by: { ...more.by, ...v.by } } })
+        const again = await own.run('go', [bash('echo fine', 'before'), bash('cat apps/web/.env', 'cat'), say('done')], { args: [...BYPASS, '--resume', first.id] })
+        const says = /its store is full.*Press "forget all" in \/redact/
+        check('a store that fills up during a turn: what is withheld says why, and so does a toast', again.result('before').trim() === 'fine' && says.test(again.result('cat')) && told(again).some(t => says.test(t) && t.includes('withheld')) ? [] : [again.result('before').slice(0, 80), again.result('cat').slice(0, 200), ...told(again).slice(-2)])
+        check('a store that fills up during a turn: no request holds the value', again.sent('Vv2Cc9'))
+      })(),
     ])
   },
 

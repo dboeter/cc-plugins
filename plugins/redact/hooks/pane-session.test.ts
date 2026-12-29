@@ -120,6 +120,24 @@ test('a multi-line value stays on its line, cut or revealed with v', async ($, o
   expect(await line(m, ph('PRIVATE_KEY'))).toContain(`-----BEGIN RSA ${KEY}⏎MIIEowIBAAKCAQEA⏎abc+/=`)
 })
 
+for (const surface of ['terminal', 'desktop']) test(`a full vault is drawn a page at a time on the ${surface}, so the pane is never too big to draw`, async ($, on) => {
+  const all = Array.from({ length: 2000 }, (_, i) => ph('EMAIL', i + 1))
+  world(on, { 'vault:s1': { at: 39 * DAY, n: all.length, ph: Object.fromEntries(all.map((p, i) => [p, `user${i}` + '@example.com'])), by: Object.fromEntries(all.map((p, i) => [p, `.env: KEY_${i}`])) } })
+  const m = await mount($, { surface }), label = (s: string) => surface === 'desktop' ? s[0]!.toUpperCase() + s.slice(1) : s
+  const shows = async (n: number) => (await m.find({ key: `forget-${ph('EMAIL', n)}` })) !== undefined
+  expect(await m.find({ text: '1 to 400 of 2000' })).toBeDefined()
+  expect([await shows(1), await shows(400), await shows(401)]).toEqual([true, true, false])
+  expect(await m.find({ key: 'page-back' })).toBeUndefined()
+  expect((await m.find({ key: 'page-on' }) as any).props.label).toBe(label('next'))
+  await m.press({ key: 'page-on' })
+  expect([await shows(400), await shows(401)]).toEqual([false, true])
+  // forgetting one stays on its page
+  await m.press({ key: `forget-${ph('EMAIL', 401)}` })
+  expect(await m.find({ text: '401 to 800 of 1999' })).toBeDefined()
+  await m.press({ key: 'page-back' })
+  expect(await shows(1)).toBe(true)
+})
+
 test('the Session tab carries the count; forget all shows with more than one value', async ($, on) => {
   world(on, TWO)
   const m = await mount($)
