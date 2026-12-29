@@ -1009,10 +1009,9 @@ test('a line of a plan with a value the person typed can be edited', async ($, o
 
 test('another session that carries a plan out writes the value the plan means, not its own of the same number', async ($, on) => {
   const text = `set K to ${stamped('API_KEY')}`, { files, store, row, call } = planning($, on, { [PLAN]: text }, PLAN_B), mine = ph('API_KEY', 2)
-  // what a file of any other name says of it, a hook or another session, gets this one nothing
-  for (const [input, of] of [[{ tool: 'Read', file_path: '/p/README.md' }, 'a file'], [{ tool: 'Bash', command: 'cat notes.md' }, 'a command']] as const) expect([of, await call(input, text)]).toEqual([of, text.replace('{', '{!')])
-  for (const door of ['hook-context', 'delivery', 'note']) expect([door, await row(text, door)]).toEqual([door, text.replace('{', '{!')])
-  expect(await call({ tool: 'Read', file_path: PLAN }, `1\t${text}`)).toBe(`1\tset K to ${mine}`)
+  // a copy of it says the same, whatever its name, and so does a row that quotes it
+  for (const input of [{ tool: 'Read', file_path: PLAN }, { tool: 'Read', file_path: '/p/docs/PLAN.md' }, { tool: 'Bash', command: 'cat notes.md' }]) expect([input, await call(input, `1\t${text}`)]).toEqual([input, `1\tset K to ${mine}`])
+  for (const door of ['hook-context', 'delivery', 'note', 'prompt']) expect([door, await row(text, door)]).toEqual([door, `set K to ${mine}`])
   await call({ tool: 'Write', file_path: '/p/.env', content: `K=${mine}\nOWN=${ph('API_KEY')}` })
   expect(files.get('/p/.env')).toBe(`K=${GH}\nOWN=${ACME}`)
   // an edit of that plan finds the other session's placeholder, and leaves this session's
@@ -1028,17 +1027,65 @@ test('a new session that starts with a plan, as Claude Code does after "clear co
   await call({ tool: 'Bash', command: `echo ok` })
   await call({ tool: 'Write', file_path: '/p/k', content: stamped('API_KEY') })
   expect(files.get('/p/k')).toBe(GH)
-  // a session whose vault is gone leaves text
-  expect(await row(`the plan: ${ph('API_KEY', '1@00000000')}`)).toBe(`the plan: ${ph('API_KEY', '1@00000000').replace('{', '{!')}`)
 })
 
-test('a plan in the folder the settings name is one, from wherever the shell stands', async ($, on) => {
-  on('settings.read', () => ({ value: { plansDirectory: './docs/plans' } }) as any)
+test('a placeholder of a session whose vault is gone is refused in a call, not written as text, and the person is told', async ($, on) => {
+  const toasts = toasted(on), { ran, row, call } = planning($, on), gone = ph('API_KEY', '1@00000000')
+  expect(await row(`the plan: ${gone}`)).toBe(`the plan: ${gone}`)
+  expect(await call({ tool: 'Write', file_path: '/p/.env', content: `K=${gone}` })).toContain(`${gone} is no placeholder this session's redact vault holds`)
+  expect(ran).toEqual([])
+  expect(toasts.at(-1)).toBe(`redact refused Write: ${gone} is no placeholder this session holds`)
+  // the plan that Claude Code copies into its own call is Claude's text, and stops nothing
+  await call({ tool: 'ExitPlanMode', plan: `use ${gone} and ${stamped('API_KEY')}`, planFilePath: PLAN })
+  expect(ran.map(e => e.plan)).toEqual([`use ${gone} and ${stamped('API_KEY')}`])
+})
+
+// what Claude Code says as plan mode is on, off again, and in later turns
+const PLAN_SAYS = [(at: string) => `## Plan File Info:\nNo plan file exists yet. You should create your plan at ${at} using the Write tool.\nYou should build`, (at: string) => `A plan file already exists at ${at}. You can read it`, (at: string) => `Plan mode still active (see full instructions earlier). Read-only except plan file (${at}).`, (at: string) => `You have exited plan mode. The plan file is located at ${at} if you need to reference it.`]
+for (const [i, says] of PLAN_SAYS.entries()) test(`the plan is the file that Claude Code names, wherever the settings put it, and no other of that folder (${i + 1})`, async ($, on) => {
+  const at = '/p/My Docs/make-a-plan-tidy-quill.md'
+  on('prompt.attachment', () => ({ text: says(at) }))
   const { files, call } = planning($, on)
-  on('session.cwd', () => ({ value: '/p/apps/web' }))
-  await call({ tool: 'Write', file_path: '/p/docs/plans/x.md', content: ph('API_KEY') })
-  await call({ tool: 'Write', file_path: '/p/docs/x.md', content: ph('API_KEY') })
-  expect([files.get('/p/docs/plans/x.md'), files.get('/p/docs/x.md')]).toEqual([stamped('API_KEY'), GH])
+  await $.prompt.attachment({ type: 'plan_mode', text: 'x', origin: { kind: 'engine' } } as any)
+  for (const file_path of [at, '/p/My Docs/setup.md', '/p/packages/api/My Docs/setup.md']) await call({ tool: 'Write', file_path, content: ph('API_KEY') })
+  expect([files.get(at), files.get('/p/My Docs/setup.md'), files.get('/p/packages/api/My Docs/setup.md')]).toEqual([stamped('API_KEY'), GH, GH])
+})
+
+test('a value that a shell command or the person puts in the plan stands there as its placeholder before the next request', async ($, on) => {
+  on('prompt.attachment', () => ({ text: PLAN_SAYS[0]!(PLAN) }))
+  const toasts = toasted(on), { files, row, call } = planning($, on, { [PLAN]: `a: ${GH}\n` })
+  await $.prompt.attachment({ type: 'plan_mode', text: 'x', origin: { kind: 'engine' } } as any)
+  expect(files.get(PLAN)).toBe(`a: ${stamped('API_KEY')}\n`)
+  expect(toasts).toEqual(['redact: put placeholders in the plan for the values in it, as Claude Code sends that file to Claude'])
+  files.set(PLAN, `a: ${stamped('API_KEY')}\nb: ${GH}, not ${ph('OTHER', 9)} or ${esc('OTHER', 8)}\n`)
+  await call({ tool: 'Bash', command: `sed -i s/x/y/ ${PLAN}` }, 'done')
+  const kept = `a: ${stamped('API_KEY')}\nb: ${stamped('API_KEY')}, not ${ph('OTHER', 9)} or ${esc('OTHER', 8)}\n`
+  expect(files.get(PLAN)).toBe(kept)
+  // nothing more to do: the file is left alone
+  await row('go on')
+  expect([files.get(PLAN), toasts.length]).toEqual([kept, 2])
+})
+
+test('a plan named from the home folder is one too', async ($, on) => {
+  const { files, call } = planning($, on)
+  await call({ tool: 'Write', file_path: '~/.claude/plans/x.md', content: ph('API_KEY') })
+  expect(files.get('~/.claude/plans/x.md')).toBe(stamped('API_KEY'))
+})
+
+test('a line of a copied plan can be edited in the session that wrote the plan, and gets the value', async ($, on) => {
+  const { files, call } = planning($, on, { '/p/PLAN.md': `a: ${stamped('API_KEY')}\r\nb: 1\r\n`, '/p/x.md': `a: ${GH}\n` })
+  expect(await call({ tool: 'Read', file_path: '/p/PLAN.md' }, `1\ta: ${stamped('API_KEY')}`)).toBe(`1\ta: ${ph('API_KEY')}`)
+  for (const file_path of ['/p/PLAN.md', '/p/x.md']) await call({ tool: 'Edit', file_path, old_string: `a: ${ph('API_KEY')}`, new_string: `c: ${ph('API_KEY')}` })
+  expect([files.get('/p/PLAN.md'), files.get('/p/x.md')]).toEqual([`c: ${GH}\r\nb: 1\r\n`, `c: ${GH}\n`])
+})
+
+test('the terminal draws an answered question with its value in both places', async ($, on) => {
+  world(on, HOLDS_GH)
+  let drawn: any
+  on('ui.render', { component: 'ToolResult' }, ($$: any, e: any) => { drawn = e.props.output; const { Text } = $$.ui.resolve(e); return h(Text, {}, 'x') as any })
+  const record = (q: string) => ({ questions: [{ question: q }], answers: { [q]: 'Yes' } })
+  await $.ui.mount({ plugin: 'redact', surface: 'terminal', component: 'ToolResult', requestId: 'r1', props: { tool: 'AskUserQuestion', output: record(`Rotate ${ph('API_KEY')}?`) } } as any)
+  expect(drawn).toEqual(record(`Rotate ${GH}?`))
 })
 
 test('a private key over the lines of a patch is masked in the record', async ($, on) => {

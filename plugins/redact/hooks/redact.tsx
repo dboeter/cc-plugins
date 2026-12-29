@@ -339,7 +339,8 @@ const maskPlain = (s: string, h: Held, patterns: readonly Pattern[]) => {
   const ruled = patterns.reduce((acc, x) => between(acc, part => swap(part, h, x)), s)
   if (!holdsPh(ruled) && !h.byValue.size) return ruled
   const known = h.byValue.size ? knownOf(h) : null
-  const placeholder = (p: string) => p.startsWith(ESC) || p in h.v.ph ? p : ESC + p.slice(OPEN.length)
+  // One that names a session redact knows nothing of any more is no text about placeholders: as it stands, a call with it is refused
+  const placeholder = (p: string) => p.startsWith(ESC) || p in h.v.ph || p.includes('@') ? p : ESC + p.slice(OPEN.length)
   // what the pattern found is a held value in some spelling, so one it can't tell which it is gets a placeholder of its own
   const text = (t: string) => known ? t.replace(knownIn(known, t), m => knownPh(h, known, m) ?? mint(h, m, 'SECRET', 'rule unknown')) : t
   return ruled.split(PH_SPLIT).map((part, i) => i % 2 ? placeholder(part) : text(part)).join('')
@@ -350,16 +351,16 @@ const maskPlain = (s: string, h: Held, patterns: readonly Pattern[]) => {
 export const restore = (s: string, h: Held, missing?: Set<string>) =>
   holdsPh(s) ? s.replace(PH_OR_ESC, (p, esc: string, body: string) => esc ? '${' + body : h.v.ph[p.replace(`@${stampOf(h.id)}:`, ':')] ?? h.met?.get(p) ?? (missing?.add(p), p)) : s
 
-// ---- A plan's file. Claude Code copies it into a request, where no hook reaches, so what Claude writes there keeps its
-// placeholders, each with the session it is of.
+// ---- A plan's file. Claude Code copies it into a request, where no hook reaches, so a value in it stands as its placeholder,
+// each with the session it is of.
 const stamp = (s: string, h: Held) => s.replace(PLAIN_PH, p => p in h.v.ph ? p.replace(':?', `@${stampOf(h.id)}:?`) : p)
 // A text with those as this session's own, where it knows the value.
 const adopt = (s: string, h: Held) => s.includes('@') && holdsPh(s) ? s.replace(STAMPED, (p, n: string, of: string, label: string) => {
   const own = token(n, label), value = h.met?.get(p)
   return of === stampOf(h.id) && own in h.v.ph ? own : value === undefined ? p : mint(h, value, label, 'another session')
 }) : s
-// What an Edit replaces, as the file has it: a placeholder stands there with its session, as a value the person typed, or as
-// Claude sees it.
+// What an Edit replaces, as a file that holds such placeholders has it, a plan or a copy of one: one stands there with its
+// session, as the value, or as Claude sees it. Undefined where the file has none of these.
 const keptIn = (file: string, old: string, h: Held) => {
   let all = ['']
   for (const [i, part] of old.split(PH_SPLIT).entries()) {
@@ -367,24 +368,24 @@ const keptIn = (file: string, old: string, h: Held) => {
     const forms = value === undefined ? [part] : [stamp(part, h), value, part, ...[...h.met ?? []].flatMap(([p, v]) => v === value ? [p] : [])]
     all = all.flatMap(a => forms.map(f => a + f)).filter(a => file.includes(a)).slice(0, 50)
   }
-  return all[0] ?? stamp(old, h)
+  return all[0]
 }
 
 // the tools whose `command` a shell reads
 const SHELLS: readonly string[] = ['Bash', 'Monitor']
-// A tool's fields that go to a model (WebFetch's prompt, to the model that reads the page) or a
+// A tool's fields that go to a model (WebFetch's prompt, to the model that reads the page; the plan) or a
 // search provider (WebSearch's query), or that are shown and run nothing (a description): none
 // needs a real value, so restore leaves them masked.
-const KEPT_FIELDS: Record<string, readonly string[]> = { WebFetch: ['prompt'], WebSearch: ['query'], Bash: ['description'], Monitor: ['description'], Agent: ['description'] }
+const KEPT_FIELDS: Record<string, readonly string[]> = { ExitPlanMode: ['plan'], WebFetch: ['prompt'], WebSearch: ['query'], Bash: ['description'], Monitor: ['description'], Agent: ['description'] }
 
-// `f` over every string in a value; the same value back where nothing changed.
-const deep = (v: unknown, f: (s: string) => string): unknown => {
+// `f` over every string in a value, and its keys if `inKeys`; the same value back where nothing changed.
+const deep = (v: unknown, f: (s: string) => string, inKeys = false): unknown => {
   if (typeof v === 'string') return f(v)
-  if (Array.isArray(v)) { const a = v.map(x => deep(x, f)); return a.some((x, i) => x !== v[i]) ? a : v }
+  if (Array.isArray(v)) { const a = v.map(x => deep(x, f, inKeys)); return a.some((x, i) => x !== v[i]) ? a : v }
   if (v && typeof v === 'object') {
     const es = Object.entries(v)
-    const out = es.map(([k, x]) => [k, deep(x, f)] as const)
-    return out.some(([, x], i) => x !== es[i]![1]) ? Object.fromEntries(out) : v
+    const out = es.map(([k, x]) => [inKeys ? f(k) : k, deep(x, f, inKeys)] as const)
+    return out.some(([k, x], i) => k !== es[i]![0] || x !== es[i]![1]) ? Object.fromEntries(out) : v
   }
   return v
 }
@@ -485,15 +486,16 @@ export const migrate = (t: string) => {
 // about with their values in them; `reach` says how near a call came to the store, until its row is kept, `recorded` names
 // the calls whose row is made of a masked record, `tasks` has the command of an output that comes back later, by its id,
 // and `calls` what tool.call knew of a call now running. `again` has the folders whose env files are to be read again after
-// "forget all". `preamble` has the shell commands of a skill that is loading, by its name. `withheld` is why the person was
-// last told that a row was left out.
+// "forget all". `preamble` has the shell commands of a skill that is loading, by its name. `plans` has the plan files
+// Claude Code named, each with its time and size once settled. `withheld` is why the person was last told that a row was
+// left out.
 type Tab = 'session' | 'rules'
 // help and guide open Session with its help shown: the Help tab became a toggle on each tab
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
 // A value from the rules file's `values`: its text, label, ignoreCase, and its index in the raw list
 type Val = { text: string; label: string; ci: boolean; at: number }
 type Kept = { rules: unknown[]; compiled: Pattern[]; loose: number[]; warned: Set<string>; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; done: Promise<void> }; bang?: string; again?: string[]; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; calls: Map<string, { source?: Source; isCarrying: boolean }>; preamble: Map<string, string>; homes?: Promise<Homes>; others?: Others; withheld?: string; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; done: Promise<void> }; bang?: string; again?: string[]; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; calls: Map<string, { source?: Source; isCarrying: boolean }>; preamble: Map<string, string>; plans: Map<string, string>; homes?: Promise<Homes>; others?: Others; withheld?: string; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -720,13 +722,12 @@ const hold = async ($: EngineInterface, k: Kept) => {
   }
   return k.vault.held
 }
-// Reads the values behind another session's placeholders in a text from that session's vault. Only for what comes from a plan's
-// file, and for a prompt, as Claude Code puts a plan in the first one of a new session: no other text gets this session
-// another one's values.
-const meet = async ($: EngineInterface, k: Kept, s: string, source?: Source) => {
+// Reads the values behind another session's placeholders in a text from that session's vault: a plan of it, a copy of one, or
+// the first prompt of a new session that carries one out. This session gets placeholders of its own for them.
+const meet = async ($: EngineInterface, k: Kept, s: string) => {
   if (s.search(STAMPED) < 0) return
   const h = await hold($, k), all = [...s.matchAll(STAMPED)].filter(m => m[2] !== stampOf(h.id) && !h.met?.has(m[0]))
-  if (!all.length || (source && !await isOfPlan($, k, source))) return
+  if (!all.length) return
   const keys = (await $.store.keys()).filter(key => key.startsWith(VAULT))
   for (const of of new Set(all.map(m => m[2]!))) {
     const key = keys.find(x => stampOf(x.slice(VAULT.length)) === of), v: any = key === undefined ? undefined : await $.store.get(key)
@@ -1369,11 +1370,12 @@ const envRead = async ($: EngineInterface, k: Kept, again = false, dir?: string)
 }
 // One hook's masking: the session's vault with the file's rules that are on, then the settings'.
 // The file's values are seeded here too, so one added mid-turn masks the next tool result; seedValues
-// returns at once while the session id and the file's text are unchanged.
-const masker = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[]) => {
+// returns at once while the session id and the file's text are unchanged. `text`: what is to be masked, for `meet`.
+const masker = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], text = '') => {
   await sync($, k)
   await seedValues($, k)
   await envRead($, k)
+  await meet($, k, text)
   const h = await hold($, k)
   const patterns = [...k.compiled, ...fixed]
   return { h, m: (s: string) => mask(s, h, patterns), done: async () => { await keep($, k, h); k.withheld = undefined; badge($, k, h) } }
@@ -1410,8 +1412,8 @@ export const REREAD = 'This file holds a masked value, so the note that you have
 const recorded = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], e: { tool: string; tool_use_id?: string }, r: ToolCallResult, isCarrying: boolean, reach: Reach): Promise<ToolCallResult> => {
   if (r.deny !== undefined || r.isError || r.result === undefined || BESIDE.test(e.tool)) return r
   try {
-    const { h, m, done } = await masker($, k, fixed)
-    const result = inRecord(r.result, BY_AGENT.test(e.tool) ? m : await covering($, k, h, m, reach, true, textsIn(r.result).join('\n')))
+    const text = textsIn(r.result).join('\n'), { h, m, done } = await masker($, k, fixed, text)
+    const result = inRecord(r.result, BY_AGENT.test(e.tool) ? m : await covering($, k, h, m, reach, true, text))
     await done()
     if (result === r.result) return r
     // the row is made from this record, so it holds this session's placeholders by now
@@ -1422,20 +1424,30 @@ const recorded = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], 
     return r
   }
 }
-// Whether a path is a plan's, in the folder Claude Code keeps them in or the one the settings name. A plan is Claude's own
-// text: Claude Code copies it into a request, so what Claude writes there keeps its placeholders.
+// Whether a path is a plan's: one that Claude Code named, wherever the settings put it, or any in the folder it keeps them in.
 const isPlan = async ($: EngineInterface, k: Kept, path: unknown) => {
   if (typeof path !== 'string' || !path.endsWith('.md')) return false
-  const at = join(join(await $.session.cwd().catch(() => '/'), '.'), path), own = await $.settings.read({ key: 'plansDirectory' }).catch(() => undefined)
-  // Claude Code takes a relative folder from the project's, which the shell may have left
-  return (await homes($, k)).config.some(c => at.startsWith(`${c}/plans/`)) || (typeof own === 'string' && !!own && parent(at).endsWith(join('/', own)))
+  const { vars, config } = await homes($, k), cwd = join(await $.session.cwd().catch(() => '/'), '.')
+  return readings(path, vars).some(p => k.plans.has(join(cwd, p)) || config.some(c => join(cwd, p).startsWith(`${c}/plans/`)))
 }
-
-// Whether a call reads a plan, or looks through a folder of them.
-const isOfPlan = async ($: EngineInterface, k: Kept, s: Source) => {
-  const { paths, bases } = await commandAt($, k, s.command ?? '')
-  for (const p of [...s.names, ...paths].slice(0, 100)) for (const b of bases) if (await isPlan($, k, join(b, p)) || await isPlan($, k, `${join(b, p)}/x.md`)) return true
-  return false
+// The plan's file as Claude Code names it in what it says of plan mode: `… create your plan at PATH`, `plan file (PATH)`.
+const PLAN_AT = /\bplan file\b[^\n]{0,120}?(?:\bat:? |\()((?:\/|[A-Za-z]:[\\/])[^\n]{1,400}?\.md)(?![\w-])/i
+// Puts what redact masks in a plan's file as its placeholder there, before Claude Code copies that file into a request:
+// Claude's own Write and Edit do so already (tool.call), a shell command or the person may have put the value itself in it.
+// A failure is logged, never thrown, as a row waits for it.
+const settlePlans = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[]) => {
+  for (const [at, was] of k.plans) try {
+    const st = await $.fs.stat(at).catch(() => undefined), sig = st ? `${st.mtimeMs}:${st.size}` : ''
+    if (sig === was) continue
+    k.plans.set(at, sig)
+    if (!st) continue
+    const text = String(await $.fs.read(at)), { h, m, done } = await masker($, k, fixed), safe = between(text, part => stamp(m(part), h))
+    if (safe === text) continue
+    await done()
+    await $.fs.write(at, safe)
+    k.plans.set(at, '')
+    told($, 'redact: put placeholders in the plan for the values in it, as Claude Code sends that file to Claude')
+  } catch (err) { $.ui.log(`redact: a plan's file not read or written: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
 }
 
 // Tamper guard: what decides this plugin's masking, kept out of the model's reach. The patterns
@@ -1501,7 +1513,7 @@ export const register: Register = (on, options) => {
   const fromSettings = compile(settings.flatMap(line => lineFault(line) ? [] : [read(line)]), 'pattern from settings')
   const skipped = settings.flatMap((src, i) => lineFault(src) ? [`#${i + 1}`] : [])
   // note: the pane's answer to its last add, remove or forget
-  const kept: Kept = { rules: [], compiled: [], loose: [], warned: new Set(), note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), reach: new Map(), recorded: new Set(), tasks: new Map(), calls: new Map(), preamble: new Map(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
+  const kept: Kept = { rules: [], compiled: [], loose: [], warned: new Set(), note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), reach: new Map(), recorded: new Set(), tasks: new Map(), calls: new Map(), preamble: new Map(), plans: new Map(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
   // The tamper guard is off while redact is being developed (it refuses the work on its own
   // files); the tests turn it on with this undeclared option. Default it back to on before release.
   const guarded = options.guard === true
@@ -1551,8 +1563,7 @@ export const register: Register = (on, options) => {
     // an env file changed since the last prompt masks from this one on
     await envRead($, kept, true)
     if (e.command) return next(e)
-    await meet($, kept, e.text)
-    const { m, done } = await masker($, kept, fromSettings)
+    const { m, done } = await masker($, kept, fromSettings, e.text)
     const text = m(e.text)
     await done()
     return next(text === e.text ? e : { ...e, text })
@@ -1561,7 +1572,7 @@ export const register: Register = (on, options) => {
   // /redact's own arguments are a rule for the rules file, not text for the model.
   on('command.run', async ($, e, next) => {
     if (e.command === 'redact' || !e.args) return next(e)
-    const { m, done } = await masker($, kept, fromSettings)
+    const { m, done } = await masker($, kept, fromSettings, e.args)
     const args = m(e.args)
     await done()
     return next(args === e.args ? e : { ...e, args })
@@ -1581,7 +1592,7 @@ export const register: Register = (on, options) => {
     kept.preamble.delete(e.skill)
     const source: Source | undefined = command === undefined ? undefined : { names: [command], command, isRun: true }
     if (source) await envTouched($, kept, source, r.text)
-    const { h, m, done } = await masker($, kept, fromSettings)
+    const { h, m, done } = await masker($, kept, fromSettings, r.text)
     const text = (source ? await covering($, kept, h, m, await reached($, kept, source, r.text), true, r.text) : m)(r.text)
     await done()
     return text === r.text ? r : { ...r, text }
@@ -1591,7 +1602,7 @@ export const register: Register = (on, options) => {
   // text leaves the files behind it unknown, so the engine renders nothing again from them.
   on('prompt.context', async ($, e, next) => {
     const r = await next(e)
-    const { m, done } = await masker($, kept, fromSettings)
+    const { m, done } = await masker($, kept, fromSettings, r.blocks.map(b => b.text).join('\n'))
     const blocks = r.blocks.map(b => { const text = m(b.text); return text === b.text ? b : { ...b, text } })
     await done()
     return blocks.some((b, i) => b !== r.blocks[i]) ? { ...r, blocks } : r
@@ -1644,9 +1655,11 @@ export const register: Register = (on, options) => {
     if (typeof r.text !== 'string') return r
     // an @apps/web/.env, lines of one selected in an editor, or an output saved with values of another session in it
     const { source, printed } = rowSource(kept, r.text)
-    await meet($, kept, r.text, printed === undefined ? undefined : source)
+    // plan mode's own words name the plan's file
+    const plan = e.type.startsWith('plan') ? PLAN_AT.exec(r.text)?.[1] : undefined
+    if (plan) { note(kept.plans, join('/', plan), ''); await settlePlans($, kept, fromSettings) }
     await envTouched($, kept, source, printed)
-    const { h, m, done } = await masker($, kept, fromSettings)
+    const { h, m, done } = await masker($, kept, fromSettings, r.text)
     // a prompt that waited or an agent's report was masked before; what a file or a command printed was not
     const isRaw = printed !== undefined, reach = isRaw ? await reached($, kept, source, printed) : undefined
     const text = (await covering($, kept, h, m, reach, isRaw, r.text))(r.text)
@@ -1678,11 +1691,12 @@ export const register: Register = (on, options) => {
     // a prompt that names an env file, a ! command or a Monitor's line; a tool's answer had this at tool.call
     if (e.origin.kind !== 'tool') {
       const { source, printed } = rowSource(kept, all)
-      if (printed !== undefined || e.door === 'prompt' || e.door === 'queue') await meet($, kept, all, printed === undefined ? undefined : source)
       await envTouched($, kept, source, printed)
       if (printed !== undefined) { reach = await reached($, kept, source, printed); isRaw = e.door === 'command' || e.door === 'queue' }
     }
-    const { h, m, done } = await masker($, kept, fromSettings)
+    // the next answer can be the one that carries the plan
+    if (kept.plans.size && (e.door === 'tool-result' || e.door === 'prompt')) await settlePlans($, kept, fromSettings)
+    const { h, m, done } = await masker($, kept, fromSettings, all)
     // what an agent or the model wrote holds no value it never saw
     const isTheirs = e.door === 'compaction' || (e.origin.kind === 'tool' && BY_AGENT.test(e.origin.tool)) || (e.door === 'delivery' && !reach)
     const content = blocks(scrubbed, isTheirs ? m : await covering($, kept, h, m, reach, isRaw, all))
@@ -1721,9 +1735,14 @@ export const register: Register = (on, options) => {
     const h = open ? await hold($, kept) : undefined
     const missing = new Set<string>()
     const at = (e as any).file_path, texts = h && WRITES[e.tool] && await isPlan($, kept, at) ? WRITES[e.tool]! : []
-    const file = texts.includes('old_string') ? await $.fs.read(at).then(String, () => '') : ''
-    const planned = (k: string, s: string) => k === 'old_string' ? keptIn(file, adopt(s, h!), h!) : stamp(adopt(s, h!), h!)
-    const input = !h ? e : Object.fromEntries(Object.entries(e).map(([k, x]) => [k, KEPT_FIELDS[e.tool]?.includes(k) ? x : texts.includes(k) && typeof x === 'string' ? planned(k, x) : deep(x, s => restore(s, h, missing))])) as typeof e
+    // a file that holds such placeholders, a plan or a copy of one, has what an Edit replaces in one of several forms
+    const file = h && e.tool === 'Edit' && holdsPh(e.old_string) ? await $.fs.read(at).then(t => String(t).replaceAll('\r\n', '\n'), () => '') : '', isStamped = file.search(STAMPED) >= 0
+    const field = (k: string, x: unknown) => {
+      if (KEPT_FIELDS[e.tool]?.includes(k)) return x
+      if (k === 'old_string' && typeof x === 'string' && (texts.length || isStamped)) { const old = keptIn(file, adopt(x, h!), h!); if (old !== undefined) return old }
+      return texts.includes(k) && typeof x === 'string' ? stamp(adopt(x, h!), h!) : deep(x, s => restore(s, h!, missing))
+    }
+    const input = !h ? e : Object.fromEntries(Object.entries(e).map(([k, x]) => [k, field(k, x)])) as typeof e
     if (missing.size) {
       const names = [...missing].join(', ')
       const isNo = missing.size > 1 ? 'are no placeholders' : 'is no placeholder'
@@ -1765,7 +1784,6 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     const { tool, tool_use_id: id, agentId: _agent, ...given } = e as any, call = kept.calls.get(id ?? ''), source = call ? call.source : sourceOf(kept, tool, given)
     const printed = r.deny ?? r.text ?? textsIn(r.result).join('\n')
-    await meet($, kept, printed, tool === 'ExitPlanMode' ? undefined : source ?? { names: [] })
     let reach: Reach
     if (source) {
       await envTouched($, kept, source, printed)
@@ -1823,7 +1841,8 @@ export const register: Register = (on, options) => {
   })
   on('ui.render', { component: 'ToolResult' }, async ($, e, next) => {
     const f = await draw($, kept, e.surface, e.props.output)
-    return next(f ? { ...e, props: { ...e.props, output: deep(e.props.output, f) } } : e)
+    // the answers to questions stand under their questions
+    return next(f ? { ...e, props: { ...e.props, output: deep(e.props.output, f, true) } } : e)
   })
   // the engine's guess at the next prompt, in the box: submitted, it is masked again. The event
   // names no surface and the engine sends the text on to attached clients, so values come back

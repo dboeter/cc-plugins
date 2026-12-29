@@ -120,6 +120,19 @@ const scenarios = {
     check('another session that carries it out writes the value it means, not its own of that number', w.text('out.txt') === `${PW} ${other}` ? [...next.sent(PW), ...next.sent(other)] : [`${w.text('out.txt')}`])
     check('a line of it with a value the person typed can be edited', fs.readFileSync(file, 'utf8').includes(' there\n') ? [] : [next.result('Edit').slice(0, 200)])
 
+    // a value that a shell command puts in the plan, where the settings keep plans in the project itself
+    const shelled = world(TWO, { '.claude/settings.json': JSON.stringify({ plansDirectory: '.' }) }), named = t => / at (\/\S+\.md) using/.exec(t)?.[1] ?? '/nope'
+    const typed = await shelled.run('plan it', [use('Write', t => ({ file_path: named(t), content: '# Plan\nset it to TODO\n' }), 'Write'), use('Bash', t => ({ command: `sed -i "s/TODO/${ONE_PH}/" ${named(t)}`, description: 'fill it in' }), 'Bash'), use('ExitPlanMode', {}, 'Exit'), say('done')],
+      { ...allow, args: [...allow.args, '--allowedTools', 'Bash(sed:*)'], env: { CLAUDE_CODE_AUTO_MODE_SERVER: '0' }, own: b => JSON.stringify(b.messages).includes('<severity>N</severity>') ? '<severity>0</severity>' : undefined })
+    check('a value that a shell command puts in a plan stays out of the request that carries it', typed.result('Exit').includes(`set it to ${ONE_PH}`) ? typed.sent(PW) : [typed.result('Bash').slice(0, 120), typed.result('Exit').slice(-120)])
+
+    // a copy of the plan in the project, edited by the session that wrote it and carried out by another
+    fs.copyFileSync(file, w.at('PLAN.md'))
+    const own = await w.run('edit the copy', [use('Read', { file_path: w.at('PLAN.md') }, 'Read'), use('Edit', { file_path: w.at('PLAN.md'), old_string: `set it to ${ONE_PH}`, new_string: `set K to ${ONE_PH}` }, 'Edit'), say('done')], { args: [...BYPASS, '--resume', run.id] })
+    fs.copyFileSync(file, w.at('COPY.md'))
+    const later = await w.run('carry it out', [use('Read', { file_path: w.at('COPY.md') }, 'Read'), use('Write', t => ({ file_path: w.at('copied.txt'), content: set(t) }), 'Write'), say('done')], { args: BYPASS })
+    check('a copy of a plan in the project can be edited and carried out', fs.readFileSync(w.at('PLAN.md'), 'utf8').includes(`set K to ${PW}\n`) && w.text('copied.txt') === PW ? [...own.sent(PW), ...later.sent(PW)] : [own.result('Edit').slice(0, 120), `${w.text('copied.txt')}`])
+
     // "clear context" in the terminal: a new session, whose first prompt is the plan
     if (!hasTmux()) return
     const ruled = 'acme_Tt5Uu6Vv7Ww8', mine = 'acme_Xx9Yy8Zz7Aa6', isNew = t => t.includes('Implement the following plan')
