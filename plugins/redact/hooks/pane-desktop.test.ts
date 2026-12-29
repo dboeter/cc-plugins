@@ -7,6 +7,8 @@ import { DAY, PROPS, RULES, file, mount, world } from './pane-helpers'
 // Fixtures split as in redact.test.ts, so no literal is secret-shaped.
 const GH = 'ghp_' + 'a'.repeat(36)
 const PASS = 'hunter2' + 'isgood'
+// too short to be masked inside a word
+const SHORT = 'hunt' + 'er2x'
 const ph = (label: string, n = 1) => '${REDACT_' + n + ':?' + label + '}'
 const ON = EXAMPLES.map(r => ({ ...r, enabled: true }))
 const TWO = { 'vault:s1': { at: 39 * DAY, n: 2, ph: { [ph('API_KEY')]: GH, [ph('SECRET')]: PASS }, by: { [ph('SECRET')]: 'rule: pass' } } }
@@ -121,9 +123,11 @@ test('menu: mask the selection puts it in the vault, so later text masks it, and
   const m = await menu($, { selection: { text: `  ${PASS}\n` } })
   await m.press({ key: 'redact-mask' })
   expect((store.get('vault:s1') as any).ph[ph('SECRET')]).toBe(PASS)
-  expect(toasts.at(-1)).toMatch(new RegExp(`masked as ${ph('SECRET').replace(/[${}?]/g, '\\$&')}: this exact text, as a whole word, from now on.*already sent`))
+  expect(toasts.at(-1)).toMatch(new RegExp(`masked as ${ph('SECRET').replace(/[${}?]/g, '\\$&')}: this exact text, wherever it stands, from now on.*already sent`))
   await $.prompt.submit({ text: `log in with ${PASS}`, origin: { kind: 'composer' } } as any)
   expect(sent).toBe(`log in with ${ph('SECRET')}`)
+  await (await menu($, { selection: { text: SHORT } })).press({ key: 'redact-mask' })
+  expect(toasts.at(-1)).toContain('this exact text, as a whole word, from now on')
 })
 
 test('menu: a value already masked is not masked twice', async ($, on) => {
@@ -245,12 +249,18 @@ const testOn = async ($: any, on: any, sample: string, entries: Record<string, u
   return { m, all: (await texts(m)).join('\n'), field: (await m.find({ key: 'test' }))?.props.value }
 }
 
-test('a held value inside a word: hidden in the field and the preview, and a warning that Claude gets it as is', async ($, on) => {
-  const { all, field } = await testOn($, on, `tok_${PASS}`)
+test('a held value inside a word: hidden in the field and the preview, and for a short one a warning that Claude gets it as is', async ($, on) => {
+  const { all, field } = await testOn($, on, `tok_${SHORT}`, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('SECRET')]: SHORT } } })
   expect(field).toBe('')
-  expect(all).not.toContain(PASS)
+  expect(all).not.toContain(SHORT)
   expect(all).toContain(`Claude gets: tok_${ph('SECRET')}`)
   expect(all).toMatch(/Claude gets it as it is/)
+})
+
+test('a long mixed value inside a word is masked, so there is no warning', async ($, on) => {
+  const { all } = await testOn($, on, `tok_${PASS}`)
+  expect(all).toContain(`Claude gets: tok_${ph('SECRET')}`)
+  expect(all).not.toMatch(/Claude gets it as it is/)
 })
 
 test('a held placeholder beside its raw value: the new match still counts', async ($, on) => {
@@ -280,12 +290,12 @@ test('desktop: a rule written around a held value (\\bV\\b) shows its placeholde
   expect((await texts(m)).join('\n')).not.toContain(PASS)
 })
 
-test('the /redact test toast hides a held value inside a word and says Claude gets it as is', async ($, on) => {
-  world(on, TWO, { [RULES]: file(ON) })
+test('the /redact test toast hides a short held value inside a word and says Claude gets it as is', async ($, on) => {
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('SECRET')]: SHORT } } }, { [RULES]: file(ON) })
   on('ui.open', () => ({ value: { isPlaced: true } }) as any)
   const toasts = toasted(on)
-  await $.command.run({ command: 'redact', args: `test tok_${PASS} and ${GH}` } as any)
-  expect(toasts.at(-1)).not.toContain(PASS)
+  await $.command.run({ command: 'redact', args: `test tok_${SHORT} and ${GH}` } as any)
+  expect(toasts.at(-1)).not.toContain(SHORT)
   expect(toasts.at(-1)).toMatch(/Claude gets it as it is/)
 })
 

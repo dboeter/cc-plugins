@@ -40,9 +40,11 @@ type Rule = { name?: string; pattern: string; replacement: string; enabled?: boo
 // row withheld. The speed test in redact.test.ts pins this. A real-looking token here would trip
 // the pre-push secret scan, so the names describe a match rather than show one.
 export const EXAMPLES: Rule[] = [
-  // JS copy of ~/dotagents/scripts/git-hooks/lib/secret-content.ere's vendor shapes (plus hf_, ya29.)
+  // JS copy of ~/dotagents/scripts/git-hooks/lib/secret-content.ere's vendor shapes (plus hf_, ya29.).
+  // Starts apart from letters and digits, so not in `disk-encryption-…`, or right after what ends in
+  // one but is no part of a word: a colour code, a JSON escape, a URL's `%3D`, mysql's `-p`.
   { name: 'Example: API keys and tokens (sk-, ghp_, AKIA, xoxb-, JWTs and more)',
-    pattern: /\b(?:sk-[\w-]{20,}|gh[pousr]_\w{36,}|github_pat_\w{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[abprs]-[\w-]{10,}|AIza[\w-]{35}|[sr]k_(?:live|test)_[0-9A-Za-z]{24,}|glpat-[\w-]{20,}|npm_[A-Za-z0-9]{36}|dckr_pat_[\w-]{20,}|SG\.[\w-]{20,}\.[\w-]{20,}|hf_[A-Za-z0-9]{30,}|ya29\.[\w-]{20,}|eyJ[\w-]{1,512}\.[\w-]+\.[\w-]+)/.source,
+    pattern: /(?:(?<![A-Za-z0-9])|(?<=\x1b\[[\d;]{0,20}m|\\(?:[bfnrt]|u[\dA-Fa-f]{4})|%[\dA-Fa-f]{2}|(?<![\w-])-p))(?:sk-[\w-]{20,}|gh[pousr]_\w{36,}|github_pat_\w{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[abprs]-[\w-]{10,}|AIza[\w-]{35}|[sr]k_(?:live|test)_[0-9A-Za-z]{24,}|glpat-[\w-]{20,}|npm_[A-Za-z0-9]{36}|dckr_pat_[\w-]{20,}|SG\.[\w-]{20,}\.[\w-]{20,}|hf_[A-Za-z0-9]{30,}|ya29\.[\w-]{20,}|eyJ[\w-]{1,512}\.[\w-]+\.[\w-]+)/.source,
     replacement: 'API_KEY', enabled: false },
   // Starts where a run of address characters does, so a local part past 64 is left whole rather
   // than cut. Not `git@`, a git host's ssh user; a TLD of letters leaves `react@18.2.0` alone,
@@ -130,7 +132,7 @@ const fromDraft = (d: Draft): Rule => {
 // the reverse index and the known-values pattern, both rebuilt from `ph`, and whether it changed
 // since it was saved. `known` is undefined until knownOf builds it, null when the vault is empty.
 type Vault = { at: number; n: number; ph: Record<string, string>; by?: Record<string, string>; ci?: Record<string, true>; env?: Record<string, string>; vn?: Record<string, number> }
-type Known = { re: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string; breaks: string[] }[]; enc: Map<string, { p: string; ci: boolean }> }
+type Known = { re: RegExp; full: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string; breaks: string[] }[]; enc: Map<string, { p: string; ci: boolean }>; bent: Map<string, { p: string; ci: boolean }> }
 type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: Known | null; dirty: boolean }
 export const fresh = (id = ''): Held => ({ id, v: { at: 0, n: 0, ph: {} }, byValue: new Map(), dirty: false })
 
@@ -143,8 +145,8 @@ const caseless = (h: Held, value: string, p: string) => !!h.v.ci?.[p] || (value.
 // The highest number a fork reserves from its carried rows: far under where +1 stops counting, so
 // a vault that starts there still numbers its values apart.
 const MAX_N = 999_999_999_999
-// A variant: another spelling of a held value, as another case of a caseless one or its
-// URL-encoded text comes back. It keeps the number and adds letters (`1b`, `1c`, after `1z`
+// A variant: another spelling of a held value, as another case of a caseless one, its URL-encoded
+// text or the way JSON escapes it comes back. It keeps the number and adds letters (`1b`, `1c`, after `1z`
 // `1aa`), so Claude reads one value, and restore writes back the text that stood there: one
 // placeholder for both spellings would turn a lowercase folder into the title-case one. Letters
 // are never handed out again, as numbers are not.
@@ -209,62 +211,106 @@ const swap = (part: string, h: Held, x: Pattern) => {
 // of letters, digits and symbols (whitespace is no symbol, so a misread phrase is not one). A
 // `strong` rule, which guesses from context alone, masks only such a value.
 const strong = (s: string) => s.length >= 8 && [/[A-Za-z]/, /[0-9]/, /[^A-Za-z0-9\s]/].filter(k => k.test(s)).length >= 2
-// Every value the vault holds, longest first, as one pattern, each only where it stands apart
-// from word characters, so `abc123xy` leaves `abc123xyz` alone; null when the vault is empty.
-// Weak ones too (`hunter2`, a PIN): a value comes back in shapes no rule matches (a prompt the
-// model writes for a subagent, after restore). The price: a word or number a rule misread stays
-// masked, as a whole word, for the whole session. The lookarounds stand once, around the whole
-// alternation: around each value, the cost grew with the vault on every row (seconds at thousands).
+// Whether a value is long and mixed enough to be nothing else: 12 or more characters on one line,
+// with a letter and a digit. Such a value matches inside a word too (`tok_` and the value, a colour
+// code and the value). Any other (`hunter2`, a PIN) matches as a whole word only.
+const standsOut = (s: string) => s.length >= 12 && !s.includes('\n') && /[A-Za-z]/.test(s) && /[0-9]/.test(s)
+// Every value the vault holds, longest first, as one pattern. Weak ones too: a value comes back in
+// shapes no rule matches (a prompt the model writes for a subagent, after restore). The price: a
+// word or number a rule misread stays masked, as a whole word, for the whole session. The
+// lookarounds stand once, around a whole alternation: around each value, the cost grew with the
+// vault on every row (seconds at thousands).
 // A value also matches in the shapes it comes back in: in any case where `caseless`; URL-encoded
-// (an address's `@` as `%40`); and, spanning lines, with its lines apart by `\r?\n` and a prefix
-// (Read's line number, grep -n's `path:12:` or `12-`, an indent). The prefix is at most 80
-// characters and ends on a non-word one, so a line run into a word is not the value's line.
-// Base64 and a `_` beside the value are not matched (ROADMAP). `multi` maps a match spanning
-// lines to its value's placeholder, or to a variant of its lines in another case, the prefixes
-// left out; `alt` (another case) and `enc` (encoded) map a match to its value's placeholder,
-// from which mask mints the match a variant, so restore gives back the text as it stood.
+// (an address's `@` as `%40`); as JSON or a shell escapes it (`bend`); and, spanning lines, with its
+// lines apart by `\r?\n` and a prefix (Read's line number, grep -n's `path:12:` or `12-`, an
+// indent), or by the `\n` that JSON or an env file writes for one. The prefix is at most 80
+// characters and ends on a non-word one, so a line run into a word is not the value's line. A
+// value that holds such `\n` itself, a private key on one line of an env file, matches both ways
+// too. Base64 is not matched (ROADMAP). `re` leaves out what only a text with a backslash in it can
+// hold, `full` has it all. `multi` maps a match spanning lines to its value's placeholder, or to a
+// variant of its lines as they stood, the prefixes left out; `alt` (another case), `enc` (encoded)
+// and `bent` (escaped) map a match to its value's placeholder, from which mask mints the match a
+// variant, so restore gives back the text as it stood.
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')
 const anyCase = (src: string) => src.replace(/[A-Za-z]/g, c => `[${c.toLowerCase()}${c.toUpperCase()}]`)
+// a character JSON or a shell may write otherwise: as it is, behind backslashes (JSON within JSON
+// doubles them), as \u00xx, or a ' as the '\'' that ends and reopens single quotes
+const BENDS = /(\\+|["'\/&<>+=`$\t]|[^\x00-\x7f])/
+const bend = (s: string, src: (t: string) => string) => s.split(BENDS).map((t, i) => {
+  if (i % 2 === 0) return src(t)
+  if (t[0] === '\\') return `\\\\{${t.length},${8 * t.length}}`
+  const more = t === "'" ? "|'\\\\{1,2}''" : t === '\t' ? '|\\\\{1,8}t' : ''
+  return `(?:\\\\{0,8}${escape(t)}|\\\\{1,8}u${anyCase(t.charCodeAt(0).toString(16).padStart(4, '0'))}${more})`
+}).join('')
+// a text with all of that undone, the same for a value and any way it is escaped
+const unbend = (s: string) => s.replace(/'\\+''/g, "'").replace(/\\+u([0-9a-fA-F]{4})/g, (_, x) => String.fromCharCode(parseInt(x, 16))).replace(/\\+t/g, '\t').replace(/\\+/g, '')
+// a line break, or one written as `\n`
+const BREAK = /\r?\n|(?:\\r)?\\n/
 const LINE_GAP = '\\r?\\n(?:[^\\n]{0,79}?[^\\w\\n])?'
+const BENT_GAP = `${LINE_GAP}|\\\\{1,8}(?:r\\\\{1,8})?n`
 const encoded = (v: string) => { try { return encodeURIComponent(v) } catch { return v } } // a lone surrogate throws
 const knownOf = (h: Held) => {
   if (h.known !== undefined) return h.known
   if (!h.byValue.size) return h.known = null
-  const forms: { text: string; src: string }[] = [], alt = new Map<string, string>(), multi: Known['multi'] = [], enc: Known['enc'] = new Map()
+  // `src` as `re` has a form, `full` as `full` has it
+  type Form = { text: string; src?: string; full: string }
+  const spans: Form[] = [], anywhere: Form[] = [], words: Form[] = []
+  const alt = new Map<string, string>(), multi: Known['multi'] = [], enc: Known['enc'] = new Map(), bent: Known['bent'] = new Map()
   for (const [v, p] of h.byValue) {
     const ci = caseless(h, v, p)
     const src = (t: string) => ci ? anyCase(escape(t)) : escape(t)
-    if (v.includes('\n')) {
-      const lines = v.split(/\r?\n/)
-      forms.push({ text: v, src: lines.map(src).join(LINE_GAP) })
-      // each line captured, so knownPh can read the match's spelling without its prefixes
-      multi.push({ re: new RegExp(`^${lines.map(l => `(${src(l)})`).join(LINE_GAP)}$`), p, breaks: v.match(/\r?\n/g)! })
-    } else forms.push({ text: v, src: src(v) })
+    const add = (text: string, full: string) => (standsOut(text) ? anywhere : words).push({ text, src: src(text), full })
+    const isBent = BENDS.test(v), full = isBent ? bend(v, src) : src(v)
+    const lines = v.split(BREAK), breaks = v.match(new RegExp(BREAK, 'g')) ?? []
+    while (lines.length > 2 && !lines.at(-1)) lines.pop()
+    // `\n` within a short value is more likely part of a path
+    if (v.includes('\n') || (breaks.length && v.length >= 40)) {
+      const has = (gap: string, one: (l: string) => string) => lines.map(one).join(gap)
+      spans.push({ text: v, src: src(v), full })
+      spans.push({ text: v, src: has(LINE_GAP, src), full: has(`(?:${BENT_GAP})`, l => bend(l, src)) })
+      // each line and what stands between two captured, so knownPh can read the match without its prefixes
+      multi.push({ re: new RegExp(`^${has(`(${BENT_GAP})`, l => `(${bend(l, src)})`)}$`), p, breaks })
+    } else add(v, full)
     if (ci) alt.set(v.toLowerCase(), p)
+    if (isBent) { const u = unbend(v); bent.set(ci ? u.toLowerCase() : u, { p, ci }) }
     const e = encoded(v)
-    if (e !== v) { forms.push({ text: e, src: src(e) }); enc.set(ci ? e.toLowerCase() : e, { p, ci }) }
+    if (e !== v) { add(e, src(e)); enc.set(ci ? e.toLowerCase() : e, { p, ci }) }
   }
-  forms.sort((a, b) => b.text.length - a.text.length)
-  return h.known = { re: new RegExp('(?<!\\w)(?:' + forms.map(f => f.src).join('|') + ')(?!\\w)', 'g'), alt, multi, enc }
+  // those spanning lines first, as a line of one can be a value of its own; then the ones matched
+  // anywhere, which no shorter whole word can then split
+  const pattern = (of: (f: Form) => string) => {
+    const any = (forms: Form[]) => forms.sort((a, b) => b.text.length - a.text.length).map(of).join('|')
+    const apart = (forms: Form[]) => forms.length ? [`(?<!\\w)(?:${any(forms)})(?!\\w)`] : []
+    return new RegExp([...apart(spans), ...anywhere.length ? [any(anywhere)] : [], ...apart(words)].join('|'), 'g')
+  }
+  return h.known = { re: pattern(f => f.src!), full: pattern(f => f.full), alt, multi, enc, bent }
 }
-// the placeholder a known-values match stands for; another case of a caseless value, or an
-// encoded match, gets a variant of its value's placeholder, under its `by`
-// A match spanning lines restores to its lines alone, rejoined with the value's own line breaks:
-// the prefixes (a line number, an indent) are how a tool showed it, not part of it.
+const knownIn = (k: Known, s: string) => s.includes('\\') ? k.full : k.re
+// A match spanning lines restores to its lines alone, as they stood: the prefixes (a line number, an
+// indent) are how a tool showed it, not part of it. Where the value has line breaks of its own, a
+// line break in the match is that one.
 const spanned = (h: Held, k: Known, m: string) => {
+  if (!/[\n\\]/.test(m)) return
   for (const x of k.multi) {
     const r = x.re.exec(m)
     if (!r) continue
-    const text = r.slice(1).map((line, i) => (i ? x.breaks[i - 1] : '') + line).join('')
-    return text === h.v.ph[x.p] ? x.p : mint(h, text, labelOf(x.p), h.v.by?.[x.p] ?? 'rule unknown', !!h.v.ci?.[x.p], x.p)
+    let stood = r[1]!
+    for (let i = 2; i < r.length; i += 2) {
+      const gap = r[i]!, own = x.breaks[i / 2 - 1]!
+      stood += (gap[0] === '\\' ? gap : own[0] === '\\' ? /^\r?\n/.exec(gap)![0] : own) + r[i + 1]
+    }
+    return stood === h.v.ph[x.p] ? x.p : mint(h, stood, labelOf(x.p), h.v.by?.[x.p] ?? 'rule unknown', !!h.v.ci?.[x.p], x.p)
   }
 }
+// the placeholder a known-values match stands for; another spelling of a value gets a variant of
+// its placeholder, under its `by`
 const knownPh = (h: Held, k: Known, m: string) => {
   const p = h.byValue.get(m) ?? spanned(h, k, m)
   if (p) return p
   const q = k.alt.get(m.toLowerCase())
   if (q) return mint(h, m, labelOf(q), h.v.by?.[q] ?? 'rule unknown', !!h.v.ci?.[q], q)
-  const e = k.enc.get(m) ?? k.enc.get(m.toLowerCase())
+  const u = unbend(m)
+  const e = k.enc.get(m) ?? k.enc.get(m.toLowerCase()) ?? k.bent.get(u) ?? k.bent.get(u.toLowerCase())
   return e && mint(h, m, labelOf(e.p), h.v.by?.[e.p] ?? 'rule unknown', e.ci, e.p)
 }
 
@@ -282,7 +328,7 @@ export const mask = (s: string, h: Held, patterns: readonly Pattern[]) => {
   if (!holdsPh(ruled) && !h.byValue.size) return ruled
   const known = h.byValue.size ? knownOf(h) : null
   const placeholder = (p: string) => p.startsWith(ESC) || p in h.v.ph ? p : ESC + p.slice(OPEN.length)
-  const text = (t: string) => known ? t.replace(known.re, m => knownPh(h, known, m) ?? m) : t
+  const text = (t: string) => known ? t.replace(knownIn(known, t), m => knownPh(h, known, m) ?? m) : t
   return ruled.split(PH_SPLIT).map((part, i) => i % 2 ? placeholder(part) : text(part)).join('')
 }
 
@@ -690,7 +736,7 @@ const forgetAll = async ($: EngineInterface, k: Kept) => {
 }
 // Text the person picked to mask, as the desktop's right-click menu hands it: trimmed, and only
 // what a rule could have masked (a letter or digit, no placeholder or part of one in it). 4
-// characters at least: a picked value masks as a whole word all session, so a slip onto `a` or
+// characters at least: a picked value masks all session, a short one as a whole word, so a slip onto `a` or
 // `the` would hide that word everywhere. 16 KB at most (a private key fits): every vault value
 // joins the pattern run over every row. No control character but tab and line breaks: the
 // terminal's pane draws a value, and a Text takes no other. Undefined otherwise.
@@ -705,16 +751,16 @@ const pickable = (s: string | undefined) => {
 const lf = (s: string) => s.replace(/\r\n?/g, '\n')
 const clean = (s: string) => s.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '�')
 // Every value the vault holds swapped for its placeholder wherever it stands, inside a word too,
-// for drawing a sample off the terminal or in a toast: whole-word masking (mask) leaves `tok_` and
-// a value as they are, and that is what Claude gets, but no value the vault holds is drawn there.
+// for drawing a sample off the terminal or in a toast: masking leaves `tok_` and a short value
+// (`standsOut`) as they are, and that is what Claude gets, but no value the vault holds is drawn there.
 const hide = (s: string, h: Held) => [...h.byValue].sort((a, b) => b[0].length - a[0].length)
   .reduce((acc, [v, p]) => between(acc, part => part.split(v).join(p)), s)
 // `s` drawn as a Text takes it with no value the vault holds in it: hidden before and after each
 // step that changes the text, so no step forms one
 const seen = (s: string, h: Held) => hide(clean(hide(lf(hide(s, h)), h)), h)
-// whether `s` still carries a value the vault holds, inside a word, where masking leaves it
+// whether `s` still carries a value the vault holds, inside a word, where masking leaves a short one
 const inside = (s: string, h: Held) => s.split(PH_SPLIT).some((part, i) => i % 2 === 0 && [...h.byValue.keys()].some(v => part.includes(v)))
-const INSIDE = 'A value already masked stands inside a word here, so Claude gets it as it is'
+const INSIDE = 'A short value already masked stands inside a word here, so Claude gets it as it is'
 // A copy of a vault to try masking on: the session's numbering, nothing written back.
 const trialOf = (h: Held): Held => ({ ...fresh(h.id), v: JSON.parse(JSON.stringify(h.v)), byValue: new Map(h.byValue), known: h.known })
 // What Claude would get from `s`, masked against a copy of the session's vault as the real masking
@@ -757,7 +803,7 @@ const pin = async ($: EngineInterface, k: Kept, value: string) => {
       try { h.v.at = await $.clock.now(); await $.store.set(VAULT + h.id, h.v); if (state() === was) h.dirty = false }
       catch { return { h, said: `masked as ${p} for now, but not saved yet: it is saved before anything more is sent to Claude` } }
     }
-    return { h, said: `masked as ${p}: this exact text, as a whole word, from now on. Rows already sent to Claude keep it` }
+    return { h, said: `masked as ${p}: this exact text, ${standsOut(value) ? 'wherever it stands' : 'as a whole word'}, from now on. Rows already sent to Claude keep it` }
   })
   k.saving = run.catch(() => {})
   const { h, said } = await run
@@ -806,7 +852,7 @@ export const SUBAGENT_NOTE = `Note: Tokens shaped like ${token('n', 'LABEL')} st
 // Claude's view marks each held value a row still carries unmasked (kept before it was masked)
 const unmasked = (h: Held) => (s: string) => {
   const known = knownOf(h)
-  return known ? between(s, part => part.replace(known.re, m => MARK + m)) : s
+  return known ? between(s, part => part.replace(knownIn(known, part), m => MARK + m)) : s
 }
 // What a transcript row is drawn through: on the terminal, its real values, or in Claude's view
 // its unmasked values marked; `undefined` where it is drawn as kept.
@@ -968,6 +1014,17 @@ export const envValues = (text: string) => text.split(/\r?\n/).flatMap(l => {
   const value = r && (r[2] ?? r[3] ?? r[4] ?? '')
   return r && value ? [{ key: r[1]!, value }] : []
 })
+// What a URL holds that is secret on its own, and comes back without the rest of it: the password in it (or in a DSN without
+// a scheme), one under a query parameter whose name says so, each as an app would print it, and the URL without its query.
+const urlParts = (v: string): { text: string; suffix: string }[] => {
+  const plain = (s: string) => { try { return decodeURIComponent(s) } catch { return s } }
+  const own = /^(?:[a-z][a-z0-9+.-]*:\/\/)?[^\s\/?#:@]*:([^\s\/?#]+)@/i.exec(v)?.[1]
+  const asked = [...v.matchAll(/[?&;]([\w.-]*(?:password|passwd|pwd|secret|token|api_?key))=([^\s&;#]+)/gi)]
+  const bare = /^[^?#]+(?=[?#])/.exec(v)?.[0]
+  return [...own ? [['PASSWORD', own]] : [], ...asked.map(m => [m[1]!.toUpperCase().replace(/[.-]/g, '_'), m[2]!])]
+    .flatMap(([name, x]) => [...new Set([plain(x!), x!])].map(text => ({ text, suffix: `_${name}` })))
+    .concat(own && bare ? [{ text: bare, suffix: '' }] : [])
+}
 // Puts each secret-shaped value of the env files at `dir` (and those its compose files name) in the vault, under its key as label
 // (`${REDACT_n:?GITHUB_TOKEN}`, ENV where the key is no label), so it is masked wherever it comes back
 // with no rule on. Only a `strong` value: `PORT=3000` or `DEBUG=true`, vaulted, would mask
@@ -986,7 +1043,7 @@ const reread = async <T,>($: EngineInterface, seen: Seen, path: string, parse: (
   return { got, changed: true }
 }
 const seed = async ($: EngineInterface, h: Held, dir: string, seen: Seen, skip: readonly string[] = []) => {
-  const before = h.byValue.size
+  let added = 0
   const base = dir.replace(/[\\/]+$/, '')
   const entries = (await $.fs.list(dir)).filter(f => f.kind !== 'dir').map(f => f.name).sort()
   const named: string[] = []
@@ -1003,14 +1060,17 @@ const seed = async ($: EngineInterface, h: Held, dir: string, seen: Seen, skip: 
     if (!changed) continue
     for (const { key, value } of got) {
       if (skip.includes(key) || !isEnvSecret(key, value)) continue
-      const label = key.toUpperCase().replace(/[.-]/g, '_')
-      const had = h.byValue.has(value)
-      const p = mint(h, value, LABEL.test(label) ? label : 'ENV', `${name}: ${key}`)
-      // a new variant keeps its base's `by`, so the key it came from is kept by being new
-      if (!had || h.v.by?.[p] === `${name}: ${key}`) (h.v.env ??= {})[p] = key
+      const upper = key.toUpperCase().replace(/[.-]/g, '_'), label = LABEL.test(upper) ? upper : 'ENV'
+      if (!h.byValue.has(value)) added++
+      for (const { text, suffix } of [{ text: value, suffix: '' }, ...urlParts(value).filter(x => isEnvSecret(key + x.suffix, x.text))]) {
+        const had = h.byValue.has(text)
+        const p = mint(h, text, label + suffix, `${name}: ${key}`)
+        // a new variant keeps its base's `by`, so the key it came from is kept by being new
+        if (!had || h.v.by?.[p] === `${name}: ${key}`) (h.v.env ??= {})[p] = key
+      }
     }
   }
-  return h.byValue.size - before
+  return added
 }
 // Puts the rules file's values in this session's vault, as `value: LABEL`; again only when the
 // session id or the rules file's text changed, so a value forgotten in the pane stays out until then.
@@ -1329,9 +1389,10 @@ export const register: Register = (on, options) => {
   // where nobody can be asked). So does a command redact changed, which auto mode's server reviewed
   // as the model wrote it. Failing, it asks too.
   on('tool.judge', async ($, e, next) => {
-    const values = [...(await hold($, kept)).byValue.keys()]
+    // as masking finds them: `dev` in `developer.mozilla.org` is no value
+    const known = knownOf(await hold($, kept))
     let carries = false
-    deep(e.input, s => { carries ||= values.some(v => s.includes(v)); return s })
+    if (known) deep(e.input, s => { carries ||= s.split(PH_SPLIT).some((part, i) => i % 2 === 0 && part.search(knownIn(known, part)) >= 0); return s })
     const hint = SHELLS.includes(e.tool) ? ' A placeholder in double quotes, not single quotes or a quoted heredoc, needs no approval of its own.' : ''
     if (kept.rewritten.has(e.tool_use_id)) return { decision: 'ask', reason: `redact: this command was changed so that the shell gets a masked value, after auto mode reviewed it.${hint}` }
     return carries ? { decision: 'ask', reason: `redact: this call carries a value it masks, so auto mode's classifier does not see it.${hint}` } : next(e)

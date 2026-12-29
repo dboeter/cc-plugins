@@ -79,12 +79,67 @@ test('distinct values get distinct numbers, and a value keeps its placeholder', 
   expect(mask(`${GH} then ${other}`, h, EX)).toBe(`${ph('API_KEY', 3)} then ${ph('EMAIL', 2)}`)
 })
 
-test('a value once matched is masked wherever it comes back, as a whole word, with no rule on', () => {
+test('a value once matched is masked wherever it comes back, inside a word too, with no rule on', () => {
   const h = fresh()
   mask('PASS=hunter2isgood', h, [pat('(?<=PASS=)\\S+')])
-  expect(mask('login hunter2isgood ok', h, [])).toBe(`login ${ph('SECRET')} ok`)
-  expect(mask('(hunter2isgood)', h, [])).toBe(`(${ph('SECRET')})`)
-  expect(mask('hunter2isgoods and xhunter2isgood', h, [])).toBe('hunter2isgoods and xhunter2isgood')
+  for (const [before, after] of [['login ', ' ok'], ['(', ')'], ['tok_', '_x'], ['config', ''], ['', 's'], ['-p', ' -h db'], ['password%3D', '&x=1'], ['\u001b[32m', '\u001b[0m'], ['"a\\n', '\\nb"']] as const)
+    expect(mask(`${before}hunter2isgood${after}`, h, [])).toBe(`${before}${ph('SECRET')}${after}`)
+})
+
+test('a short value, or one of letters or digits alone, matches as a whole word only', () => {
+  // 11 characters at most, letters alone, digits alone
+  for (const v of ['hunter2', 'hunter2good', 'correct' + 'horsebattery', '8392' + '0174', '1234567890123456']) {
+    const h = fresh()
+    mask(`PASS=${v}`, h, [pat('(?<=PASS=)\\S+')])
+    expect(mask(`a ${v}, (${v}) -${v}`, h, [])).toBe(`a ${ph('SECRET')}, (${ph('SECRET')}) -${ph('SECRET')}`)
+    for (const s of [`tok_${v}`, `x${v}`, `${v}x`, `-p${v}`, `%3D${v}`]) expect(mask(s, h, [])).toBe(s)
+  }
+})
+
+test('a value matched inside a word is not split by a shorter one it starts with', () => {
+  const h = fresh()
+  mask('acme acme-k3y9x2q7z1', h, [pat('acme-\\w+'), pat('acme')])
+  expect(mask('acme-k3y9x2q7z1X acme-x', h, [])).toBe(`${ph('SECRET')}X ${ph('SECRET', 2)}-x`)
+})
+
+test('a held value comes back as JSON or a shell escapes it, and masks as a variant, so restore writes each spelling back', () => {
+  const v = 'a&b/c"d<e\'f+g=1$2`3é9'
+  const h = fresh()
+  mask(`PASS=${v}`, h, [pat('(?<=PASS=)\\S+')])
+  const json = JSON.stringify(v).slice(1, -1), go = json.replace(/[<>&]/g, c => `\\u00${c.charCodeAt(0).toString(16)}`), all = v.replace(/[^\w]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0').toUpperCase()}`)
+  const spellings = [json, go, json.replaceAll('/', '\\/'), all, JSON.stringify(json).slice(1, -1), JSON.stringify(go).slice(1, -1), v.replace(/[$`"\\]/g, '\\$&'), v.replaceAll("'", "'\\''")]
+  const seen = new Set<string>()
+  for (const s of spellings) {
+    const masked = mask(`{"k":"${s}"} ${v}`, h, [])
+    expect(masked).toMatch(/^\{"k":"\$\{REDACT_1[b-z]:\?SECRET\}"\} \$\{REDACT_1:\?SECRET\}$/)
+    expect(restore(masked, h)).toBe(`{"k":"${s}"} ${v}`)
+    seen.add(masked)
+  }
+  expect(seen.size).toBe(new Set(spellings).size)
+  // a backslash of the value's own
+  const w = fresh()
+  mask('PASS=ab\\\\cd-12ef', w, [pat('(?<=PASS=)\\S+')])
+  expect(mask(JSON.stringify('ab\\\\cd-12ef'), w, [])).toBe(`"${ph('SECRET', '1b')}"`)
+  expect(mask('ab\\cd-12ef', w, [])).toBe('ab\\cd-12ef')
+})
+
+test('a private key an env file keeps on one line is masked over several, and restore gives it back as it stood', () => {
+  const lines = ['-----BEGIN ' + 'PRIV' + 'ATE KEY-----', 'MIIEv' + 'QIBADANBgkqhkiG9w0BAQEFAASCBKcw', 'ggSj/gEAA+IBAQ' + 'C7abcDEF123ghiJKL', '-----END ' + 'PRIV' + 'ATE KEY-----']
+  const h = fresh(), one = lines.join('\\n') + '\\n'
+  mask(`KEY=${one}`, h, [pat('(?<=KEY=)-[^"]+')])
+  expect(mask(`KEY="${one}"`, h, [])).toBe(`KEY="${ph('SECRET')}"`)
+  for (const [text, stood] of [
+    [lines.join('\n'), lines.join('\n')], [lines.join('\r\n'), lines.join('\r\n')], [lines.map((l, i) => `${i + 1}\t${l}`).join('\n').slice(2), lines.join('\n')],
+    [lines.map(l => `    ${l}`).join('\n').slice(4), lines.join('\n')], [JSON.stringify(lines.join('\n')).slice(1, -1), lines.join('\\n')], [JSON.stringify(one).slice(1, -1), undefined],
+  ] as [string, string | undefined][]) {
+    const masked = mask(`< ${text} >`, h, [])
+    expect(masked).toMatch(/^< \$\{REDACT_1[b-z]*:\?SECRET\}(?:\\\\n)? >$/)
+    if (stood !== undefined) expect(restore(masked, h)).toBe(`< ${stood} >`)
+  }
+  // the \\n of a path is no line break
+  const p = fresh()
+  mask('DIR=C:\\new\\nice1', p, [pat('(?<=DIR=)\\S+')])
+  expect(mask('C:\new\nice1', p, [])).toBe('C:\new\nice1')
 })
 
 test('a held value comes back in another case: an ignoreCase rule\'s value or an email address masks as a variant of its first placeholder (same number, a letter after it), so restore gives each spelling back as written; others stay case-sensitive', () => {
@@ -1128,6 +1183,12 @@ test('a large vault masks a large row in time', () => {
   const t = Date.now()
   expect(mask(row, h, [])).toBe(row)
   expect(Date.now() - t).toBeLessThan(1500)
+  // the same with values JSON may escape, and a row with a backslash in it, which looks for those spellings too
+  const urls = fresh()
+  mask(Array.from({ length: 2000 }, (_, i) => `https://u${i}:p${(i * 104729).toString(36)}w@h${i}/d?a=1&b=${i}`).join(' '), urls, [pat('\\S+')])
+  const u = Date.now()
+  expect(mask(`${row} \\ ${row}`, urls, [])).toBe(`${row} \\ ${row}`)
+  expect(Date.now() - u).toBeLessThan(1500)
 })
 
 test('the pane opens on Session, a long value cut to its ends until revealed, and forgets all at once', async ($, on) => {
@@ -1592,6 +1653,29 @@ test('env seeding leaves benign URLs, addresses, paths and timezones readable in
     [ph('GITHUB_TOKEN')]: GH,
     [ph('DATABASE_URL', 2)]: 'postgres://user:s3cr3t@localhost:5432/mydb',
   })
+})
+
+test('a seeded URL puts its password and the URL without its query in the vault too; forgetting one skips its key', async ($, on) => {
+  const PW = 'Hq7Rt2Wn' + '9Yc4', AT = 'p' + 'w@9Yc4zz', TOK = 'k3y9x2q7' + 'abcd'
+  const env = [`DATABASE_URL=postgres://app:${PW}@db.internal:5432/app?sslmode=require`, `REDIS_URL=redis://:${encodeURIComponent(AT)}@cache:6379/0`, `API_URL=https://api.example.com/v1?api_key=${TOK}&page=2`, `MYSQL_DSN=app:${PW}x@tcp(db:3306)/app`]
+  const { store, files, entered } = world(on, {}, { '/p/.env': env.join('\n') })
+  listed(on, files)
+  const toasts = toasted(on)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
+  expect(toasts).toEqual(['redact: masked 4 values from .env files (/redact)'])
+  const { ph: held, by } = store.get('vault:s1') as any
+  expect(held).toEqual({
+    [ph('DATABASE_URL')]: env[0]!.slice(13), [ph('DATABASE_URL_PASSWORD', 2)]: PW, [ph('DATABASE_URL', 3)]: `postgres://app:${PW}@db.internal:5432/app`,
+    [ph('REDIS_URL', 4)]: env[1]!.slice(10), [ph('REDIS_URL_PASSWORD', 5)]: AT, [ph('REDIS_URL_PASSWORD', 6)]: encodeURIComponent(AT),
+    [ph('API_URL', 7)]: env[2]!.slice(8), [ph('API_URL_API_KEY', 8)]: TOK,
+    [ph('MYSQL_DSN', 9)]: env[3]!.slice(10), [ph('MYSQL_DSN_PASSWORD', 10)]: `${PW}x`,
+  })
+  expect(by[ph('DATABASE_URL_PASSWORD', 2)]).toBe('.env: DATABASE_URL')
+  expect(await entered($, `tried "${PW}" on postgres://app:${PW}@db.internal:5432/app, then ${AT}`)).toBe(`tried "${ph('DATABASE_URL_PASSWORD', 2)}" on ${ph('DATABASE_URL', 3)}, then ${ph('REDIS_URL_PASSWORD', 5)}`)
+  const m = await mount($)
+  await m.press({ key: `forget-${ph('DATABASE_URL_PASSWORD', 2)}` })
+  expect(JSON.parse(files.get(RULES)!).envSkip).toEqual(['DATABASE_URL'])
 })
 
 // A literal value kept in the rules file: a customer name, split so no rule of the live plugin reads it

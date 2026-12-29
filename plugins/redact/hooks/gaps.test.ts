@@ -45,9 +45,11 @@ const KEY = 'sk-ant-' + 'api03-' + 'abcdefghijklmnopqrstuv'
 const KEYS = [pat(EXAMPLES[0]!.pattern, 'API_KEY')]
 for (const [name, text] of Object.entries({
   'after a colour code': `\u001b[32m${KEY}`, 'after \\n in JSON': JSON.stringify(`line\n${KEY}`), 'after %3D': `key%3D${KEY}`, 'after _': `x_${KEY}`, 'as -pVALUE': `-p${KEY}`,
-})) gap('T-433', `the example key rule masks a key ${name}`, () => { expect(mask(text, fresh(), KEYS)).not.toContain(KEY) })
+  'after \\u003d in JSON': `key\\u003d${KEY}`, 'after a colour code with two numbers': `\u001b[1;32m${KEY}`,
+})) test(`the example key rule masks a key ${name}`, () => { expect(mask(text, fresh(), KEYS)).toBe(text.replace(KEY, ph('API_KEY'))) })
 test('the example key rule leaves a word that holds sk- alone', () => {
-  expect(mask('disk-encryption-settings-backup', fresh(), KEYS)).toBe('disk-encryption-settings-backup')
+  for (const s of ['disk-encryption-settings-backup', '"\\ndisk-encryption-settings-backup"', '--ask-for-confirmation-every-time', 'C:\\task-runner-output-directory-x', 'mask%20risk-assessment-for-this-quarter'])
+    expect(mask(s, fresh(), KEYS)).toBe(s)
 })
 
 // settings that are no secret, as env files hold them; the first six are the ones T-434 names
@@ -131,8 +133,16 @@ const judged = async ($: any, on: any, held: string, tool: string, input: object
   on('tool.judge', () => ({ decision: 'allow' }) as any)
   return (await $.tool.judge({ tool, input, tool_use_id: 't1' })).decision
 }
-gap('T-443', 'with dev in the vault, auto mode does not ask about developer.mozilla.org', async ($, on) => {
+test('with dev in the vault, auto mode does not ask about developer.mozilla.org', async ($, on) => {
   expect(await judged($, on, 'dev', 'WebFetch', { url: 'https://developer.mozilla.org/' })).toBe('allow')
+})
+for (const { name, text, gap: ticket } of SHAPES) if (!ticket) test(`auto mode asks about a call that carries a held value ${name}`, async ($: any, on) => {
+  world(on, {}, { '/p/.env': ENV })
+  on('fs.list', () => ({ value: [{ name: '.env', kind: 'file', size: 0, mtimeMs: 0, isLink: false }] }) as any)
+  on('session.start', (_: any, e: any) => ({ cwd: e.cwd }) as any)
+  on('tool.judge', () => ({ decision: 'allow' }) as any)
+  await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
+  expect((await $.tool.judge({ tool: 'Write', input: { file_path: '/p/a', content: text }, tool_use_id: 't1' })).decision).toBe('ask')
 })
 test('with dev in the vault, auto mode asks about --save-dev, where the word stands on its own', async ($, on) => {
   expect(await judged($, on, 'dev', 'Bash', { command: 'npm install --save-dev x' })).toBe('ask')
