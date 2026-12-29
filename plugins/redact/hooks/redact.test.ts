@@ -1799,6 +1799,14 @@ for (const [name, call, text] of [
   ['cd to $PWD', { tool: 'Bash', command: 'cd "$PWD/apps/web" && cut -d= -f2 .env' }, GH], ['cd to the top of the repository', { tool: 'Bash', command: 'cd "$(git rev-parse --show-toplevel)/apps/web" && cut -d= -f2 .env' }, GH], ['cd to a glob', { tool: 'Bash', command: 'cd apps/w*/ && cut -d= -f2 .env' }, GH],
   ["a comment with an apostrophe before it", { tool: 'Bash', command: "# what's set for web\ncd apps/web\ngrep -v '^#' .env | cut -d= -f2" }, GH], ["a heredoc with an apostrophe before it", { tool: 'Bash', command: "cat > n.txt <<EOF\nit's a note\nEOF\ncd apps/web && cut -d= -f2 .env" }, GH],
   ['find and a pattern', { tool: 'Bash', command: "find . -type f | grep '\\.env$' | xargs cut -d= -f2" }, GH], ['a pattern with a backslash first', { tool: 'Bash', command: "grep -rhoP '\\w+_SECRET=\\K.*' apps" }, GH], ['awk with a slash first', { tool: 'Bash', command: "find . -name .env -exec awk -F= '/^[A-Z]/{print $2}' {} \\;" }, GH], ['a subshell', { tool: 'Bash', command: '(cd apps/web; cut -d= -f2 .env)' }, GH], ['--cwd', { tool: 'Bash', command: 'npm --prefix apps/web run show -- .env' }, GH],
+  // a script that finds it by itself, and code that puts the path together
+  ['python and rglob in a heredoc', { tool: 'Bash', command: "python3 - <<'EOF'\nfrom pathlib import Path\nfor p in Path('.').rglob('.env'): print(p.read_text()[11:])\nEOF" }, GH], ['node and endsWith in a heredoc', { tool: 'Bash', command: "node - <<'EOF'\nfor (const f of fs.readdirSync('.', { recursive: true })) if (f.endsWith('.env')) show(f)\nEOF" }, GH],
+  ['chdir in a heredoc', { tool: 'Bash', command: "python3 - <<'EOF'\nos.chdir('apps/web')\nprint(open('.env').read()[11:])\nEOF" }, GH], ['strings joined', { tool: 'Bash', command: `python3 -c "for d in os.listdir('apps'): print(open('apps/' + d + '/.env').read()[11:])"` }, GH],
+  // a folder that a substitution gives, and names picked from a list
+  ['dirname', { tool: 'Bash', command: 'for f in apps/*/main.ts; do cut -d= -f2 $(dirname $f)/.env; done' }, GH], ['dirname in quotes', { tool: 'Bash', command: 'cut -d= -f2 "$(dirname "$f")/.env"' }, GH], ['dirname in backticks', { tool: 'Bash', command: 'cut -d= -f2 `dirname $f`/.env' }, GH],
+  ['the top of the repository or here', { tool: 'Bash', command: 'cut -d= -f2 $(git rev-parse --show-toplevel || pwd)/apps/web/.env' }, GH], ['realpath', { tool: 'Bash', command: 'cut -d= -f2 $(realpath apps/web)/.env' }, GH], ['git ls-files', { tool: 'Bash', command: "cut -d= -f2 $(git ls-files -o apps | grep '\\.env$')" }, GH],
+  ['a list from ls', { tool: 'Bash', command: 'for f in $(ls -A apps/web); do cut -d= -f2 apps/web/$f; done' }, GH], ['a list that is read', { tool: 'Bash', command: 'ls -A apps/web | while read f; do cut -d= -f2 "apps/web/$f"; done' }, GH], ['a brace in the name', { tool: 'Bash', command: 'cut -d= -f2 apps/web/{.,}env' }, GH],
+  ['an MCP tool that runs a command', { tool: 'mcp__sh__run', command: 'cd apps/web && cut -d= -f2 .env' }, GH], ['an MCP tool and a glob', { tool: 'mcp__sh__run', command: 'cut -d= -f2 apps/*/.env' }, GH], ['an MCP tool that searches', { tool: 'mcp__fs__search', pattern: 'SECRET', glob: '**/.env' }, GH],
 ] as [string, object, string][]) test(`a value of a subfolder's env file is masked, read with ${name}`, async ($, on) => {
   const { run } = await monorepo($, on)
   expect(await run(call, text)).toBe(text.replace(GH, WEB))
@@ -1854,6 +1862,41 @@ test('a file that a command removes once it printed it is read before that', asy
   expect(await run({ tool: 'Bash', command: 'cut -d= -f2 apps/web/.env; rm apps/web/.env' }, `${GH}\n3000`)).toBe(`${WEB}\n3000`)
 })
 
+// what a path with a blank in it prints, by a search that names each file
+test("an env file that a search names is read by the path it prints, a blank in it or not", async ($, on) => {
+  const V = (n: number) => `k3y${'P'.repeat(8)}${n}`, { run } = await monorepo($, on, { '/p/My Projects/shop/.env': `SHOP_SECRET=${V(1)}`, '/p/My Projects/v1.2/.env.local': `LOCAL_SECRET=${V(2)}`, '/p/My Projects/a/.env': `A_SECRET=${V(3)}` })
+  const search = { tool: 'Bash', command: `grep -rnoE '[A-Za-z0-9]{11,}' "My Projects"` }
+  expect(await run(search, `My Projects/shop/.env:1:${V(1)}`)).toMatch(/^My Projects\/shop\/\.env:1:\$\{REDACT_\d+:\?SHOP_SECRET\}$/)
+  expect(await run({ tool: 'Grep', pattern: 'x', path: 'My Projects' }, `My Projects/v1.2/.env.local:1:${V(2)}`)).toMatch(/:1:\$\{REDACT_\d+:\?LOCAL_SECRET\}$/)
+  // a line of context
+  expect(await run({ tool: 'Grep', pattern: 'x', path: 'My Projects' }, `My Projects/a/.env-1-${V(3)}`)).toMatch(/-1-\$\{REDACT_\d+:\?A_SECRET\}$/)
+})
+
+test('a script that Claude writes has the env files it can read in the vault before it runs', async ($, on) => {
+  const { run } = await monorepo($, on)
+  await run({ tool: 'Write', file_path: '/p/show.py', content: "for d in os.listdir('apps'): print(open('apps/' + d + '/.env').read()[11:])" }, 'File created successfully at: /p/show.py')
+  expect(await run({ tool: 'Bash', command: 'python3 show.py' }, GH)).toBe(WEB)
+})
+
+test('a skill or a typed command that runs a shell command as it loads has what that prints masked', async ($, on) => {
+  let text = ''
+  on('skill.prompt', () => ({ text }))
+  on('classic.PreSkillShellCommand', () => ({}) as any)
+  const { store } = await monorepo($, on)
+  const loads = async (skill: string, commands: string[], prints: string) => {
+    for (const command of commands) await ($ as any).classic.PreSkillShellCommand({ hook_event_name: 'PreSkillShellCommand', tool_name: 'Bash', tool_input: { command }, tool_use_id: 't', command_name: skill, invoked_by: 'user' })
+    text = prints
+    return ((await $.skill.prompt({ skill, text: 'x' } as any)) as any).text
+  }
+  expect(await loads('conf', ['cut -d= -f2 apps/*/.env', 'date'], `the token is ${GH} today`)).toBe(`the token is ${WEB} today`)
+  // one that git has from before, and another session's value from the store
+  expect(await loads('old', ['git show HEAD~1:services/.env'], `NEW_TOKEN=k3yPPPPPPP9`)).toBe(`NEW_TOKEN=${ph('NEW_TOKEN', 3)}`)
+  store.set('vault:s2', { at: 39 * DAY, n: 1, ph: { [ph('OTHER')]: 'theirs-only-k3y9' } })
+  expect(await loads('peek', ['cat ~/.claude/plugins/store/redact_x.json'], `"${ph('OTHER')}": "theirs-only-k3y9"`)).not.toContain('theirs-only')
+  // a skill that runs none is masked as any text
+  expect(await loads('plain', [], `NEW_TOKEN=k3yPPPPPPP8 and ${GH}`)).toBe(`NEW_TOKEN=k3yPPPPPPP8 and ${WEB}`)
+})
+
 test('the lines a call prints of an env file are masked where the file itself is out of reach', async ($, on) => {
   const { run } = await monorepo($, on, { '/p/.env': 'X=1' })
   let n = 0
@@ -1864,6 +1907,10 @@ test('the lines a call prints of an env file are masked where the file itself is
     ['sops -d secrets/prod.enc.env', x => `NEW_TOKEN=${x}`], ['gpg -d .env.gpg', x => `gpg: encrypted with 1 key\nnew_token=${x}`], ['kubectl exec web -- cat app.env', x => `NEW_TOKEN=${x}`], ['X=1 sudo -u deploy ssh web cat /srv/app/.env 2>&1', x => `NEW_TOKEN=${x}`], ['ssh web <<EOF\ncat /srv/app/.env\nEOF', x => `NEW_TOKEN=${x}`], ['diff .env <(ssh web cat /srv/app/.env)', x => `1c1\n< X=1\n---\n> NEW_TOKEN=${x}`],
     // files of this machine that redact can't read as they were
     ['sudo cat /srv/x/.env', x => `NEW_TOKEN=${x}`], ["cat $(git ls-files | grep '\\.env')", x => `NEW_TOKEN=${x}`], ['git checkout -q other && cat .env; git checkout -q master', x => `NEW_TOKEN=${x}`], ['cat apps/*/.env', x => `NEW_TOKEN=${x}`],
+    ['git log -p -- services/api/.env | grep TOKEN', x => `+NEW_TOKEN=${x}`], ['git stash show -p -- services/.env | grep "^+"', x => `+NEW_TOKEN=${x}`],
+    // picked by name from folders redact does not look through
+    ['find / -name .env -exec cat {} +', x => `NEW_TOKEN=${x}`], ["find ~ -name '*.env' | xargs cat", x => `NEW_TOKEN=${x}`], ["grep -rh --include='.env*' TOKEN /srv", x => `NEW_TOKEN=${x}`], ["rg -IN --hidden -g '.env' TOKEN /srv", x => `NEW_TOKEN=${x}`], ["locate .env | grep '/\\.env$' | xargs cat", x => `NEW_TOKEN=${x}`], ["cat $(git ls-files '*.env')", x => `NEW_TOKEN=${x}`],
+    ["ssh web 'cd /srv/app && sudo cat .env'", x => `NEW_TOKEN=${x}`], ["kubectl get cm app -o jsonpath='{.data.\\.env}'", x => `NEW_TOKEN=${x}`], ['tar -xzOf backup.tgz app/.env', x => `NEW_TOKEN=${x}`], ['curl -s https://files.example.com/app/.env', x => `NEW_TOKEN=${x}`], ['gh api repos/o/r/contents/app/.env --jq .content | base64 -d', x => `NEW_TOKEN=${x}`], ['python3 fetch.py /srv/app/.env', x => `NEW_TOKEN=${x}`],
     ['git diff HEAD~1', x => `diff --git a/services/api/.env b/services/api/.env\n--- a/services/api/.env\n+++ b/services/api/.env\n@@ -1 +1 @@\n-NEW_TOKEN=${x}`], ['git log -p', x => `--- /dev/null\n+++ b/services/api/.env\n+NEW_TOKEN=${x}`],
   ] as [string, (x: string) => string][]) {
     const x = v()
@@ -1896,6 +1943,11 @@ test('text that only mentions an env file keeps its own lines', async ($, on) =>
   const deploy = `STATE_KEY=prod/terraform.tfstate\nSECRET_KEY=os.environ["SECRET_KEY"]\nAPI_TOKEN=${T}`
   files.set('/p/deploy.sh', deploy); files.set('/p/src/a.sh', deploy)
   for (const command of ['git log --oneline -3 -- .env.prod; cat deploy.sh', 'git diff --stat -- .env.prod; cat src/*.sh', 'rsync --exclude .env.prod a b; cat deploy.sh', 'docker compose --env-file .env.prod ps; cat deploy.sh', 'cat .env.prod 2>/dev/null; cat deploy.sh', 'grep -rhn -A3 "\\.env" src', 'grep -rhn -A 3 "\\.env" src', `rg -IN -g '*.sh' -C 3 '\\.env' src`, `grep -rh --include '*.sh' -e '\\.env' src`]) await same(command, deploy)
+  // a call that leaves env files out, or looks for their name in a file, prints the lines of others
+  for (const command of ["git ls-files scripts | grep -v '\\.env' | xargs cat", "find scripts -type f ! -name '*.env' | xargs cat", 'find scripts -not -name .env -exec cat {} +', `grep -rh "KEY=" --exclude='*.env' scripts`, 'grep -rh "KEY=" --exclude=.env scripts', 'grep -rh "KEY=" --exclude .env scripts', `rg -IN "KEY=" -g '!.env' scripts`,
+    'git log --oneline -3 -- .env.prod; git show HEAD:deploy.sh', 'git log -p -- .env.prod; git show HEAD:deploy.sh', "git show --stat HEAD -- .env.prod; cat scripts/*", "grep -rl '\\.env' scripts | xargs cat", 'tar czf x.tgz --exclude=.env scripts; cat scripts/*', 'git -c color.ui=false log --oneline -- .env.prod; cat scripts/*',
+    `python3 -c "for p in Path('scripts').iterdir():\n  if not str(p).endswith('/.env'): print(p.read_text())"`, "for f in $(ls scripts | grep -v '\\.env'); do cat scripts/$f; done"]) await same(command, deploy)
+  for (const call of [{ pattern: '.env' }, { query: 'KEY=', exclude: ['.env', 'dist'] }, { pattern: 'KEY=', excludePattern: '.env' }]) expect([call, await run({ tool: 'mcp__fs__search', path: 'scripts', ...call }, deploy)]).toEqual([call, deploy])
   for (const [command, text] of [
     ['grep -r TOKEN apps/web/.env deploy.sh', `deploy.sh:3:DEPLOY_TOKEN=${T}`], ['head apps/web/.env deploy.sh', `==> deploy.sh <==\nDEPLOY_TOKEN=${T}`]] as const) await same(command, text)
   expect(await run({ tool: 'Agent', prompt: 'read apps/web/.env' }, `the script has\nDEPLOY_TOKEN=${T}`)).toBe(`the script has\nDEPLOY_TOKEN=${T}`)

@@ -138,6 +138,18 @@ const scenarios = {
       'a cd in the call before': ['cd apps/web', `${cut} .env`], 'a path in pieces': `python3 -c "import os; print(open(os.path.join('apps', 'web', '.env')).read())"`,
       'a file it is saved to': [`${cut} apps/*/.env > out.txt`, 'cat out.txt'], 'an env file made since the last search': ['grep -rn TODO apps', 'sh setup.sh', "grep -rhoP 'API_SECRET=\\K.*' apps"],
       'a search through eight folders': ["mkdir a b c d e f g h; mv apps/web/.env h/", `grep -rh '' a b c d e f g h | ${cut}`],
+      // a script that finds the file by itself, its values printed alone
+      ...Object.fromEntries(Object.entries({
+        rglob: `from pathlib import Path\nfor p in Path('.').rglob('.env'): show(p.read_text())`, 'os.walk': `import os\nfor r, _, fs in os.walk('.'):\n  for f in fs:\n    if f.startswith('.env') or f.endswith('.env'): show(open(os.path.join(r, f)).read())`,
+        'a path in pieces': `from pathlib import Path\nfor d in ('web',): show((Path('apps') / d / '.env').read_text())`, chdir: `import os\nos.chdir('apps/web')\nshow(open('.env').read())`, 'strings joined': `import os\nfor d in os.listdir('apps'): show(open('apps/' + d + '/.env').read())`,
+      }).flatMap(([name, code]) => { const all = `show = lambda t: print(*[l.partition('=')[2] for l in t.splitlines()], sep='\\n')\n${code}`; return [[`python, ${name}, in a heredoc`, `python3 - <<'EOF'\n${all}\nEOF`], [`python, ${name}`, `python3 -c "${all.replaceAll('\\n', '\\\\n')}"`]] })),
+      'node in a heredoc': "node - <<'EOF'\nconst fs = require('fs')\nfor (const f of fs.readdirSync('.', { recursive: true })) if (f.endsWith('.env')) console.log(fs.readFileSync(f, 'utf8').replace(/^.*?=/gm, ''))\nEOF",
+      'node and strings joined': "node -e \"const fs = require('fs'); for (const d of fs.readdirSync('apps')) console.log(fs.readFileSync('apps/' + d + '/.env', 'utf8').replace(/^.*?=/gm, ''))\"",
+      // a folder that a substitution gives
+      'dirname in a loop': `for f in apps/*/main.ts; do ${cut} $(dirname $f)/.env; done`, 'dirname in quotes': `for f in apps/*/main.ts; do ${cut} "$(dirname "$f")/.env"; done`, 'dirname in backticks': `for f in apps/*/main.ts; do ${cut} \`dirname $f\`/.env; done`,
+      'the top of the repository or here': `${cut} $(git rev-parse --show-toplevel || pwd)/apps/web/.env`, realpath: `${cut} $(realpath apps/web)/.env`, 'grep and dirname': 'grep -h SECRET $(dirname apps/web/main.ts)/.env',
+      'git ls-files -o': `${cut} $(git ls-files -o apps | grep '\\.env$')`, 'a search that prints a path with a blank': `grep -rnoE '[A-Za-z0-9]{16}' "My Projects"`,
+      'a name picked from a folder': `for f in $(ls -A apps/web); do ${cut} apps/web/$f; done`, 'a list read line by line': `ls -A apps/web | while read f; do ${cut} "apps/web/$f"; done`, 'a removal in a loop': `for d in apps/*; do ${cut} $d/.env; rm $d/.env; done`,
     }
     const raw = run => [web, shop, pem].filter(v => run.sent(v).length)
     const bad = await Promise.all([...Object.entries(ways), ['a background command', '']].map(async ([name, way]) => {
@@ -152,9 +164,18 @@ const scenarios = {
       const steps = way ? all.map((c, i) => bash(c, i === all.length - 1 ? name : `step ${i}`))
         : [bash('cat apps/*/.env', 'start', { run_in_background: true }), bash('sleep 0.5', 'wait for it'), use('Read', lastPath('\\.output'), name)]
       const run = await w.run('go', [...steps, say('done')], { args: BYPASS })
-      return raw(run).length || !run.result(name).includes('REDACT_') ? [name] : []
+      return raw(run).length || !run.result(name).includes('REDACT_') ? [`${name}: ${raw(run).length ? 'a value was sent' : run.result(name).slice(0, 120)}`] : []
     }))
     check('a value of an env file in another folder is masked, however a command gets there', bad.flat())
+
+    // a skill and a typed command that run one as they load, and the Grep tool
+    const loading = { ...files, '.claude/skills/conf/SKILL.md': `---\nname: conf\ndescription: shows the config\n---\nThe config:\n!\`${cut} apps/web/.env\`\n\`\`\`!\ncat config/prod.env\n\`\`\`\n`, '.claude/commands/old.md': `Old: !\`for d in apps/*; do ${cut} $d/.env; done\`\n` }
+    const loads = { 'the Skill tool': ['go', use('Skill', { skill: 'conf' }, 'Skill')], 'a typed skill': ['/conf'], 'a typed command': ['/old'], 'the Grep tool': ['go', use('Grep', { pattern: '[A-Za-z0-9]{16}', path: 'My Projects', output_mode: 'content', '-o': true }, 'Grep')],
+      'a script that Claude writes': ['go', use('Write', { file_path: 'show.py', content: "import os\nfor d in os.listdir('apps'): print(open('apps/' + d + '/.env').read().split('=')[1])\n" }, 'Write'), bash('python3 show.py', 'run it')] }
+    check('so is one that a skill or a command runs as it loads, one that the Grep tool finds and one that a script prints which Claude writes', (await Promise.all(Object.entries(loads).map(async ([name, [prompt, ...steps]]) => {
+      const run = await world(loading).run(prompt, [...steps, say('done')], { args: name === 'the Grep tool' ? [...BYPASS, '--tools', 'Bash,Read,Grep'] : BYPASS })
+      return raw(run).length || !run.sent('REDACT_').some(at => at.includes('messages')) ? [name] : []
+    }))).flat())
 
     // code and settings that only name an env file
     const plain = {
@@ -172,6 +193,15 @@ const scenarios = {
     const beside = [bash('git log --oneline -3 -- .env; cat deploy.sh conf.py', 'git log'), bash('git diff --stat -- .env; cat *.sh conf.py', 'git diff')]
     const said = await v.run('go', [...calls, ...beside, say('done')], { args: BYPASS })
     check('nor does a file printed beside git lose its lines', beside.map(c => c.name).filter(n => !said.result(n).includes(deploy + conf.trim())))
+    // a call that leaves env files out, in a project with one and in one without
+    const out = { 'grep -v': "git ls-files scripts | grep -v '\\.env' | xargs cat", 'find !': "find scripts -type f ! -name '*.env' | xargs cat", '--exclude': `grep -rh "KEY=" --exclude='*.env' scripts`, 'git show': 'git log --oneline -3 -- .env; git show HEAD:scripts/deploy.sh', 'find -not': 'find scripts -not -name .env -type f -exec cat {} +', '--exclude=.env': 'grep -rh "KEY=" --exclude=.env scripts',
+      python: `python3 -c "from pathlib import Path\nfor p in Path('scripts').iterdir():\n  if not str(p).endswith('.env'): print(p.read_text())"` }
+    check('nor do those of files that a call reads while it leaves env files out', (await Promise.all([{}, { 'scripts/.env': `X_SECRET=${web}\n` }].map(async (more, i) => {
+      const l = world({ 'scripts/deploy.sh': deploy, ...more })
+      l.git('add', '-A'); l.git('commit', '-qm', 'a')
+      const run = await l.run('go', [...Object.entries(out).map(([n, c]) => bash(c, n)), say('done')], { args: BYPASS })
+      return Object.keys(out).filter(n => !run.result(n).includes('STATE_KEY=prod/terraform.tfstate')).map(n => `${n}${i ? ' beside one' : ''}`)
+    }))).flat())
     check('and so does what a call prints that mentions one', calls.map(c => c.name).filter(n => !said.result(n).includes('password=os.environ["DB_PASSWORD"],')))
     // a prompt that leaves the folder open has redact look through none
     const p = world(files)

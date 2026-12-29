@@ -120,8 +120,19 @@ export const basesOf = (cwd: string, moves: readonly (readonly string[])[]) => {
   }
   return [...all].slice(0, 200)
 }
-// Whether a command looks through folders itself, and so may print a file it does not name.
-export const looksThrough = (command: string) => /(?:^|[\s;&|(`])(?:(?:find|fd|fdfind|tar|rsync|xargs|rg|ag|ack|git\s+(?:-\S+\s+)*grep)\s|[ezf]?grep\s(?:[^|;&]*?\s)?-(?:-recursive|[A-Za-z]*[rR])(?=[A-Za-z\s]|$))|\*\*\//.test(command)
+// Whether a command prints files it does not name. `walks`: it looks through the folders it names, or the one it works in.
+// `picks`: it works the names out as it runs, behind `xargs` or `read`, in a substitution or by a variable, but for one whose
+// value the command says itself: `paths` has its words with those filled in.
+const WALKS = /(?:^|[\s;&|(`])(?:(?:find|fd|fdfind|tar|rsync|rg|ag|ack|git\s+(?:-\S+\s+)*grep)\s|[ezf]?grep\s(?:[^|;&]{0,500}?\s)?-(?:-recursive|[A-Za-z]*[rR])(?=[A-Za-z\s]|$))|\*\*\//
+const PICKS = /(?:^|[\s;&|(`])(?:(?:xargs|read|mapfile|readarray)\s|(?:cat|tac|nl|head|tail|less|more|bat|batcat|sed|g?awk|cut|sort|[ezf]?grep|strings|jq)\s[^|;&\n]{0,500}(?:\$\(|`|(\$\{?[A-Za-z_])))/g
+export const looksThrough = (command: string, paths?: readonly string[]): 'walks' | 'picks' | undefined => {
+  const isPicking = [...command.matchAll(PICKS)].some(m => m[1] === undefined || !paths || paths.some(p => /[$`]/.test(p)))
+  return isPicking ? 'picks' : WALKS.test(command) ? 'walks' : undefined
+}
+// Whether a command holds nothing that can lead it to a file other than by the name it gives.
+export const isPlain = (command: string) => /^[\w\s./~@%+,:=|;&>-]*$/.test(command)
+// Whether a command may take a file away, or put another in its place, before it ends.
+export const removes = (command: string) => /(?:^|[\s;&|(`])(?:(?:rm|mv|unlink|shred|trash)\s|git\s+(?:\S+\s+){0,6}?(?:checkout|switch|stash|clean|reset|restore|rm|mv)\b)/.test(command)
 // Whether a command writes what it finds to a file rather than print it.
 export const savesOutput = (command: string) => /(?<![\d&>=-])>{1,2}(?![&>]|\s*\/dev\/null)|\btee\s/.test(command)
 // whether a glob for one name fits a name
@@ -137,6 +148,12 @@ export const mayBeEnv = (path: string) => { const last = nameOf(path); return /[
 export const isEnvPath = (path: string) => { const n = nameOf(path); return ENV_FILE.test(n) && !TEMPLATE.test(n) }
 export const isDotted = (path: string) => /^[{,]*\./.test(nameOf(path))
 const ENV_NAME = /\.(?:env(?:rc)?|dev\.vars|flaskenv)(?![A-Za-z0-9])(?:\.[\w-]+)*/gi
+// Whether an env file's name in a text can be nothing else: with no dot in front and no folder, as in `process.env`, it is one
+// only where such a file is there.
+export const isSurelyEnv = (path: string) => openAt(path) >= 0 || isDotted(path) || path.includes('/')
+// The paths out of the folder a call works in that code names in quotes: `Path('/srv/app')`, `'../other'`.
+export const quotedPaths = (text: string, vars: Values): string[] =>
+  [...text.matchAll(/(['"`])((?:~|\.\.)?(?:\/[^'"`\n]{0,300})?)\1/g)].map(m => m[2]!).filter(p => p.length > 1).slice(0, 40).flatMap(p => readings(p, vars))
 // what no path holds outside quotes
 const STOP = /[\s'"`()<>|;&=]/
 // The env files a text names, in code, a command or a sentence: each back to where a path can start, to the quote around it,
@@ -160,7 +177,7 @@ export const envPathsIn = (text: string, vars: Values = new Map()): string[] => 
   return [...found]
 }
 
-// ---- Which env file a command prints
+// ---- Which env file a command prints that redact can't read itself
 
 // what may stand before the command a simple one runs: an assignment, a word of the shell's, a command that runs another
 const BEFORE = /^(?:[A-Za-z_]\w*\+?=[\s\S]*|if|then|else|elif|do|while|until|!|\{|time|command|builtin|exec|nohup|env|sudo|doas|nice|stdbuf|xargs|watch|timeout|unbuffer)$/
@@ -168,46 +185,70 @@ const runs = (words: readonly string[]) => {
   let i = 0
   // its options, a number, and the name after `sudo -u`
   while (i < words.length && (BEFORE.test(words[i]!) || (i > 0 && (/^(?:-.*|\d+[smh]?|\{\})$/.test(words[i]!) || /^-[ugI]$/.test(words[i - 1]!))))) i++
-  return { name: nameOf(words[i] ?? ''), args: words.slice(i + 1) }
+  return { word: words[i] ?? '', name: nameOf(words[i] ?? ''), args: words.slice(i + 1), isRoot: words.slice(0, i).some(w => /^(?:sudo|doas)$/.test(w)) }
 }
-// Commands that print nothing of a file they are given; those that print a file of this machine; and those that print one
-// from elsewhere: another commit, another machine, a container, an archive, or decrypted.
-const SILENT = /^(?:test|\[|\[\[|ls|ll|la|stat|echo|printf|touch|rm|rmdir|cp|mv|mkdir|chmod|chown|ln|install|which|type|export|set|unset|source|\.|cd|pushd|popd|wc|du|df|file|basename|dirname|realpath|readlink|sleep|read|trap|alias|declare|local|for|case|function|return|exit|true|false|:|code|vim?|nano|open|direnv|sha\d+sum|md5sum|shasum|cmp)$/
-const HERE = /^(?:cat|tac|nl|head|tail|less|more|bat|batcat|sed|g?awk|mawk|cut|sort|uniq|tr|paste|column|fold|fmt|rev|[ezf]?grep|rg|ag|ack|strings|xxd|hexdump|od|diff|colordiff|delta|jq|yq|tee|find|fd|fdfind)$/
-const AWAY = /^(?:git|hg|svn|ssh|sshpass|mosh|scp|sftp|rsync|docker|docker-compose|podman|nerdctl|kubectl|oc|helm|vagrant|multipass|lxc|wsl(?:\.exe)?|adb|sops|gpg2?|age|rage|openssl|ansible(?:-vault)?|dotenvx|op|vault|doppler|heroku|vercel|netlify|fly(?:ctl)?|railway|aws|gcloud|gsutil|az|gh|glab|curl|wget|https?|xh|rclone|tar|bsdtar|unzip|7z|zcat|gunzip)$/
-const GIT_PRINTS = /^(?:show|diff|log|stash|blame|annotate|cat-file|grep|whatchanged)$/
-// those whose first word that is no option, or what one takes, is a pattern or a program, not a file
+// Commands that print nothing of a file they are given, and those that print it.
+const SILENT = /^(?:test|\[|\[\[|ls|ll|la|stat|echo|printf|touch|rm|rmdir|cp|mv|mkdir|chmod|chown|ln|install|which|type|export|set|unset|source|\.|cd|pushd|popd|wc|du|df|file|basename|dirname|realpath|readlink|sleep|read|trap|alias|declare|local|for|case|function|return|exit|true|false|:|code|vim?|nano|open|direnv|sha\d+sum|md5sum|shasum|cmp|find|fd|fdfind|scp|sftp|rsync|mktemp)$/
+const PRINTS = /^(?:cat|tac|nl|head|tail|less|more|bat|batcat|sed|g?awk|mawk|cut|sort|uniq|tr|paste|column|fold|fmt|rev|[ezf]?grep|rg|ag|ack|strings|xxd|hexdump|od|diff|colordiff|delta|jq|yq|tee)$/
+// Those that run a command elsewhere, on another machine or in a container; and those that decrypt, unpack or fetch what they print.
+const THERE = /^(?:ssh|sshpass|mosh|docker|docker-compose|podman|nerdctl|kubectl|oc|vagrant|multipass|lxc|wsl(?:\.exe)?|adb|ansible|su|runuser|chroot|heroku|fly(?:ctl)?|railway|gcloud|aws|az|gh)$/
+const OPENS = /^(?:sops|gpg2?|age|rage|openssl|ansible-vault|dotenvx|op|vault|doppler|vercel|netlify|kubectl|oc|curl|wget|https?|xh|rclone|gsutil|gcloud|aws|az|gh|glab|tar|bsdtar|unzip|7z|zcat|gunzip|gzip|bzcat|xzcat|zstdcat)$/
+// those of the first kind whose first word that is no option, or what one takes, is a pattern or a program, not a file
 const SEARCH = /^(?:[ezf]?grep|rg|ag|ack|sed|g?awk|mawk|jq|yq)$/
-const TAKES = /^(?:-[ABCgmtTFv]|--(?:include|exclude|exclude-dir|glob|iglob|type|context|after-context|before-context|max-count|arg|argjson))$/
-// The env files a command may print. `away`: from where redact can't read them, or as they were while git had other files in
-// place. `here`: as files of this machine, by a path or by a name that is searched for to print what it finds. `other`: by a
-// program redact does not know. One that is only checked, or searched for in other files, is none of these. `isBuilt`: code
-// names one without its folder, which it may put before it (`os.path.join('apps', '.env')`).
-export const printedBy = (command: string, vars: Values = new Map()) => {
-  const away = new Set<string>(), here = new Set<string>(), other = new Set<string>(), all = commandsIn(command).map(runs)
+const takes = (name: string, option: string) => (/awk$/.test(name) ? /^-[Fvf]$/ : name === 'sed' ? /^-[A-Za-z]*[efl]$/ : /^[jy]q$/.test(name) ? /^(?:--(?:arg|argjson|slurpfile|rawfile|indent|from-file)|-f)$/
+  : SEARCH.test(name) ? /^(?:-[A-Za-z]*[ABCmefgtTjMdD]|--(?:regexp|file|include|exclude|exclude-dir|exclude-from|glob|iglob|type|type-not|max-count|max-depth|context|after-context|before-context))$/
+  : name === 'curl' ? /^(?:-[dFT]|--(?:form|data(?:-\w+)?|upload-file))$/ : /^--(?:exclude|exclude-from|include|ignore|env-file)$/).test(option)
+// the words of a command that can be a file it prints: no option, nothing an option takes, and no pattern
+const filesOf = (name: string, args: readonly string[]) => {
+  const all = args.filter((a, i) => !/^-./.test(a) && !takes(name, args[i - 1] ?? ''))
+  return SEARCH.test(name) && !args.some(a => /^(?:-[A-Za-z]*[ef]|--(?:regexp|file|expression|from-file)(?:=.*)?)$/.test(a)) ? all.slice(1) : all
+}
+// What git prints of files: `show`, `diff` and the like do, `log` with its patches alone, and none asked for names or numbers.
+const gitFiles = (args: readonly string[]) => {
+  const at = args.findIndex(a => /^(?:show|diff|log|stash|blame|annotate|cat-file|grep|whatchanged)$/.test(a)), rest = args.slice(at + 1)
+  if (at < 0) return []
+  const isPatch = rest.some(a => /^(?:-p|-u|--patch|--patch-with-stat|-U\d+|--unified(?:=\d+)?|--cc|-L.*)$/.test(a))
+  const isShort = /^(?:log|stash|whatchanged)$/.test(args[at]!) || rest.some(a => /^(?:--(?:stat|shortstat|numstat|dirstat|summary|name-only|name-status|no-patch|quiet|check)(?:=.*)?|-s)$/.test(a))
+  return isPatch || !isShort ? filesOf(args[at] === 'grep' ? 'grep' : 'git', rest) : []
+}
+// What a command picks files by, for itself or another to print, when that is a name: `find -name`, a grep that filters a
+// list, `grep -r --include`. Not what it leaves out, nor what it looks for in a file.
+const picksBy = (name: string, args: readonly string[]) => {
+  const own = args.flatMap((a, i) => (/^--(?:include|glob|iglob)=([^!].*)$/.exec(a)?.[1] ?? (/^(?:--(?:include|glob|iglob)|-g)$/.test(args[i - 1] ?? '') && /^(?:[efz]?grep|rg)$/.test(name) && a[0] !== '!' ? a : [])))
+  if (name === 'find') return { own, others: args.filter((_, i) => /^-i?(?:name|path|wholename|regex)$/.test(args[i - 1] ?? '') && !/^(?:!|-not)$/.test(args[i - 2] ?? '')) }
+  if (/^(?:fd|fdfind|locate|plocate|mdfind|ls|echo|printf)$/.test(name)) return { own, others: args.filter((a, i) => a[0] !== '-' && !/^(?:-E|--exclude)$/.test(args[i - 1] ?? '')) }
+  if (name === 'git') return { own, others: args.includes('ls-files') ? args.slice(args.indexOf('ls-files') + 1).filter(a => !/^(?:-|:[!(^])/.test(a)) : [] }
+  const isList = /^[ef]?grep$/.test(name) && !args.some(a => /^(?:-[A-Za-z]*[vrRlLcq]|--(?:invert-match|recursive|files-with|files-without|count|quiet))/.test(a)) && !filesOf(name, args).length
+  return { own, others: isList ? args : [] }
+}
+// The env files a command prints. `away`: where redact can't read them, or can't tell which they are: on another machine, as
+// another user, as they were while git had other files in place, or picked by name. `here`: by a path of this machine, which
+// redact may be able to read. Only one that a command which prints files is given: not one that a search looks for or leaves
+// out, nor one that is only named.
+export const printedBy = (command: string, vars: Values = new Map(), depth = 0): { away: string[]; here: string[] } => {
+  const away = new Set<string>(), here = new Set<string>(), all = commandsIn(command).map(runs)
   // a script handed to `ssh host <<EOF` runs there
-  const isFed = command.includes('<<') && all.some(c => AWAY.test(c.name))
+  const isFed = command.includes('<<') && all.some(c => THERE.test(c.name))
   const isSwitched = all.some(c => c.name === 'git' && c.args.some(a => /^(?:checkout|switch|restore|stash|reset|pull|merge|rebase)$/.test(a)))
-  const passesOn = /\bxargs\b|\$\(|`|\bread\b/.test(command)
-  let isBuilt = false
-  for (const { name, args } of all) {
+  const passesOn = /\bxargs\b|\$\(|`|\bread\b|\s-(?:exec|execdir|ok|okdir|x|X)\s/.test(command)
+  const put = (to: Set<string>, words: readonly string[]) => { for (const p of words.flatMap(w => envPathsIn(w, vars))) to.add(p) }
+  for (const { word, name, args, isRoot } of all) {
+    const by = picksBy(name, args)
+    put(away, passesOn ? [...by.own, ...by.others] : by.own)
     if (!name || SILENT.test(name)) continue
-    let from = args
-    if (name === 'git') {
-      if (!args.some(a => GIT_PRINTS.test(a))) continue
-      // what git grep looks for is no file
-      if (args.includes('grep')) from = args.includes('--') ? args.slice(args.indexOf('--')) : []
-    } else if (SEARCH.test(name) && !passesOn) {
-      const at = args.findIndex((a, i) => !a.startsWith('-') && !TAKES.test(args[i - 1] ?? '')), isGiven = args.some(a => /^(?:-[A-Za-z]*[ef]|--(?:regexp|file|expression)(?:=.*)?)$/.test(a))
-      from = isGiven ? args.filter((_, i) => !/^-[A-Za-z]*[ef]$/.test(args[i - 1] ?? '')) : args.filter((_, i) => i !== at)
-    }
-    for (const p of from.flatMap(a => envPathsIn(a, vars))) {
-      if (AWAY.test(name) || ((isFed || isSwitched) && HERE.test(name))) away.add(p)
-      else if (HERE.test(name)) here.add(p)
-      else if (isDotted(p) || p.includes('/')) { other.add(p); isBuilt ||= !p.includes('/') && (command.includes('<<') || args.some(a => a.includes(p) && /['"()]/.test(a))) }
-    }
+    if (name === 'git') put(away, gitFiles(args))
+    else if (PRINTS.test(name)) put(isRoot || isFed || isSwitched ? away : here, filesOf(name, args))
+    else if (THERE.test(name) || OPENS.test(name)) {
+      // the command it runs there: a word of its own, or the words from the first that prints files
+      const at = args.findIndex(a => PRINTS.test(nameOf(a)))
+      if (THERE.test(name)) put(away, at < 0 ? [] : filesOf(nameOf(args[at]!), args.slice(at + 1)))
+      if (THERE.test(name) && depth < 2) for (const a of args) if (/\s/.test(a)) { const x = printedBy(a.replace(/^--?[\w-]+=/, ''), vars, depth + 1); for (const p of [...x.away, ...x.here]) away.add(p) }
+      const isSaved = /^(?:tar|bsdtar)$/.test(name) ? !args.some(a => /^-?[A-Za-z]*O[A-Za-z]*$|^--to-(?:stdout|command)/.test(a)) : name === 'unzip' && !args.some(a => /^-[A-Za-z]*[pc]/.test(a))
+      if (OPENS.test(name) && !isSaved) put(away, filesOf(name, args).filter(a => !/^@|=@/.test(a)))
+      // a program redact does not know: a file it names by its folder, as `/.env` alone is what code puts behind one
+    } else for (const p of [word, ...args].flatMap(w => envPathsIn(w, vars))) if (openAt(p) < 0 && /[^\/]\/[^\/]+$/.test(p)) here.add(p)
   }
-  return { away: [...away], here: [...here], other: [...other], isBuilt }
+  return { away: [...away], here: [...here] }
 }
 
 // ---- The lines of one that were printed
@@ -255,8 +296,11 @@ export const envPathsPrinted = (printed: string) => {
     if (line.length > 20_000 || line.search(ENV_NAME) < 0) continue
     if (!left--) break
     const path = HEADING.exec(line)?.slice(1).find(Boolean) ?? PATH_BEFORE.exec(line)?.[1]
-    if (path !== undefined && isEnvPath(path)) found.add(path)
-    else for (const p of envPathsIn(line.slice(0, 2000))) found.add(p)
+    if (path !== undefined && isEnvPath(path)) { found.add(path); continue }
+    for (const p of envPathsIn(line.slice(0, 2000))) found.add(p)
+    // `My Projects/shop/.env:12:…`, as a search prints it
+    const start = /^(.{1,400}?\.[\w.-]+?)(?:[:-]\d+[:-]|:|$)/.exec(line)?.[1]
+    if (start?.includes(' ') && isEnvPath(start)) found.add(start)
   }
   return [...found]
 }
