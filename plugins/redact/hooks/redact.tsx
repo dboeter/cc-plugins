@@ -1249,14 +1249,17 @@ const envTouched = async ($: EngineInterface, k: Kept, s: Source, printed?: stri
   const isSaved = command !== undefined && savesOutput(command), isOut = printed !== undefined && (isSaved || !!printed.trim())
   const how = command !== undefined && isOut ? looksThrough(command) : undefined
   if (!shown.length && !how && !texts.some(n => envPathsIn(n).length) && !(command !== undefined && /[*?[{]/.test(command))) return
-  await envRead($, k)
   const isWaiting = s.isCall || s.isRun
-  if (k.envLoad?.isLate || (!isWaiting && k.isStuck)) return
+  if (!await canSeed($, k) || (!isWaiting && k.isStuck)) return
+  const run = envGotTo($, k, s, how, isSaved, isOut, shown, printed, since)
+  // what a call printed waits for this, a prompt or a hook's text not for long
+  return isWaiting ? run : inTime($, k, run)
+}
+// Waits for what looks for env files no longer than for those at the start, and once: a drive that is gone never answers.
+const inTime = async ($: EngineInterface, k: Kept, run: Promise<void>) => {
   let isDone = false
-  const run = envGotTo($, k, s, how, isSaved, isOut, shown, printed, since).then(() => { isDone = true; k.isStuck = false })
-  // what a call printed waits for this; a prompt or a hook's text no longer than for the env files at the start, and once
-  if (isWaiting) return run
-  await Promise.race([run, $.clock.sleep(ENV_WAIT_MS).then(() => { if (!isDone) { k.isStuck = true; told($, LATE) } }, () => run)])
+  const all = run.then(() => { isDone = true; k.isStuck = false })
+  await Promise.race([all, $.clock.sleep(ENV_WAIT_MS).then(() => { if (!isDone) { k.isStuck = true; told($, LATE) } }, () => all)])
 }
 const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnType<typeof looksThrough>, isSaved: boolean, isOut: boolean, shown: readonly string[], printed?: string, since?: number) => {
   const { command, code } = s, texts = code === undefined ? s.names : [...s.names, code]
@@ -1342,7 +1345,9 @@ const writtenSince = async ($: EngineInterface, paths: readonly string[], bases:
 // are looked for at every call; where that takes long, not again for a hundred times as long, half a minute at most. `canLook`:
 // not for a prompt's row, which is held against the ones that are known by then.
 const envShown = async ($: EngineInterface, k: Kept, printed: string, canLook: boolean) => {
-  if (k.envOn === false || !printed.trim() || k.envLoad?.isLate) return
+  if (k.envOn !== false && printed.trim() && await canSeed($, k) && !k.isStuck) await inTime($, k, heldAgainst($, k, printed, canLook))
+}
+const heldAgainst = async ($: EngineInterface, k: Kept, printed: string, canLook: boolean) => {
   try {
     const h = await hold($, k), now = await $.clock.now()
     let w = k.waiting?.id === h.id ? k.waiting : undefined
@@ -1480,6 +1485,9 @@ const envRead = async ($: EngineInterface, k: Kept, again = false, dir?: string)
     told($, LATE)
   }, () => load.done)])
 }
+// Whether values of other env files can go in, once those at the start are read. Not where these don't answer, nor in a vault
+// that can't be read: for that, only a call that carries a placeholder is refused.
+const canSeed = ($: EngineInterface, k: Kept) => envRead($, k).then(() => !k.envLoad?.isLate, () => false)
 // One hook's masking: the session's vault with the file's rules that are on, then the settings'.
 // The file's values are seeded here too, so one added mid-turn masks the next tool result; seedValues
 // returns at once while the session id and the file's text are unchanged. `text`: what is to be masked, for `meet`.

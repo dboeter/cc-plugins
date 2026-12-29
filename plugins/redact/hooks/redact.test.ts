@@ -956,6 +956,12 @@ test("a vault that can't be read refuses only a call that carries a placeholder"
   const plain: any = await $.tool.call({ tool: 'Bash', command: 'ls' } as any)
   expect([plain.deny, plain.isError, plain.result, plain.text]).toEqual([undefined, undefined, { stdout: 'a.txt' }, 'a.txt'])
   expect(ran.map(e => e.command)).toEqual(['ls'])
+  // those that name an env file, a glob or a folder to look through too
+  for (const input of [{ command: 'ls *.ts' }, { command: 'grep -rn TODO src' }, { command: 'mkdir -p src/{a,b}' }, { command: 'if [ -f a ]; then :; fi' }, { command: 'cat .env' }, { command: 'for d in apps/*; do cat $d/.env; done' }, { tool: 'Read', file_path: '/p/.env' }]) {
+    const r: any = await $.tool.call({ tool: 'Bash', ...input } as any)
+    expect([input, r.deny, r.result]).toEqual([input, undefined, { stdout: 'a.txt' }])
+  }
+  ran.length = 1
   const carried: any = await $.tool.call({ tool: 'Bash', command: `echo ${ph('API_KEY')}` } as any)
   expect(carried.deny).toContain('did not run')
   expect(ran.length).toBe(1)
