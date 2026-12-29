@@ -1,6 +1,6 @@
 import type { AgentInfo, EngineInterface, Register, ToolCallResult } from 'claude-code'
 import { basesOf, envPathsIn, envPathsPrinted, filesPrinted, fitsGlob, folderOf, isEnvPath, isPlain, isSurelyEnv, join, looksThrough, mayBeEnv, openAt, parent, pathsIn, placed, printedBy, printedValues, quotedPaths, reachOf, readings, removes, savedIds, savesOutput, type Reach, type Values } from './calls'
-import { COMPOSE, ENV_FILE, TEMPLATE, composeEnvFiles, envValues, hasSecretLike, isEnvSecret, partsOf } from './env'
+import { COMPOSE, ENV_FILE, TEMPLATE, composeEnvFiles, envValues, isEnvSecret, partsOf } from './env'
 import { THEIRS, finder, holdsEntry, spellings, withhold, type Finder, type Judge } from './others'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, STAMPED, baseOf, holdsPh, labelOf, numberOf, stampOf, token } from './placeholder'
 import { canMiss } from './repeats'
@@ -498,8 +498,8 @@ type Tab = 'session' | 'rules'
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
 // A value from the rules file's `values`: its text, label, ignoreCase, and its index in the raw list
 type Val = { text: string; label: string; ci: boolean; at: number }
-// The env files of the project that no call got to, by folder, with what an output would show of each, as last looked for
-type Waiting = { id: string; next: number; seen: Seen; dirs: Map<string, string[]> }
+// The folders of the project that hold an env file, as last looked for, when to look again, and the files as last read
+type Waiting = { id: string; next: number; seen: Seen; dirs: string[] }
 type Kept = { rules: unknown[]; compiled: Pattern[]; loose: number[]; warned: Set<string>; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
   vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; isLate: boolean; done: Promise<void> }; bang?: string; again?: string[]; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; calls: Map<string, { source?: Source; isCarrying: boolean; isFilled: boolean; at: number }>; preamble: Map<string, string>; plans: Map<string, string>; hosts: Set<string>; unread: Set<string>; isStuck?: boolean; start?: string; waiting?: Waiting; homes?: Promise<Homes>; others?: Others; withheld?: string; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
@@ -1306,15 +1306,21 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
     }
     if (printed !== undefined) {
       const by = command === undefined ? undefined : printedBy(text, vars)
-      let whole = s.whole ?? by?.away[0]
+      let whole = s.whole ?? by?.away[0], isSure = !by?.isMixed
       // One of this machine: where it is there and does not read, where the command may have taken it away, or where only the
       // shell knows the folder. One that is not there printed nothing.
       for (const p of whole || !by ? [] : by.here) if (!whole && (/[$`]/.test(p) || (openAt(p) < 0 && (await isHere(p) ? !await isAny(p, at => $.fs.read(at, { length: 1 })) : removes(command!))))) whole = p
-      for (const p of whole || !by ? [] : by.given) if (!whole && !await isHere(p)) whole = p
+      for (const p of whole || !by ? [] : by.maybe) if (!whole && (openAt(p) >= 0 || !p.includes('/') || !await isHere(p))) { whole = p; isSure = false }
       // what the command saved in a file it names counts as printed, and that file spares no line
       const saved = isSaved && since !== undefined ? await writtenSince($, paths, bases, since) : new Map<string, string>()
       const found = [printed, ...saved.values()].flatMap((t, i) => printedValues(t, whole, textsIn).map(x => i ? { ...x, line: undefined } : x)), others = found.some(x => x.line) ? await textsOf($, paths, bases, saved) : []
-      for (const { file, line, ...x } of found) if (!(line && others.some(t => t.includes(line))) && put(h, x, file, k.envSkip)) { added++; files.add(file) }
+      for (const { file, line, isHead, ...x } of found) {
+        // Where the line can be from another file, one that a named file has is, and any other counts by the shape of its value
+        // alone: `STATE_KEY=prod/terraform.tfstate` is no secret for its key. What stands behind the heading of a file that is
+        // here was read there.
+        if (line && (others.some(t => t.includes(line)) || (isHead ? await isHere(file) || !isEnvSecret('X', x.value) : !isSure && !isEnvSecret('X', x.value)))) continue
+        if (put(h, x, file, k.envSkip)) { added++; files.add(file) }
+      }
     }
     await keep($, k, h)
     badge($, k, h)
@@ -1331,27 +1337,28 @@ const writtenSince = async ($: EngineInterface, paths: readonly string[], bases:
   }
   return all
 }
-// Whatever way a call took, what it printed shows a value: each env file of the project that no call got to is held against
-// it, and one that a value of is from goes in the vault. They are looked for once the output holds what looks like a secret and
-// is none that redact knows, and not again for a hundred times what that took: a second in most projects, half a minute in the
-// largest. Nothing is hidden for it but values of files that are there.
-const envShown = async ($: EngineInterface, k: Kept, printed: string) => {
+// Whatever way a call took, what it printed shows a value: it is held against each env file of the project, as that is by then,
+// and one that a value there is from goes in the vault. Nothing is hidden for it but values of files that are there. The files
+// are looked for at every call; where that takes long, not again for a hundred times as long, half a minute at most. `canLook`:
+// not for a prompt's row, which is held against the ones that are known by then.
+const envShown = async ($: EngineInterface, k: Kept, printed: string, canLook: boolean) => {
   if (k.envOn === false || !printed.trim() || k.envLoad?.isLate) return
   try {
     const h = await hold($, k), now = await $.clock.now()
+    let w = k.waiting?.id === h.id ? k.waiting : undefined
+    if (!w && !canLook) return
     const plain = [printed.slice(0, 1_000_000)].flatMap(t => [t, t.replace(CODES, '')]).map(t => mask(t, h, []).split(PH_SPLIT).filter((_, i) => i % 2 === 0).join('\n'))
     const cwd = join(await $.session.cwd().catch(() => '/'), '.'), start = k.start ?? cwd
-    if ((k.waiting?.id !== h.id || now >= k.waiting.next) && hasSecretLike(plain[1]!)) {
-      const seen = k.waiting?.seen ?? new Map(), dirs = new Map<string, string[]>()
-      for (const d of await envFolders($, [start, cwd].filter(x => x !== '/'))) dirs.set(d, await valuesAt($, k, d, seen))
-      k.waiting = { id: h.id, next: now + Math.min(30_000, Math.max(1000, 100 * (await $.clock.now() - now))), seen, dirs }
+    if (canLook && (!w || now >= w.next)) {
+      const dirs = await envFolders($, [start, cwd].filter(x => x !== '/')), took = await $.clock.now() - now
+      w = k.waiting = { id: h.id, next: took < 25 ? 0 : now + Math.min(30_000, 100 * took), seen: k.waiting?.seen ?? new Map(), dirs }
     }
-    if (k.waiting?.id !== h.id) return
-    const got = [...k.waiting.dirs].filter(([, values]) => values.some(v => plain.some(t => t.includes(v)))).map(([d]) => d)
+    const got: string[] = []
+    for (const d of w!.dirs.slice(0, 200)) { const values = await valuesAt($, k, d, w!.seen); if (values.some(v => plain.some(t => t.includes(v)))) got.push(d) }
     if (!got.length) return
     if (k.env?.id !== h.id) k.env = { id: h.id, seen: new Map() }
     let n = 0
-    for (const d of got) { k.waiting.dirs.delete(d); n += await seed($, k, h, d, k.env.seen, relativeTo(cwd, d)).catch(() => 0) }
+    for (const d of got) n += await seed($, k, h, d, k.env.seen, relativeTo(cwd, d)).catch(() => 0)
     await keep($, k, h)
     badge($, k, h)
     if (n) told($, `redact: masked ${n} value${n > 1 ? 's' : ''} from ${got.length === 1 ? `${relativeTo(cwd, got[0]!)}.env` : `${got.length} env files`} (/redact)`)
@@ -1366,7 +1373,7 @@ const valuesAt = async ($: EngineInterface, k: Kept, dir: string, seen: Seen) =>
     if (f.kind === 'dir' || !isEnvPath(f.name)) continue
     const { got } = await reread($, k, seen, join(dir, f.name), envValues)
     for (const { key, value } of got) if (!k.envSkip.includes(key) && isEnvSecret(key, value)) {
-      for (const v of [value, ...partsOf(value).map(x => x.text)]) if (standsOut(v) || VENDOR.test(v) || (strong(v) && /[0-9]/.test(v) && /[^\w./:-]/.test(v))) for (const t of [...spellings(v), encodeURIComponent(v), ...v.includes('-----BEGIN ') ? v.split(BREAK).filter(standsOut) : []]) all.add(t)
+      for (const v of [value, ...partsOf(value).map(x => x.text)]) if (standsOut(v) || VENDOR.test(v) || (v.length >= 8 && /[0-9]/.test(v) && (/[^\w./:-]/.test(v) || (/[a-z]/.test(v) && /[A-Z]/.test(v))))) for (const t of [...spellings(v), encodeURIComponent(v), ...v.includes('-----BEGIN ') ? v.split(BREAK).filter(standsOut) : []]) all.add(t)
       for (const t of ['=', '="', "='", ': ', ': "', '":"', '": "', '\\":\\"', '\\": \\"']) all.add(key + t + value)
     }
   }
@@ -1697,7 +1704,7 @@ export const register: Register = (on, options) => {
     const r = await next(e), command = kept.preamble.get(e.skill)
     kept.preamble.delete(e.skill)
     const source: Source | undefined = command === undefined ? undefined : { names: [command], command, isRun: true }
-    if (source) { await envTouched($, kept, source, r.text); await envShown($, kept, r.text) }
+    if (source) { await envTouched($, kept, source, r.text); await envShown($, kept, r.text, true) }
     const { h, m, done } = await masker($, kept, fromSettings, r.text)
     const text = (source ? await covering($, kept, h, m, await reached($, kept, source, r.text), true, r.text) : m)(r.text)
     await done()
@@ -1765,7 +1772,7 @@ export const register: Register = (on, options) => {
     const plan = e.type.startsWith('plan') ? PLAN_AT.exec(r.text)?.[1] : undefined
     if (plan) { note(kept.plans, join('/', plan), ''); await settlePlans($, kept, fromSettings) }
     await envTouched($, kept, source, printed)
-    if (printed !== undefined) await envShown($, kept, printed)
+    if (printed !== undefined) await envShown($, kept, printed, !!source.isRun)
     const { h, m, done } = await masker($, kept, fromSettings, r.text)
     // a prompt that waited or an agent's report was masked before; what a file or a command printed was not
     const isRaw = printed !== undefined, reach = isRaw ? await reached($, kept, source, printed) : undefined
@@ -1799,7 +1806,7 @@ export const register: Register = (on, options) => {
     if (e.origin.kind !== 'tool') {
       const { source, printed } = rowSource(kept, all)
       await envTouched($, kept, source, printed)
-      if (printed !== undefined) await envShown($, kept, printed)
+      if (printed !== undefined) await envShown($, kept, printed, !!source.isRun)
       if (printed !== undefined) { reach = await reached($, kept, source, printed); isRaw = e.door === 'command' || e.door === 'queue' }
     }
     // the next answer can be the one that carries the plan
@@ -1899,7 +1906,7 @@ export const register: Register = (on, options) => {
     let reach: Reach
     if (source) {
       await envTouched($, kept, source, printed, call?.at || undefined)
-      await envShown($, kept, printed)
+      await envShown($, kept, printed, true)
       reach = await reached($, kept, source, printed)
       if (source.command) for (const x of [(r.result as any)?.taskId, (r.result as any)?.backgroundTaskId, ...savedIds(printed)]) if (typeof x === 'string') note(kept.tasks, x, source.command)
       if (reach && id) note(kept.reach, id, reach)

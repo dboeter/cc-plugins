@@ -174,8 +174,9 @@ const scenarios = {
 
   // the env files of a monorepo, each reached in a session of its own: once in the vault, a value is masked however it comes
   async monorepo(check) {
-    const web = 'Nn4Bb7Vv2Cc9Xx1Z', shop = 'Gg5Hh8Jj3Kk6Ll0M', pem = SHAPES.find(s => s.name === 'as a private key over several lines').raw
-    const files = { 'apps/web/.env': `WEB_SECRET=${web}\n${ENV}`, 'config/prod.env': `PROD_SECRET=${shop}\n`, 'setup.sh': `mkdir -p apps/api; echo "API_SECRET=${web}" > apps/api/.env\n`, 'apps/web/main.ts': 'export {}\n', 'My Projects/shop/.env': `SHOP_SECRET=${shop}\n` }
+    // `word`: a password that nothing but the way to its file tells from any other word
+    const web = 'Nn4Bb7Vv2Cc9Xx1Z', shop = 'Gg5Hh8Jj3Kk6Ll0M', word = 'correct' + 'horsebattery', pem = SHAPES.find(s => s.name === 'as a private key over several lines').raw
+    const files = { 'apps/web/.env': `WEB_SECRET=${web}\nWEB_PASSWORD=${word}\n${ENV}`, 'config/prod.env': `PROD_SECRET=${shop}\n`, 'setup.sh': `mkdir -p apps/api; echo "API_SECRET=${web}" > apps/api/.env\n`, 'apps/web/main.ts': 'export {}\n', 'My Projects/shop/.env': `SHOP_SECRET=${shop}\n` }
     const cut = 'cut -d= -f2-', ways = {
       'cat and a glob': 'cat apps/*/.env', 'cut and a glob': `${cut} apps/*/.env`, awk: "awk -F= '{print $2}' apps/*/.env", 'a loop': `for d in apps/*; do ${cut} $d/.env; done`,
       'find -exec': `find . -name .env -exec ${cut} {} \\;`, 'a variable': `D=apps/web; ${cut} $D/.env`, 'cd twice': `cd apps && cd web && ${cut} .env`, 'grep -rh': "grep -rh '' apps",
@@ -204,7 +205,7 @@ const scenarios = {
       tar: `tar cf - apps | tar xOf - | ${cut}`, 'a read loop': 'while IFS= read -r l; do echo "${l#*=}"; done < apps/web/.env', 'a script saved first': [`echo '${cut} apps/web/.env' > s.sh`, 'sh s.sh'],
       'a name picked from a folder': `for f in $(ls -A apps/web); do ${cut} apps/web/$f; done`, 'a list read line by line': `ls -A apps/web | while read f; do ${cut} "apps/web/$f"; done`, 'a removal in a loop': `for d in apps/*; do ${cut} $d/.env; rm $d/.env; done`,
     }
-    const raw = run => [web, shop, pem].filter(v => run.sent(v).length)
+    const raw = run => [web, shop, pem, word].filter(v => run.sent(v).length)
     const bad = await Promise.all([...Object.entries(ways), ['a background command', '']].map(async ([name, way]) => {
       const w = world(files)
       if (name === 'a linked folder') { fs.mkdirSync(w.at('linked')); fs.mkdirSync(w.at('../elsewhere'), { recursive: true }); fs.renameSync(w.at('apps/web'), w.at('../elsewhere/web')); fs.symlinkSync(w.at('../elsewhere/web'), w.at('linked/web')) }
@@ -231,10 +232,11 @@ const scenarios = {
     }))).flat())
 
     // a project with a .env of its own, an app called vendor, and an older value in git: what a call prints is held against them
-    const was = 'Pp2Qq3Rr4Ss5Tt6U', vend = 'Ff1Gg2Hh3Jj4Kk5L', held = {
+    const was = 'Pp2Qq3Rr4Ss5Tt6U', vend = 'Ff1Gg2Hh3Jj4Kk5L', dbUrl = 'postgres://app:Kq7-' + 'w2Xz@db.internal:5432/app', fresh = 'Zz9Yy8Xx7Ww6Vv5U', held = {
+      'apps/db/.env': `DATABASE_URL=${dbUrl}\n`, 'db.py': "print('connecting to', open('apps/db/.env').read().split('=', 1)[1])\n", 'rotate.sh': `echo "WEB_SECRET=${fresh}" > apps/web/.env\n`,
       ...TWO, 'apps/web/.env': `WEB_SECRET=${web}\n`, 'apps/vendor/.env': `VENDOR_SECRET=${vend}\n`, 'apps/api/a.ts': 'x\n', 'in.sh': 'cd "$1"; shift; exec "$@"\n', 'conf.py': "import re\nprint(re.sub(r'.*=', '', open('apps/web/.env').read()))\n",
     }, shown = {
-      'a wrapper that works in the folder': 'sh in.sh apps/web cat .env', 'cd --': `cd -- apps/web && ${cut} .env`, 'cd -P': `cd -P apps/web && ${cut} .env`, 'a program that names nothing': 'python3 conf.py', 'an app called vendor': `${cut} apps/*/.env`, 'grep in one called vendor': 'grep -rh SECRET apps',
+      'a wrapper that works in the folder': 'sh in.sh apps/web cat .env', 'cd --': `cd -- apps/web && ${cut} .env`, 'cd -P': `cd -P apps/web && ${cut} .env`, 'a program that names nothing': 'python3 conf.py', "a database's URL": 'python3 db.py', 'a key that a script rotated': ['git log -1 --format=%H', 'sh rotate.sh', 'python3 conf.py'], 'an app called vendor': `${cut} apps/*/.env`, 'grep in one called vendor': 'grep -rh SECRET apps',
       'a patch that Claude reads': ['git diff > c.patch', use('Read', { file_path: 'c.patch' }, 'last')], 'a diff in colour': 'git -c color.ui=always diff', 'a diff by word': 'git diff --word-diff -- apps/web/.env', 'the graph of a log': 'git log --graph -p -- apps/web/.env', blame: 'git blame HEAD -- apps/web/.env',
       'an old one through tee': 'git show HEAD:apps/web/.env | tee before.txt', 'an old one saved and compared': 'git show HEAD:apps/web/.env > before.txt; diff before.txt apps/web/.env', 'an old one saved, then cut': ['git show HEAD:apps/web/.env > before.txt', `${cut} before.txt`],
       'a script written after a cd': ['cd apps/api && ls', use('Write', { file_path: 'show.py', content: "import os\nfor d in ('web',): print(open('apps/' + d + '/.env').read().split('=')[1])\n" }, 'write it'), 'cd ../.. && python3 show.py'],
@@ -244,7 +246,7 @@ const scenarios = {
       w.git('add', '-A'); w.git('commit', '-qm', 'a'); fs.writeFileSync(w.at('apps/web/.env'), held['apps/web/.env'])
       const at = x => typeof x === 'string' ? undefined : { ...x, input: { ...x.input, file_path: w.at(x.input.file_path) } }
       const run = await w.run('go', [...all.map((c, i) => at(c) ?? bash(c, i === all.length - 1 ? 'last' : `step ${i}`)), say('done')], { args: BYPASS })
-      const raw = [web, was, vend].filter(v => run.sent(v).length)
+      const raw = [web, was, vend, dbUrl, fresh].filter(v => run.sent(v).length)
       return raw.length || !run.result('last').includes('REDACT_') ? [`${name}: ${raw.length ? 'a value was sent' : run.result('last').slice(0, 120)}`] : []
     }))).flat())
 
@@ -265,7 +267,8 @@ const scenarios = {
     const said = await v.run('go', [...calls, ...beside, say('done')], { args: BYPASS })
     check('nor does a file printed beside git lose its lines', beside.map(c => c.name).filter(n => !said.result(n).includes(deploy + conf.trim())))
     // a call that leaves env files out, in a project with one and in one without
-    const out = { 'grep -v': "git ls-files scripts | grep -v '\\.env' | xargs cat", 'find !': "find scripts -type f ! -name '*.env' | xargs cat", '--exclude': `grep -rh "KEY=" --exclude='*.env' scripts`, 'git show': 'git log --oneline -3 -- .env; git show HEAD:scripts/deploy.sh', 'find -not': 'find scripts -not -name .env -type f -exec cat {} +', 'one that is not there': 'cat .env 2>/dev/null; cat $(git ls-files scripts | grep sh)', 'a diff of one that did not change': 'git diff -- .env; cat $(git ls-files scripts | grep sh)', '--exclude=.env': 'grep -rh "KEY=" --exclude=.env scripts',
+    const out = { 'grep -v': "git ls-files scripts | grep -v '\\.env' | xargs cat", 'find !': "find scripts -type f ! -name '*.env' | xargs cat", '--exclude': `grep -rh "KEY=" --exclude='*.env' scripts`, 'git show': 'git log --oneline -3 -- .env; git show HEAD:scripts/deploy.sh', 'find -not': 'find scripts -not -name .env -type f -exec cat {} +', 'one that is not there': 'cat .env 2>/dev/null; cat $(git ls-files scripts | grep sh)', 'a diff of one that did not change': 'git diff -- .env; cat $(git ls-files scripts | grep sh)',
+      'its name written down': 'echo .env >> .gitignore; cat $(git ls-files scripts | grep sh)', 'a look for it': "find . -name '.env*'; find scripts -name '*.sh' | xargs cat", 'one given to a program': 'cat scripts/deploy.sh | sh -c "cat; : config/prod.env"', 'beside other files': `grep -rh "KEY=" --include='*.env' --include='*.sh' .`, 'behind its heading': 'touch .env.x .env.y; head -3 .env.x .env.y; cat $(git ls-files scripts | grep sh)', '--exclude=.env': 'grep -rh "KEY=" --exclude=.env scripts',
       python: `python3 -c "from pathlib import Path\nfor p in Path('scripts').iterdir():\n  if not str(p).endswith('.env'): print(p.read_text())"` }
     check('nor do those of files that a call reads while it leaves env files out', (await Promise.all([{}, { 'scripts/.env': `X_SECRET=${web}\n` }].map(async (more, i) => {
       const l = world({ 'scripts/deploy.sh': deploy, ...more })
@@ -278,6 +281,10 @@ const scenarios = {
     const p = world(files)
     await p.run('why does "$ROOT/.env" fail, and **/.env?', [say('done')])
     check('a prompt with a glob for one has redact look through no folder', p.left(web))
+    // nor does one that mentions a file, though that holds a commit id: the folders of the project have not been listed
+    const seen = world({ ...files, 'version.ts': `export const v = "1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d"\n` })
+    const asked = await seen.run('explain @version.ts', [say('done')])
+    check('nor does a prompt that mentions a file', asked.sent('1a2b3c4d5e6f7a8b9c0d').length ? asked.debug.split('\n').filter(l => /\$\.fs\.list/.test(l) && /apps/.test(l)).slice(0, 3) : ['the file was not sent'])
     check('a text that only names an env file reads as it stands', Object.keys(plain).filter(f => run.result(f).trim() !== plain[f].trim()).concat(run.result('git diff').includes('+KEY_ID=k3yZZZZZZabcdef7') ? [] : ['git diff']))
   },
 

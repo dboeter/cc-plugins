@@ -185,7 +185,8 @@ const runs = (words: readonly string[]) => {
   let i = 0
   // its options, a number, and the name after `sudo -u`
   while (i < words.length && (BEFORE.test(words[i]!) || (i > 0 && (/^(?:-.*|\d+[smh]?|\{\})$/.test(words[i]!) || /^-[ugI]$/.test(words[i - 1]!))))) i++
-  return { word: words[i] ?? '', name: nameOf(words[i] ?? ''), args: words.slice(i + 1), isRoot: words.slice(0, i).some(w => /^(?:sudo|doas)$/.test(w)) }
+  // `isFed`: its files come from `xargs`
+  return { word: words[i] ?? '', name: nameOf(words[i] ?? ''), args: words.slice(i + 1), isRoot: words.slice(0, i).some(w => /^(?:sudo|doas)$/.test(w)), isFed: words.slice(0, i).includes('xargs') }
 }
 // Commands that print nothing of a file they are given, and those that print it.
 const SILENT = /^(?:test|\[|\[\[|ls|ll|la|stat|echo|printf|touch|rm|rmdir|cp|mv|mkdir|chmod|chown|ln|install|which|type|export|set|unset|source|\.|cd|pushd|popd|wc|du|df|file|basename|dirname|realpath|readlink|sleep|read|trap|alias|declare|local|for|case|function|return|exit|true|false|:|code|vim?|nano|open|direnv|sha\d+sum|md5sum|shasum|cmp|find|fd|fdfind|scp|sftp|rsync|mktemp)$/
@@ -214,12 +215,18 @@ const gitFiles = (args: readonly string[], isFiltered: boolean) => {
   const isShort = /^(?:log|stash|whatchanged)$/.test(args[at]!) || rest.some(a => /^(?:--(?:stat|shortstat|numstat|dirstat|summary|name-only|name-status|no-patch|quiet|check)(?:=.*)?|-s)$/.test(a))
   return isPatch || !isShort ? files : []
 }
+// Whether the names a command picks go on to another that prints the files: from within a substitution, through `xargs` or
+// `read`, or by `find -exec`, as the text around the name says.
+const isPassedOn = (command: string) => [...command.matchAll(ENV_NAME)].slice(0, 100).some(m => {
+  const before = command.slice(0, m.index), after = command.slice(m.index, m.index + 1000)
+  return before.lastIndexOf('$(') > before.lastIndexOf(')') || (before.match(/`/g)?.length ?? 0) % 2 === 1 || /^[^;&\n]*?(?:\|[^;&\n]*\b(?:xargs|read|mapfile|readarray)\b|\s-(?:exec|execdir|ok|okdir|x|X)\s)/.test(after)
+})
 // What a command picks files by, for itself or another to print, when that is a name: `find -name`, a grep that filters a
 // list, `grep -r --include`. Not what it leaves out, nor what it looks for in a file.
 const picksBy = (name: string, args: readonly string[]) => {
   const own = args.flatMap((a, i) => (/^--(?:include|glob|iglob)=([^!].*)$/.exec(a)?.[1] ?? (/^(?:--(?:include|glob|iglob)|-g)$/.test(args[i - 1] ?? '') && /^(?:[efz]?grep|rg)$/.test(name) && a[0] !== '!' ? a : [])))
   if (name === 'find') return { own, others: args.filter((_, i) => /^-i?(?:name|path|wholename|regex)$/.test(args[i - 1] ?? '') && !/^(?:!|-not)$/.test(args[i - 2] ?? '')) }
-  if (/^(?:fd|fdfind|locate|plocate|mdfind|ls|echo|printf)$/.test(name)) return { own, others: args.filter((a, i) => a[0] !== '-' && !/^(?:-E|--exclude)$/.test(args[i - 1] ?? '')) }
+  if (/^(?:fd|fdfind|locate|plocate|mdfind|ls)$/.test(name)) return { own, others: args.filter((a, i) => a[0] !== '-' && !/^(?:-E|--exclude)$/.test(args[i - 1] ?? '')) }
   if (name === 'git') return { own, others: args.includes('ls-files') ? args.slice(args.indexOf('ls-files') + 1).filter(a => !/^(?:-|:[!(^])/.test(a)) : [] }
   const isList = /^[ef]?grep$/.test(name) && !args.some(a => /^(?:-[A-Za-z]*[vrRlLcq]|--(?:invert-match|recursive|files-with|files-without|count|quiet))/.test(a)) && !filesOf(name, args).length
   return { own, others: isList ? args : [] }
@@ -227,36 +234,42 @@ const picksBy = (name: string, args: readonly string[]) => {
 // Whether a command holds nothing that can lead it to a file other than by the name it gives: no code, no quotes, and no
 // program that may work in a folder of its own, as `pnpm --filter web exec cat .env` does.
 export const isPlain = (command: string) => /^[\w\s./~@%+,:=|;&>-]*$/.test(command) && commandsIn(command).map(runs).every(c => !c.name || c.name === 'git' || [PRINTS, SILENT, THERE, OPENS].some(k => k.test(c.name)))
-// The env files a command prints. `away`: where redact can't read them, or can't tell which they are: on another machine, as
-// another user, as they were while git had other files in place, or picked by name. `here`: by a path of this machine, which
-// redact may be able to read. Only one that a command which prints files is given: not one that a search looks for or leaves
-// out, nor one that is only named. `given`: by its folder to a program redact does not know.
-export const printedBy = (command: string, vars: Values = new Map(), depth = 0): { away: string[]; here: string[]; given: string[] } => {
-  const away = new Set<string>(), here = new Set<string>(), given = new Set<string>(), all = commandsIn(command).map(runs)
+// The env files a command prints. `away`: where redact can't read them: on another machine, as another user, or as they were
+// while git had other files in place. `here`: by a path of this machine, which redact may be able to read. Only one that a
+// command which prints files is given: not one that a search looks for or leaves out, nor one that is only named. `maybe`: one
+// that may be printed beside other files, as it is picked by name or given to a program redact does not know. `isMixed`: whether
+// the command prints something else too, so that a line can be from there.
+type Printed = { away: string[]; here: string[]; maybe: string[]; isMixed: boolean }
+export const printedBy = (command: string, vars: Values = new Map(), depth = 0): Printed => {
+  const away = new Set<string>(), here = new Set<string>(), maybe = new Set<string>(), all = commandsIn(command).map(runs)
+  let isMixed = false
   // a script handed to `ssh host <<EOF` runs there
   const isFed = command.includes('<<') && all.some(c => THERE.test(c.name))
   const isSwitched = all.some(c => c.name === 'git' && c.args.some(a => /^(?:checkout|switch|restore|stash|reset|pull|merge|rebase)$/.test(a)))
   // whether a filter stands behind a diff of git's
   const isFiltered = command.split(/[;&\n]|\|\|/).some(line => line.split('|').slice(0, -1).some(x => /\bgit\b/.test(x) && /\b(?:show|diff|log|stash|whatchanged)\b/.test(x)))
-  const passesOn = /\bxargs\b|\$\(|`|\bread\b|\s-(?:exec|execdir|ok|okdir|x|X)\s/.test(command)
+  const passesOn = isPassedOn(command)
   const put = (to: Set<string>, words: readonly string[]) => { for (const p of words.flatMap(w => envPathsIn(w, vars))) to.add(p) }
-  for (const { word, name, args, isRoot } of all) {
-    const by = picksBy(name, args)
-    put(away, passesOn ? [...by.own, ...by.others] : by.own)
+  for (const { word, name, args, isRoot, isFed: isGiven } of all) {
+    const by = picksBy(name, args), had = away.size + here.size
+    put(maybe, passesOn ? [...by.own, ...by.others] : by.own)
     if (!name || SILENT.test(name)) continue
-    if (name === 'git') put(away, gitFiles(args, isFiltered))
-    else if (PRINTS.test(name)) put(isRoot || isFed || isSwitched ? away : here, filesOf(name, args))
+    // whether it prints something of its own, rather than filter what another prints
+    let isSource = true
+    if (name === 'git') { put(away, gitFiles(args, isFiltered)); isSource = gitFiles(args, true).length > 0 || args.some(a => /^(?:show|diff|-p)$/.test(a)) }
+    else if (PRINTS.test(name)) { const files = filesOf(name, args); put(isRoot || isFed || isSwitched ? away : here, files); isSource = isGiven || (files.length > 0 && !/^(?:tee|tr)$/.test(name)) }
     else if (THERE.test(name) || OPENS.test(name)) {
       // the command it runs there: a word of its own, or the words from the first that prints files
       const at = args.findIndex(a => PRINTS.test(nameOf(a)))
       if (THERE.test(name)) put(away, at < 0 ? [] : filesOf(nameOf(args[at]!), args.slice(at + 1)))
-      if (THERE.test(name) && depth < 2) for (const a of args) if (/\s/.test(a)) { const x = printedBy(a.replace(/^--?[\w-]+=/, ''), vars, depth + 1); for (const p of [...x.away, ...x.here, ...x.given]) away.add(p) }
+      if (THERE.test(name) && depth < 2) for (const a of args) if (/\s/.test(a)) { const x = printedBy(a.replace(/^--?[\w-]+=/, ''), vars, depth + 1); for (const p of [...x.away, ...x.here, ...x.maybe]) away.add(p); isMixed ||= x.isMixed }
       const isSaved = /^(?:tar|bsdtar)$/.test(name) ? !args.some(a => /^-?[A-Za-z]*O[A-Za-z]*$|^--to-(?:stdout|command)/.test(a)) : name === 'unzip' && !args.some(a => /^-[A-Za-z]*[pc]/.test(a))
       if (OPENS.test(name) && !isSaved) put(away, filesOf(name, args).filter(a => !/^@|=@/.test(a)))
       // a program redact does not know: a file it names by its folder, as `/.env` alone is what code puts behind one
-    } else for (const p of [word, ...args].flatMap(w => envPathsIn(w, vars))) if (openAt(p) < 0 && /[^\/]\/[^\/]+$/.test(p)) given.add(p)
+    } else for (const p of [word, ...args].flatMap(w => envPathsIn(w, vars))) if (openAt(p) < 0 && /[^\/]\/[^\/]+$/.test(p)) maybe.add(p)
+    if (isSource && away.size + here.size === had) isMixed = true
   }
-  return { away: [...away], here: [...here], given: [...given] }
+  return { away: [...away], here: [...here], maybe: [...maybe], isMixed }
 }
 
 // ---- The lines of one that were printed
@@ -266,36 +279,42 @@ const shownLine = (line: string) => line.replace(/\x1b\[[\d;]*[mK]/g, '').replac
 // `git diff --word-diff` has a line as it was and as it is in one, `[-KEY=old-]{+KEY=new+}` or `KEY=[-old-]{+new+}`: both.
 const byWord = (line: string) => /\[-.*?-\]|\{\+.*?\+\}/.test(line) ? [line.replace(/\{\+.*?\+\}/g, '').replace(/\[-(.*?)-\]/g, '$1'), line.replace(/\[-.*?-\]/g, '').replace(/\{\+(.*?)\+\}/g, '$1')] : [line]
 const OWN = /^(?:export\s+)?[A-Za-z_][\w.-]*=/
+// what stands in a diff beside its lines
+const DIFF_LINE = /^(?:[-+ @\\]|index |(?:new|deleted|old) (?:file )?mode |similarity |(?:rename|copy) |Binary )/
 const HEADING = /^\s*(?:==> (.+) <==|(?:\+\+\+|---) (?:[ab]\/)?([^\t]+)|diff --git a\/.+ b\/(.+))/
 const PATH_BEFORE = /^(.{1,400}?)([:-])(?:\d+\2)?(?=(?:export\s+)?[A-Za-z_][\w.-]*=)/
 // The `KEY=value` lines a tool printed of an env file, each with the file it is from. Lines of other files stay out: their
 // path stands before the line (`grep -r`), or in a heading above it (`head`, a diff). A line with neither is from `whole`,
 // the env file the call printed from elsewhere, if it did; where most of the text is no env file's, only one with a key in
 // capitals at its start, as code sets `password=…` too. Only as an env file writes one, with no blank around the `=`. A tool
-// that answers in JSON has the text in its strings. `line`: one with neither, which another file may hold.
+// that answers in JSON has the text in its strings. `line`: one with neither, which another file may hold, and one behind the
+// heading `head` prints, as the output of the next command has none (`isHead`).
 export const printedValues = (printed: string, whole: string | undefined, stringsIn: (v: unknown) => string[]) => {
-  const found: { key: string; value: string; file: string; line?: string }[] = []
+  const found: { key: string; value: string; file: string; line?: string; isHead?: boolean }[] = []
   let texts = [printed]
   if (/^\s*[[{"]/.test(printed)) try { texts = stringsIn(JSON.parse(printed)) } catch {}
   for (const s of texts) {
     // a line without its number, and without the mark of a diff
     const bare = (line: string, isDiff: boolean) => { const rest = line.replace(/^\s*\d+[:-]/, ''); return isDiff || !OWN.test(rest.trimStart()) ? rest.replace(/^\s*[+<>-] ?/, '') : rest }
-    const lines = s.split(/\r?\n/).filter(l => l.trim() && l.length <= 20_000).map(shownLine).flatMap(byWord) // no line of an env file is longer
-    const isFile = whole !== undefined && lines.filter(l => /^#|^(?:export\s+)?[A-Za-z_][\w.-]*=/.test(bare(l, false))).length * 2 >= lines.length
-    let from = whole, isDiff = false
-    for (const line of lines) {
+    // no line of an env file is longer; one in colour can be a diff's by word
+    const lines = s.split(/\r?\n/).filter(l => l.trim() && l.length <= 20_000).flatMap(l => byWord(shownLine(l)).map((line, _, both) => ({ line, isByWord: both.length > 1 || l.includes('\x1b[') })))
+    const isFile = whole !== undefined && lines.filter(l => /^#|^(?:export\s+)?[A-Za-z_][\w.-]*=/.test(bare(l.line, false))).length * 2 >= lines.length, hasWords = lines.some(l => l.isByWord)
+    let from = whole, isDiff = false, isHead = false
+    for (const { line } of lines) {
       const heading = HEADING.exec(line)
       if (heading) {
         const path = heading.slice(1).find(Boolean)!
-        isDiff ||= !line.trimStart().startsWith('==>')
+        isHead = line.trimStart().startsWith('==>')
+        isDiff ||= !isHead
         // a file made or removed is /dev/null on one side
         if (path !== '/dev/null') from = isEnvPath(path) ? path : undefined
         continue
       }
+      if (isDiff && !isHead && from !== whole && !hasWords && !DIFF_LINE.test(line)) { from = whole; isDiff = false }
       const rest = bare(line, isDiff)
       if (OWN.test(rest.trimStart())) {
         if (from === undefined || !(from !== whole || isFile || /^(?:export\s+)?[A-Z][A-Z0-9_]*=/.test(rest))) continue
-        found.push(...envValues(rest).map(x => ({ ...x, file: from!, line: from === whole ? rest.trim() : undefined })))
+        found.push(...envValues(rest).map(x => ({ ...x, file: from!, line: from === whole || isHead ? rest.trim() : undefined, isHead: isHead && from !== whole })))
         continue
       }
       const path = PATH_BEFORE.exec(line)
