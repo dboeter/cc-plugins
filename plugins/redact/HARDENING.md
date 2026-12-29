@@ -2,7 +2,7 @@
 
 The plugin's own guard is best effort: a Bash command can spell a path another way, and `claude plugin disable` turns the plugin off. Claude Code's permission rules and managed settings hold where it can't, because Claude Code enforces them itself. [`hardening/`](hardening) holds the two snippets. What masking itself misses (shapes, images, other hooks) is listed under Limits in the [README](README.md); hardening does not change it.
 
-redact leaves other sessions' values out of whatever prints its store file (a Read, `cat`, `grep -r ~/.claude`, `jq`), with or without what is below; the README's Limits name what gets past it. The rules below refuse the file tools and the commands that name the file. A glob (`cat ~/.claude/plugins/store/redact_*.json`) and `grep -r` get past them and still open it, so there only redact keeps the values out.
+redact leaves other sessions' values out of what prints its store file, with or without what is below; the README's Limits name what gets past it. The rules below keep Claude Code's file tools from the file, and the commands Claude Code knows to read or write one (`cat`, `sed`, `tee`, `>`), where they name it. Anything else still opens it: a glob (`cat ~/.claude/plugins/store/redact_*.json`), `grep -r`, `cp`, `<`, or a program such as `node` or `python3`. There only redact keeps the values out.
 
 ## 1. Permission rules
 

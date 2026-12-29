@@ -1663,13 +1663,14 @@ const monorepo = async ($: any, on: any, more: Record<string, string> = {}, cwd 
   on('session.cwd', () => ({ value: cwd }))
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   let printed = ''
-  on('tool.call', async () => ({ result: { stdout: printed }, text: printed }) as any)
+  let answer: object = {}
+  on('tool.call', async (_$: any, e: any) => { const gone = /\brm (\S+)/.exec(e.command ?? '')?.[1]; if (gone) w.files.delete(`${cwd}/${gone}`); return { result: { stdout: printed, ...answer }, text: printed } as any })
   const session = mock.session(on)
   await $.session.start({ cwd, surface: 'terminal', isInteractive: true })
   const read = async (row: any) => { await $.session.append({ uuid: 'u1', ...row } as any); return (session.appended() as any[]).at(-1).message.content.map((b: any) => b.text ?? b.content[0].text).join('') as string }
   // a call that prints `text`, and what Claude reads of it
-  const run = async (call: object, text: string) => {
-    printed = text
+  const run = async (call: object, text: string, more: object = {}) => {
+    printed = text; answer = more
     await $.tool.call({ tool_use_id: 't1', ...call } as any)
     return read({ door: 'tool-result', origin: { kind: 'tool', tool: (call as any).tool }, message: { type: 'user', role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: [{ type: 'text', text }] }] } })
   }
@@ -1680,10 +1681,14 @@ const monorepo = async ($: any, on: any, more: Record<string, string> = {}, cwd 
 const WEB = ph('WEB_SECRET', 2)
 
 test("a subfolder's env file is read once a call names it, not as the session starts or before a prompt", async ($, on) => {
-  const { store, lists, run, entered } = await monorepo($, on)
+  const { store, lists, run, row, entered } = await monorepo($, on)
   await entered($, 'hello')
   expect(new Set(lists)).toEqual(new Set(['/p']))
   expect(Object.values((store.get('vault:s1') as any).ph)).toEqual([ACME])
+  // nor for a name that leaves the folder open
+  for (const text of ['look at **/.env', 'why does `. "$ROOT/.env"` fail?', 'see apps/*/.env and {a,b}/.env']) await row(text, 'prompt')
+  await row('loaded $APP_DIR/.env', 'hook-context')
+  expect(new Set(lists)).toEqual(new Set(['/p']))
   // its value alone, as `cut` prints it: found through the file
   expect(await run({ tool: 'Bash', command: 'cut -d= -f2 apps/web/.env' }, `${GH}\n3000`)).toBe(`${WEB}\n3000`)
   expect((store.get('vault:s1') as any).by[WEB]).toBe('apps/web/.env: WEB_SECRET')
@@ -1698,6 +1703,11 @@ for (const [name, call, text] of [
   ['a glob', { tool: 'Bash', command: 'cut -d= -f2 apps/*/.env' }, GH], ['find -exec', { tool: 'Bash', command: "find . -name .env -exec cut -d= -f2 {} \\;" }, GH], ['a variable', { tool: 'Bash', command: 'D=apps/web; cut -d= -f2 $D/.env' }, GH],
   ['grep -rh, which names none', { tool: 'Bash', command: 'grep -rhoP "SECRET=\\K.*" apps' }, GH], ['a command within a command', { tool: 'Bash', command: "bash -c 'cut -d= -f2 apps/web/.env'" }, GH], ['quotes around the path', { tool: 'Bash', command: 'cut -d= -f2 "apps/web/.env"' }, GH],
   ['docker --env-file', { tool: 'Bash', command: 'docker run --env-file=apps/web/.env x printenv WEB_SECRET' }, GH], ['an MCP tool', { tool: 'mcp__fs__read', path: '/p/apps/web/.env' }, GH],
+  ['python', { tool: 'Bash', command: `python3 -c "print(open('apps/web/.env').read())"` }, GH], ['node', { tool: 'Bash', command: `node -p "require('fs').readFileSync('apps/web/.env','utf8')"` }, GH], ['a heredoc', { tool: 'Bash', command: `python3 - <<'EOF'\nfor l in open("apps/web/.env"): print(l.split("=")[1])\nEOF` }, GH],
+  ['backticks', { tool: 'Bash', command: 'echo `cut -d= -f2 apps/web/.env`' }, GH], ['$(<file)', { tool: 'Bash', command: 'echo "$(<apps/web/.env)"' }, GH], ['a redirect', { tool: 'Bash', command: 'while IFS== read -r _ v; do echo $v; done<apps/web/.env' }, GH],
+  ['braces after the name', { tool: 'Bash', command: 'diff apps/web/.env{,.example}' }, GH], ['braces around the names', { tool: 'Bash', command: 'cut -d= -f2 apps/web/{.env,.env.local}' }, GH], ['braces around the folders', { tool: 'Bash', command: 'cut -d= -f2 {apps,libs}/web/.env' }, GH],
+  ['a path in pieces', { tool: 'Bash', command: `python3 -c "import os; print(open(os.path.join('apps', 'web', '.env')).read())"` }, GH], ['quotes within the path', { tool: 'Bash', command: `cut -d= -f2 'apps/web'/.env` }, GH], ['a glob for its name', { tool: 'Bash', command: 'cut -d= -f2 apps/web/.en?' }, GH],
+  ['a loop', { tool: 'Bash', command: 'for d in apps/*; do cut -d= -f2 "$d/.env"; done' }, GH], ['cd after cd', { tool: 'Bash', command: 'cd apps && cd web && cut -d= -f2 .env' }, GH], ['a subshell', { tool: 'Bash', command: '(cd apps/web; cut -d= -f2 .env)' }, GH], ['--cwd', { tool: 'Bash', command: 'npm --prefix apps/web run show -- .env' }, GH],
 ] as [string, object, string][]) test(`a value of a subfolder's env file is masked, read with ${name}`, async ($, on) => {
   const { run } = await monorepo($, on)
   expect(await run(call, text)).toBe(text.replace(GH, WEB))
@@ -1715,16 +1725,42 @@ test('a command that prints in the background has the values in the vault before
   expect(await run({ tool: 'Read', file_path: '/tmp/claude-1000/x/tasks/b1.output' }, `WEB_SECRET=${GH}`)).toBe(`WEB_SECRET=${WEB}`)
 })
 
-test('looking through folders goes no deeper than it has to: what a package manager or git fills stays out, and a second search waits a minute', async ($, on) => {
-  const { lists, run, clock } = await monorepo($, on)
-  await run({ tool: 'Bash', command: 'grep -rn SECRET .' }, 'x')
+test('looking through folders goes no deeper than it has to, and finds an env file made since the last search', async ($, on) => {
+  const { files, lists, run } = await monorepo($, on), made = `k3y${'Q'.repeat(9)}7`
+  await run({ tool: 'Bash', command: 'grep -rh SECRET .' }, 'x')
+  // not what a package manager or git fills
   expect(new Set(lists)).toEqual(new Set(['/p', '/p/apps', '/p/apps/web', '/p/apps/web/src']))
-  const walked = () => lists.filter(d => d === '/p/apps').length
-  await run({ tool: 'Bash', command: 'find . -name x' }, 'x')
-  expect(walked()).toBe(1)
-  await clock.advance(61_000)
-  await run({ tool: 'Bash', command: 'find . -name x' }, 'x')
-  expect(walked()).toBe(2)
+  // each line names a file that is here, so none is a value on its own, and there is nothing to look for
+  lists.length = 0
+  await run({ tool: 'Bash', command: 'grep -rn export .' }, './apps/web/src/index.ts:1:export {}\napps/web/src/index.ts-2-x: 1\n--')
+  expect(lists).toEqual([])
+  files.set('/p/apps/api/.env', `API_SECRET=${made}`)
+  expect(await run({ tool: 'Bash', command: 'grep -rhoP "SECRET=\\K.*" apps' }, made)).toBe(ph('API_SECRET', 3))
+})
+
+// a name with no dot in front, which a glob or a plain search reaches as any file
+for (const [command, key] of [['cat config/*', 'PROD_SECRET'], ['rg -INo "SECRET=\\K.*"', 'PROD_SECRET'], ['git grep -h SECRET', 'PROD_SECRET'], ['cut -d= -f2 */config/*', 'X_SECRET'], ['cat config/[a-z]*.env', 'PROD_SECRET'], ['cat config/prod.env', 'PROD_SECRET']] as const)
+  test(`a value of an env file such as prod.env is masked, read with ${command}`, async ($, on) => {
+    const v = { PROD_SECRET: `k3y${'Q'.repeat(9)}7`, X_SECRET: `k3y${'Q'.repeat(9)}8` }
+    const { run } = await monorepo($, on, { '/p/config/prod.env': `PROD_SECRET=${v.PROD_SECRET}`, '/p/config/a.yml': 'a: 1', '/p/a/config/x.env': `X_SECRET=${v.X_SECRET}` })
+    expect(await run({ tool: 'Bash', command }, v[key])).toMatch(new RegExp(`^\\$\\{REDACT_\\d+:\\?${key}\\}$`))
+  })
+
+test('what a search or a glob saves to a file has its values in the vault before that file is read', async ($, on) => {
+  const { run } = await monorepo($, on)
+  await run({ tool: 'Bash', command: 'grep -rhoP "SECRET=\\K.*" apps > out.txt' }, '')
+  expect(await run({ tool: 'Bash', command: 'cat out.txt' }, GH)).toBe(WEB)
+})
+
+test('a search through many folders looks in each', async ($, on) => {
+  const all = [...'abcdefgh'], { run } = await monorepo($, on, Object.fromEntries(all.map(d => [`/p/${d}/x/.env`, `S_SECRET=k3y${'Q'.repeat(9)}${d}7`])))
+  expect(await run({ tool: 'Bash', command: `grep -rhoP 'SECRET=\\K.*' ${all.join(' ')}` }, `k3y${'Q'.repeat(9)}h7`)).toContain(':?S_SECRET}')
+})
+
+test('a file that a command removes once it printed it is read before that', async ($, on) => {
+  const { files, run } = await monorepo($, on)
+  expect(files.has('/p/apps/web/.env')).toBe(true)
+  expect(await run({ tool: 'Bash', command: 'cut -d= -f2 apps/web/.env; rm apps/web/.env' }, `${GH}\n3000`)).toBe(`${WEB}\n3000`)
 })
 
 test('the lines a call prints of an env file are masked where the file itself is out of reach', async ($, on) => {
@@ -1734,6 +1770,7 @@ test('the lines a call prints of an env file are masked where the file itself is
   for (const [command, print] of [
     ['git show HEAD~3:services/api/.env', x => `NEW_TOKEN=${x}`], ['ssh web cat /srv/app/.env', x => `export NEW_TOKEN='${x}' # prod`], ["ssh web 'cat /srv/app/.env'", x => `NEW_TOKEN="${x}"`], ['docker compose exec web cat .env', x => `A=1\nNEW_TOKEN=${x}`],
     ['ssh web grep -rn TOKEN /srv', x => `/srv/api/.env:12:NEW_TOKEN=${x}`], ['ssh web grep -r TOKEN /srv', x => `/srv/my api/.env:NEW_TOKEN=${x}`], ['ssh web head /srv/*/x', x => `==> /srv/x/.env <==\nNEW_TOKEN=${x}`],
+    ['sops -d secrets/prod.enc.env', x => `NEW_TOKEN=${x}`], ['gpg -d .env.gpg', x => `gpg: encrypted with 1 key\nnew_token=${x}`], ['kubectl exec web -- cat app.env', x => `NEW_TOKEN=${x}`], ['X=1 sudo -u deploy ssh web cat /srv/app/.env 2>&1', x => `NEW_TOKEN=${x}`], ['ssh web <<EOF\ncat /srv/app/.env\nEOF', x => `NEW_TOKEN=${x}`], ['diff .env <(ssh web cat /srv/app/.env)', x => `1c1\n< X=1\n---\n> NEW_TOKEN=${x}`],
     ['git diff HEAD~1', x => `diff --git a/services/api/.env b/services/api/.env\n--- a/services/api/.env\n+++ b/services/api/.env\n@@ -1 +1 @@\n-NEW_TOKEN=${x}`], ['git log -p', x => `--- /dev/null\n+++ b/services/api/.env\n+NEW_TOKEN=${x}`],
   ] as [string, (x: string) => string][]) {
     const x = v()
@@ -1749,16 +1786,41 @@ test('the lines a call prints of an env file are masked where the file itself is
 // Files that name an env file and are none, and a prompt that does. Every value in them has the look of a secret.
 test('text that only mentions an env file keeps its own lines', async ($, on) => {
   const { run, row, lists } = await monorepo($, on)
-  const T = 'k3yZZZZZZ' + 'abcdef9'
+  const T = 'k3yZZZZZZ' + 'abcdef9', db = `conn = connect(\n    password=os.environ["DB_PASSWORD"],\n    token="${T}",\n)`
   const django = `load_dotenv(BASE_DIR / ".env")\nAPI_TOKEN = '${T}'\nAPI_KEY='${T}'`, unit = `[Service]\nEnvironmentFile=/etc/app/.env\nDEPLOY_TOKEN=${T}`, code = `const token = process.env.TOKEN\nTOKEN=${T}`
   const same = async (command: string, text: string) => expect([command, await run({ tool: 'Bash', command }, text)]).toEqual([command, text])
   for (const [command, text] of [['cat config/settings.py', django], ['cat /etc/systemd/system/app.service', unit], ['cat src/x.ts', code], ['grep -n TOKEN src/x.ts', `12:TOKEN=${T}`], ['cat x.go', `cmd.Env\nTOKEN=${T}`], ['node -p "this.env"', `TOKEN=${T}`]] as const) await same(command, text)
   // nor does redact look through the folders for them
-  expect(new Set(lists)).toEqual(new Set(['/p', '/etc/app']))
+  expect(new Set(lists)).toEqual(new Set(['/p']))
+  // the call itself mentions one: in its description, as what it searches for or checks, or in a program's argument
+  expect(await run({ tool: 'Bash', command: 'cat db.py', description: 'Show how db.py loads .env' }, db)).toBe(db)
+  for (const [command, text] of [
+    ['grep -n -A8 "\\.env" db.py', db], ['test -f .env.prod || echo "no .env.prod"; cat db.py', db], ['[ -f x/.env ] && echo yes; cat deploy.sh', `STATE_KEY=${T}`], ['ls -la x/.env; cat deploy.sh', `STATE_KEY=${T}`], ['git add x/.env && cat deploy.sh', `STATE_KEY=${T}`],
+    ['node --env-file=x/.env print.js', `<Panel\n  key="${T}"\n/>`], ['git log -3 -- x/.env; cat db.py', db], ['git grep -h "\\.env"', `STATE_KEY=${T}`],
+  ] as const) await same(command, text)
+  expect(await run({ tool: 'Grep', pattern: '\\.env', path: 'db.py', '-A': 8 }, db)).toBe(db)
   for (const [command, text] of [
     ['grep -r TOKEN apps/web/.env deploy.sh', `deploy.sh:3:DEPLOY_TOKEN=${T}`], ['head apps/web/.env deploy.sh', `==> deploy.sh <==\nDEPLOY_TOKEN=${T}`]] as const) await same(command, text)
   expect(await run({ tool: 'Agent', prompt: 'read apps/web/.env' }, `the script has\nDEPLOY_TOKEN=${T}`)).toBe(`the script has\nDEPLOY_TOKEN=${T}`)
   expect(await row(`take the token from .env in this:\nDEPLOY_TOKEN=${T}`, 'prompt')).toBe(`take the token from .env in this:\nDEPLOY_TOKEN=${T}`)
+})
+
+test('lines of an env file elsewhere are masked where they come back later: a Monitor\'s, a background command\'s output, a selection in an editor', async ($, on) => {
+  let text = ''
+  on('prompt.attachment', () => ({ text }))
+  const { run, row } = await monorepo($, on), T = (n: number) => ph('NEW_TOKEN', n), v = (n: number) => `k3y${'Z'.repeat(7)}${n}`
+  const got = async (s: string) => { text = s; return ((await $.prompt.attachment({ type: 'x', text: 'x', origin: { kind: 'engine' } } as any)) as any).text }
+  await run({ tool: 'Monitor', command: 'ssh web tail -F /srv/app/.env' }, 'Monitor started (task m1, expires in 5s)', { taskId: 'm1' })
+  const event = (s: string) => `<task-notification>\n<task-id>m1</task-id>\n<summary>Monitor event: "w"</summary>\n<event>${s}</event>\n</task-notification>`
+  expect(await row(event(`NEW_TOKEN=${v(1)}`), 'queue')).toBe(event(`NEW_TOKEN=${T(2)}`))
+  expect(await got(event(`NEW_TOKEN=${v(2)}`))).toBe(event(`NEW_TOKEN=${T(3)}`))
+  await run({ tool: 'Bash', command: 'ssh web cat /srv/app/.env', run_in_background: true }, 'Command running in background with ID: b1. Output is being written to: /tmp/claude-1000/p/s/tasks/b1.output', { backgroundTaskId: 'b1' })
+  expect(await run({ tool: 'Read', file_path: '/tmp/claude-1000/p/s/tasks/b1.output' }, `1\tNEW_TOKEN=${v(3)}`)).toBe(`1\tNEW_TOKEN=${T(4)}`)
+  // saved lines, and one that is only in the editor yet
+  expect(await got(`The user selected the lines 1 to 2 from /p/apps/web/.env:\nWEB_SECRET=${GH}\nNEW_TOKEN=${v(4)}\n\nThis may or may not be related to the current task.`))
+    .toBe(`The user selected the lines 1 to 2 from /p/apps/web/.env:\nWEB_SECRET=${ph('WEB_SECRET', 5)}\nNEW_TOKEN=${T(6)}\n\nThis may or may not be related to the current task.`)
+  const code = `The user selected the lines 1 to 2 from /p/db.py:\nNEW_TOKEN=${v(5)}`
+  expect(await got(code)).toBe(code)
 })
 
 test("a template, a skipped key and a session with env files off: nothing more is masked", async ($, on) => {
@@ -2137,7 +2199,7 @@ test("the key's name decides: a value under one that says secret is masked, what
     // which one it is, by a number, an environment or a name of its own
     ...['DB_PASSWORD2', 'API_KEY1', 'DB_PASSWORD_QA', 'dbPassword3', 'PASSWORD_ACME', 'API_KEY_ACME', 'TOKEN_GITHUB'].map(k => [k, 'P@ssw' + '0rd123'] as const),
     // weak ones, from 10 characters up
-    ['ADMIN_PASSWORD2', 'correct' + 'horsebattery'], ['ADMIN_PASSWORD', 'correct' + 'horsebattery'], ['LICENSE_KEY', 'QWERTY' + 'UIOPAS'], ['UNLOCK_PIN', '8392' + '017465'],
+    ['DBPASS', 'hunter22x'], ['SMTPPWD', 'hunter22x'], ['ADMIN_PASSWORD2', 'correct' + 'horsebattery'], ['ADMIN_PASSWORD', 'correct' + 'horsebattery'], ['LICENSE_KEY', 'QWERTY' + 'UIOPAS'], ['UNLOCK_PIN', '8392' + '017465'],
   ] as const) expect([key, isEnvSecret(key, value)]).toEqual([key, true])
 })
 
@@ -2150,7 +2212,7 @@ test('a name that holds a secret word but says something else leaves an ordinary
   for (const [key, value] of [
     ['PRIMARY_KEY', 'customer_id'], ['PARTITION_KEY', 'tenant-id-2'], ['CACHE_KEY', 'app:users:v2'], ['KEY_PREFIX', 'portal-cache'], ['API_KEY_HEADER', 'X-Api-Key-2'], ['SSH_KEY_NAME', 'my-laptop-key1'], ['HOTKEY', 'ctrl+shift+k'],
     ['TOKEN_ENDPOINT_AUTH_METHOD', 'client_secret_post'], ['TOKEN_URL', 'https://auth.example.com/oauth/token'], ['TOKEN_EXPIRES_IN', '7-days-max'], ['PASSWORD_MIN_LENGTH', '12-characters'], ['PASSWORD_RESET_URL', 'https://app.example.com/reset'],
-    ['SECRET_MANAGER', 'aws-secrets-manager'], ['SECRET_NAME', 'prod/db-creds'], ['SECRET_GROUP', 'team-a2-secrets'], ['PASSWORD_LOGIN', 'enabled-for-all'], ['TOKENS_PER_MINUTE', '200000'], ['TOKEN_BUCKET', 'my-bucket-2024'], ['MAP_PIN_ICON', 'marker-icon-2x.png'], ['JWT_ALGORITHM', 'RS256-default'], ['PWD', '/home/me/some-project2'],
+    ['SECRET_MANAGER', 'aws-secrets-manager'], ['SECRET_NAME', 'prod/db-creds'], ['SECRET_GROUP', 'team-a2-secrets'], ['PASSWORD_LOGIN', 'enabled-for-all'], ['TOKENS_PER_MINUTE', '200000'], ['TOKEN_BUCKET', 'my-bucket-2024'], ['MAP_PIN_ICON', 'marker-icon-2x.png'], ['CORS_BYPASS', 'internal-only-2'], ['OLDPWD', '/home/me/some-project2'], ['JWT_ALGORITHM', 'RS256-default'], ['PWD', '/home/me/some-project2'],
   ] as const) expect([key, isEnvSecret(key, value)]).toEqual([key, false])
 })
 

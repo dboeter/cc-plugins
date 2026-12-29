@@ -133,13 +133,14 @@ export function world(files = {}, home = {}) {
       return t.includes(value) || t.includes(JSON.stringify(value).slice(1, -1))
     }).map(f => path.relative(dir, f)),
 
-    // One `claude -p`. `host` answers its permission requests, as the desktop app, VS Code or an SDK app does.
-    async run(prompt, steps, { args = [], env = {}, sub = [], host, own } = {}) {
+    // One `claude -p`, in the project or in `cwd`. `host` answers its permission requests, as the desktop app, VS Code or an
+    // SDK app does.
+    async run(prompt, steps, { args = [], env = {}, sub = [], host, own, cwd = proj } = {}) {
       await take()
       const api = await standIn(steps, sub, own)
       const debug = path.join(dir, `debug-${randomUUID().slice(0, 8)}.log`)
       const how = host ? ['--input-format', 'stream-json', '--permission-prompt-tool', 'stdio'] : [prompt]
-      const child = spawn('claude', ['-p', ...how, '--plugin-dir', plugin.dir, '--output-format', 'stream-json', '--verbose', '--debug-file', debug, ...args], { cwd: proj, env: envOf(api.url, env), timeout: 60_000 })
+      const child = spawn('claude', ['-p', ...how, '--plugin-dir', plugin.dir, '--output-format', 'stream-json', '--verbose', '--debug-file', debug, ...args], { cwd, env: envOf(api.url, env), timeout: 60_000 })
       const out = []
       let err = ''
       child.stderr.on('data', d => { err += d })

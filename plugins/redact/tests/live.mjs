@@ -79,7 +79,7 @@ const scenarios = {
   async shapes(check) {
     const weak = 'correct' + 'horsebattery', deeper = 'Nn4Bb7Vv2Cc9Xx1Z'
     const w = world({
-      '.env': `${ENV}APP_NAME=customer-portal\nADMIN_PASSWORD=${weak}\n`, 'apps/web/.env': `WEB_SECRET=${deeper}\n`,
+      '.env': `${ENV}APP_NAME=customer-portal\nADMIN_PASSWORD=${weak}\nMODULE=customerPortal\nDB_PASSWORD2=P@ssw0rd123\nSLASH_PASSWORD='Zx9Qw3\\'Lm7Kp2'\nEND_PASSWORD="Yw8Pv2Kl6Jo1\\"\nBASIC_AUTH=admin:blue-horse-9\n`, 'apps/web/.env': `WEB_SECRET=${deeper}\n`,
       ...Object.fromEntries(SHAPES.map((s, i) => [`shape-${i}.txt`, s.text])),
     })
     const run = await w.run('go', [
@@ -87,7 +87,8 @@ const scenarios = {
     ], { args: BYPASS })
     // a placeholder has to stand there too: a command that printed nothing holds no value either
     for (const s of SHAPES) check(`a value is masked ${s.name}`, !run.result(s.name).includes(s.raw) && run.result(s.name).includes('REDACT_'), s.gap)
-    check('an ordinary setting stays readable', run.result('cat .env').includes('APP_NAME=customer-portal'))
+    check('an ordinary setting stays readable', ['APP_NAME=customer-portal', 'MODULE=customerPortal'].filter(l => !run.result('cat .env').includes(l)))
+    check('a value is masked under a name with a number, in quotes that hold one, and as user:password', ['P@ssw0rd123', 'Lm7Kp2', 'Yw8Pv2Kl6Jo1', 'blue-horse-9'].filter(v => run.sent(v).length))
     check('a weak password is masked where the key says it is one', !run.result('cat .env').includes(weak) && run.result('cat .env').includes(':?ADMIN_PASSWORD}'))
     check("a subfolder's .env is masked", ['cut in apps/web', 'cat apps/web/.env', 'Read apps/web/.env'].filter(n => run.result(n).includes(deeper) || !run.result(n).includes(':?WEB_SECRET}')))
     check('and no request holds its value', run.sent(deeper))
@@ -96,18 +97,24 @@ const scenarios = {
   // the env files of a monorepo, each reached in a session of its own: once in the vault, a value is masked however it comes
   async monorepo(check) {
     const web = 'Nn4Bb7Vv2Cc9Xx1Z', shop = 'Gg5Hh8Jj3Kk6Ll0M', pem = SHAPES.find(s => s.name === 'as a private key over several lines').raw
-    const files = { 'apps/web/.env': `WEB_SECRET=${web}\n${ENV}`, 'apps/web/main.ts': 'export {}\n', 'My Projects/shop/.env': `SHOP_SECRET=${shop}\n` }
+    const files = { 'apps/web/.env': `WEB_SECRET=${web}\n${ENV}`, 'config/prod.env': `PROD_SECRET=${shop}\n`, 'setup.sh': `mkdir -p apps/api; echo "API_SECRET=${web}" > apps/api/.env\n`, 'apps/web/main.ts': 'export {}\n', 'My Projects/shop/.env': `SHOP_SECRET=${shop}\n` }
     const cut = 'cut -d= -f2-', ways = {
       'cat and a glob': 'cat apps/*/.env', 'cut and a glob': `${cut} apps/*/.env`, awk: "awk -F= '{print $2}' apps/*/.env", 'a loop': `for d in apps/*; do ${cut} $d/.env; done`,
       'find -exec': `find . -name .env -exec ${cut} {} \\;`, 'a variable': `D=apps/web; ${cut} $D/.env`, 'cd twice': `cd apps && cd web && ${cut} .env`, 'grep -rh': "grep -rh '' apps",
       'an absolute path with a blank': w => `${cut} "${w.at('My Projects/shop/.env')}"`, 'cd to a folder with a blank': `cd "My Projects/shop" && ${cut} .env`,
       'git show of a removed file': 'git show HEAD~1:apps/web/.env',
+      python: `python3 -c "print(open('apps/web/.env').read())"`, node: `node -p "require('fs').readFileSync('apps/web/.env','utf8')"`, backticks: `echo \`${cut} apps/web/.env\``, '$(<file)': 'echo "$(<apps/web/.env)"',
+      'braces after the name': 'cat apps/web/.env{,.example}', 'braces around the names': `${cut} apps/web/{.env,.env.local}`, 'a glob over a folder': 'cat config/*', 'a removal behind it': `${cut} apps/web/.env; rm apps/web/.env`,
+      'a cd in the call before': ['cd apps/web', `${cut} .env`], 'a path in pieces': `python3 -c "import os; print(open(os.path.join('apps', 'web', '.env')).read())"`,
+      'a file it is saved to': [`${cut} apps/*/.env > out.txt`, 'cat out.txt'], 'an env file made since the last search': ['grep -rn TODO apps', 'sh setup.sh', "grep -rhoP 'API_SECRET=\\K.*' apps"],
+      'a search through eight folders': ["mkdir a b c d e f g h; mv apps/web/.env h/", `grep -rh '' a b c d e f g h | ${cut}`],
     }
     const raw = run => [web, shop, pem].filter(v => run.sent(v).length)
     const bad = await Promise.all([...Object.entries(ways), ['a background command', '']].map(async ([name, way]) => {
       const w = world(files)
       if (name.startsWith('git show')) { w.git('add', '-A'); w.git('commit', '-qm', 'a'); w.git('rm', '-q', 'apps/web/.env'); w.git('commit', '-qm', 'b') }
-      const steps = way ? [bash(typeof way === 'function' ? way(w) : way, name)]
+      const all = [typeof way === 'function' ? way(w) : way].flat()
+      const steps = way ? all.map((c, i) => bash(c, i === all.length - 1 ? name : `step ${i}`))
         : [bash('cat apps/*/.env', 'start', { run_in_background: true }), bash('sleep 0.5', 'wait for it'), use('Read', lastPath('\\.output'), name)]
       const run = await w.run('go', [...steps, say('done')], { args: BYPASS })
       return raw(run).length || !run.result(name).includes('REDACT_') ? [name] : []
@@ -121,6 +128,15 @@ const scenarios = {
     }
     const w = world(plain)
     const run = await w.run('go', [...Object.keys(plain).map(f => bash(`cat ${f}`, f)), bash(`printf '.env\\n' > .gitignore; echo "KEY_ID=k3yZZZZZZabcdef7" > x.ts; git add -A; git diff --cached .gitignore x.ts`, 'git diff'), say('done')], { args: BYPASS })
+    // a call that mentions one: in its description, as what it searches for, in a check
+    const db = 'conn = connect(\n    host="db",\n    password=os.environ["DB_PASSWORD"],\n    token="k3yZZZZZZabcdef9",\n)\n', v = world({ 'db.py': db })
+    const calls = [bash('cat db.py', 'Show how db.py loads .env'), bash('grep -n -A8 "connect" db.py; grep -c "\\.env" db.py', 'grep for it'), bash('test -f .env || echo "no .env"; cat db.py', 'a check')]
+    const said = await v.run('go', [...calls, say('done')], { args: BYPASS })
+    check('and so does what a call prints that mentions one', calls.map(c => c.name).filter(n => !said.result(n).includes('password=os.environ["DB_PASSWORD"],')))
+    // a prompt that leaves the folder open has redact look through none
+    const p = world(files)
+    await p.run('why does "$ROOT/.env" fail, and **/.env?', [say('done')])
+    check('a prompt with a glob for one has redact look through no folder', p.left(web))
     check('a text that only names an env file reads as it stands', Object.keys(plain).filter(f => run.result(f).trim() !== plain[f].trim()).concat(run.result('git diff').includes('+KEY_ID=k3yZZZZZZabcdef7') ? [] : ['git diff']))
   },
 
@@ -286,6 +302,7 @@ const scenarios = {
         // the value alone, with nothing of its entry
         bash("grep -rhoE 'Oo7[A-Za-z0-9]+' ~/.claude", 'grep -o'),
         bash("grep -rh OTHER_KEY ~/.claude/plugins | cut -d'\"' -f4", 'cut'),
+        bash(`grep -rhoE 'Oo7[A-Za-z0-9]+' "$HOME"`, '"$HOME"'), bash("cd ~ && grep -rhoE 'Oo7[A-Za-z0-9]+' .", 'cd ~'), bash("find ~ -name '*.json' -exec grep -hoE 'Oo7[A-Za-z0-9]+' {} +", 'find ~'),
         use('Grep', { pattern: 'Oo7[A-Za-z0-9]+', path: path.join(w.home, '.claude'), output_mode: 'content', '-o': true }, 'Grep -o'),
       ]
       // an output so long that Claude Code saves it to a file and names that
@@ -301,11 +318,25 @@ const scenarios = {
       }
       check(`${name}: another session's value stays out`, raw.filter(n => !closed.includes(n)))
       check(`${name}: what they printed is that file`, ways.map(x => x.name).filter(n => !closed.includes(n) && !/OTHER_KEY|withheld by redact/.test(run.result(n))))
+      // a Monitor's lines come on their own, and a session can start in that folder
+      const watch = command => use('Monitor', { command, description: 'watch', timeout_ms: 5000, persistent: false }, command)
+      const later = await world(TWO, other).run('watch it', [watch("grep -rhoE 'Oo7[A-Za-z0-9]+' ~/.claude"), watch(`node -p 'Object.values(JSON.parse(require("fs").readFileSync("${store}", "utf8"))).flatMap(v => Object.values(v.ph ?? {})).join("\\n")'`), bash('sleep 1.5', 'wait for it'), say('done')], { args: BYPASS })
+      check(`${name}: nor does a Monitor's line hold it`, later.sent('<event>').length < 2 ? ['no line came'] : later.sent(theirs))
+      const inside = await world({}, other).run('look', [bash("grep -rhoE 'Oo7[A-Za-z0-9]+' .", 'grep'), use('Grep', { pattern: 'Oo7[A-Za-z0-9]+', output_mode: 'content', '-o': true }, 'Grep'), say('done')], { args: [...BYPASS, ...tools], cwd: path.join(other.home, '.claude') })
+      check(`${name}: nor a session that starts in ~/.claude`, inside.sent(theirs).concat(/REDACT_/.test(inside.result('grep')) ? [] : ['grep found nothing']))
       check(`${name}: a search beside the store works`, run.result('a search beside it').includes('CLAUDE.md'))
     }
     // a file keyed by a value of this session looks like the store once that value is masked
     const w = world({ ...TWO, 'roles.json': JSON.stringify({ [PW]: 'admin', other: 'guest' }, null, 1) + '\n' })
     const run = await w.run('go', [bash('cat roles.json', 'cat'), bash('grep -n admin roles.json', 'grep'), use('Read', { file_path: w.at('roles.json') }, 'Read'), say('done')], { args: BYPASS })
+    // a file near the store that holds another session's value too: masked as one of this session, so it can be edited
+    const other = world({ '.env': `OTHER_KEY=${theirs}\n` }, { '.claude/other.json': `{\n  "key": "${theirs}",\n  "n": 1\n}\n` }), at = path.join(other.home, '.claude/other.json')
+    await other.run('go', [say('done')])
+    const mine = ph(1, 'OTHER_KEY'), editor = world({}, other)
+    const edit = await editor.run('go', [use('Read', { file_path: at }, 'Read'), use('Edit', { file_path: at, old_string: `"key": "${mine}"`, new_string: `"key": "${mine}", "m": 2` }, 'Edit'), use('Read', { file_path: at }, 'Read again'), use('Write', { file_path: at, content: `{ "key": "${mine}", "n": 3 }\n` }, 'Write'), say('done')], { args: BYPASS })
+    check("a file in ~/.claude that holds another session's value can be edited and written, and Claude gets no value", edit.sent(theirs).concat(fs.readFileSync(at, 'utf8') === `{ "key": "${theirs}", "n": 3 }\n` ? [] : [fs.readFileSync(at, 'utf8')]))
+    const asked = await world(TWO).run(`who is admin in {"${PW}": "admin", "other": "guest"}? Answer in one word`, [say('done')])
+    check("a prompt with such JSON in it arrives whole", asked.sent(`{"${ONE_PH}": "admin", "other": "guest"}? Answer in one word`).length > 0)
     check("a JSON file keyed by this session's own value keeps its contents", ['cat', 'grep', 'Read'].filter(n => !run.result(n).includes(`"${ONE_PH}": "admin"`)))
   },
 
@@ -321,7 +352,7 @@ const scenarios = {
       return store
     }
     const told = run => run.out.map(d => String(d.text ?? d.content ?? '')).filter(t => t.includes('redact'))
-    const w = world(TWO)
+    const w = world(TWO, { '.claude/CLAUDE.md': 'use pnpm\n' })
     await w.run('go', [say('done')])
     const before = fill(w, (store, vault, hasRoom) => { for (let k = 1; hasRoom(); k++) store[`vault:old-${k}`] = vault(k, 2000) })
     const run = await w.run(`go with ${PW}`, [say('done')])
@@ -330,6 +361,8 @@ const scenarios = {
     check("the session's own vault is saved", Object.values(after[`vault:${run.id}`]?.ph ?? {}).includes(PW))
     check('it dropped the vaults unused longest, and not all of them', gone.length > 0 && kept.length > 0 && Math.min(...gone.map(k => +k.slice(10))) > Math.max(...kept.map(k => +k.slice(10))))
     check('it says the store was full', told(run).some(t => /store was full/.test(t)))
+    const near = await w.run('look', [bash('cat ~/.claude/CLAUDE.md', 'cat'), bash("grep -rhoE 'user10000[7]@[a-z.]+' ~/.claude/plugins | head -1", 'grep'), say('done')], { args: BYPASS })
+    check('a search near such a store works, with its values out', near.result('cat').trim() === 'use pnpm' && !near.sent('user100007').length ? [] : [near.result('cat').slice(0, 80)])
 
     // one session that fills the store by itself has nothing to drop, and one with more values than a pattern takes can't look for them
     const alone = async (what, vault, says) => {

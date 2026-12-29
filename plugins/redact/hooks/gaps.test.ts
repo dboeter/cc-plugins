@@ -1,7 +1,8 @@
 import { test, expect, mock } from 'claude-code/testing'
 import type { TestBody, TestOptions } from 'claude-code/testing'
 import { envValues, isEnvSecret } from './env'
-import { fresh, mask, withhold } from './redact'
+import { withhold } from './others'
+import { fresh, mask } from './redact'
 import { EXAMPLES } from './rules'
 import { DAY, RULES, file, mount, world } from './pane-helpers'
 import { ENV, PW, SHAPES } from '../tests/data'
@@ -110,7 +111,7 @@ for (const [key, value] of [['ADMIN_PASSWORD', 'correct' + 'horsebattery'], ['JW
 for (const [name, line, value] of [
   ['followed by ;', `A_KEY='${PW}';`, PW], ['followed by # with no space', `A_KEY="${PW}"#note`, PW], ['with a comment that has quotes', `A_KEY="${PW}" # it's "x"`, PW],
   ['that holds an escaped quote', `A_KEY="${PW}\\"x"`, `${PW}"x`], ['in single quotes that holds an escaped one', `A_KEY='${PW}\\'x'`, `${PW}'x`], ['that ends in a backslash', `A_KEY="${PW}\\"`, `${PW}\\`], ['in single quotes that ends in a backslash', `A_KEY='${PW}\\'`, `${PW}\\`],
-  ["that holds quotes of its own", `A_KEY="{"a": "${PW}"}"`, `{"a": "${PW}"}`], ["after a colon, as dotenv takes it", `A_KEY: ${PW}`, PW], ['that holds an escaped backslash', `A_KEY="${PW}\\\\x"`, `${PW}\\x`], ['that holds a \\n', `A_KEY="${PW}\\nx"`, `${PW}\\nx`],
+  ["in a shell's $'…'", `export A_KEY=$'${PW}'`, PW], ["that holds quotes of its own", `A_KEY="{"a": "${PW}"}"`, `{"a": "${PW}"}`], ["after a colon, as dotenv takes it", `A_KEY: ${PW}`, PW], ['that holds an escaped backslash', `A_KEY="${PW}\\\\x"`, `${PW}\\x`], ['that holds a \\n', `A_KEY="${PW}\\nx"`, `${PW}\\nx`],
 ] as const) test(`a quoted env value ${name} is read`, () => { expect(envValues(line)).toEqual([{ key: 'A_KEY', value }]) })
 
 // Another session's vault in the store, printed in every way a tool prints a file: whether redact refuses the call or masks
@@ -138,47 +139,121 @@ for (const guard of [false, true]) test(`with the guard ${guard ? 'on' : 'off'},
   expect(raw).toEqual([])
   expect(vaults.get('vault:other')).toEqual(STORED['vault:other'])
 })
-test('a call that names the store gets no value of another session in any shape; a search that prints none of it is left as it is', async ($: any, on) => {
-  world(on, STORED)
-  const rows = mock.session(on)
-  let printed = ''
-  on('tool.call', async () => ({ result: {}, text: printed }) as any)
-  const run = async (command: string, text: string) => {
-    printed = text
-    await $.tool.call({ tool: 'Bash', command, tool_use_id: 't9' })
-    await $.session.append({ door: 'tool-result', origin: { kind: 'tool', tool: 'Bash' }, uuid: 'u1',
-      message: { type: 'user', role: 'user', content: [{ type: 'tool_result', tool_use_id: 't9', content: [{ type: 'text', text }] }] } })
-    return (rows.appended() as any[]).at(-1).message.content[0].content[0].text as string
+const OUT = "(another session's value, withheld by redact)"
+// a session beside that one: what Claude reads of a call that prints `text`, of a row, and of what the engine adds
+const beside = ($: any, on: any, entries: Record<string, unknown> = STORED, given: Record<string, string> = {}, cwd = '/p') => {
+  const w = world(on, entries, given, cwd), rows = mock.session(on)
+  let printed = '', result: object = {}, mention = ''
+  on('tool.call', async () => ({ result, text: printed }) as any)
+  on('prompt.attachment', () => ({ text: mention }))
+  const kept = async (row: object, content: object[]) => { await $.session.append({ uuid: 'u1', ...row, message: { type: 'user', role: 'user', content } } as any); return (rows.appended() as any[]).at(-1).message.content[0] }
+  const call = async (input: object, text: string, answer: object = {}) => {
+    printed = text; result = answer
+    await $.tool.call({ tool_use_id: 't9', ...input } as any)
+    return (await kept({ door: 'tool-result', origin: { kind: 'tool', tool: (input as any).tool } }, [{ type: 'tool_result', tool_use_id: 't9', content: [{ type: 'text', text }] }])).content[0].text as string
   }
-  // the values alone, as jq or a script prints them
-  expect(await run(`jq -r '.[].ph[]' ${store}`, `${PW}\npin "7${'3'}"\n`)).toBe("(another session's value, withheld by redact)\n(another session's value, withheld by redact)\n")
-  // over the whole of Claude Code's folder, with no key and no path in what comes back: only what can be nothing else
-  for (const command of ["grep -rhoE 'Zx9[A-Za-z0-9]+' ~/.claude", `grep -rh OTHER_KEY /h/.claude/plugins | cut -d'"' -f4`, "grep -rhoE 'Zx9[A-Za-z0-9]+' ~", 'tail /tmp/claude-1000/x/tasks/b1.output', 'cat /h/.claude/projects/x/tool-results/a.txt'])
-    expect([command, await run(command, `${PW}\nspin`)]).toEqual([command, "(another session's value, withheld by redact)\nspin"])
+  return {
+    ...w, call,
+    run: (command: string, text: string) => call({ tool: 'Bash', command }, text),
+    row: async (text: string, door = 'command') => (await kept({ door, origin: { kind: 'composer' } }, [{ type: 'text', text }])).text as string,
+    got: async (text: string) => { mention = text; return (await $.prompt.attachment({ type: 'file', text: 'x', origin: { kind: 'engine' } } as any)).text as string },
+  }
+}
+test('a call that names the store gets no value of another session in any shape; a search that prints none of it is left as it is', async ($: any, on) => {
+  const { run } = beside($, on)
+  for (const command of [
+    `jq -r '.[].ph[]' ${store}`, 'cat ~/.claude/plugins/store/*', 'cd ~/.claude/plugins && jq . store/*', 'cat ~/.claude/plugins/*/redact*', "find ~ -name 'redact_*.json' -exec jq -r '.[].ph[]' {} +", 'cat "$HOME/.claude/plugins/store/"*',
+    `python3 -c "print(open('/h/.claude/plugins/store/redact_dboeter-1.json').read())"`, "node -e 'path.join(os.homedir(), `.claude`, `plugins`, `store`)'",
+  ]) expect([command, await run(command, `${PW}\npin "7${'3'}"\nspin\n`)]).toEqual([command, `${OUT}\n${OUT}\n${OUT}\n`])
   // the path of the store in what was printed
-  expect(await run('x', `/h/.claude/plugins/store/redact_dboeter-1.json:${PW}`)).toBe("/h/.claude/plugins/store/redact_dboeter-1.json:(another session's value, withheld by redact)")
+  expect(await run('x', `/h/.claude/plugins/store/redact_dboeter-1.json:${PW}`)).toBe(`/h/.claude/plugins/store/redact_dboeter-1.json:${OUT}`)
   // the folder's own listing holds pieces of other values (a short one: `pin`), and stays as it is
   const listing = 'agent-log_dboeter-eb158aa4eb3f.json  redact_dboeter-1.json  spinning_x.json'
   expect(await run('ls ~/.claude/plugins/store', listing)).toBe(listing)
   for (const text of ['/h/.claude/CLAUDE.md:3:use pnpm', '{ "${API_KEY}": "from the shell", "a": "b" }', `the key is ${ph('OTHER_KEY').replace('{', '{!')}: see "docs"`]) expect(await run('grep -r pnpm ~/.claude', text)).toBe(text)
 })
-test('a ! command and a file mentioned with @ give away no value of another session either', async ($: any, on) => {
-  world(on, STORED)
-  const rows = mock.session(on), OUT = "(another session's value, withheld by redact)"
-  let mention = ''
-  on('prompt.attachment', () => ({ text: mention }))
-  const row = async (text: string) => { await $.session.append({ door: 'command', origin: { kind: 'composer' }, uuid: 'u1', message: { type: 'user', role: 'user', content: [{ type: 'text', text }] } }); return (rows.appended() as any[]).at(-1).message.content[0].text as string }
+test('near the store, a value of another session is masked as one of this session, so that a file that holds it can be edited', async ($: any, on) => {
+  const { run, call } = beside($, on)
+  // only what can be nothing else: `spin` is a word there
+  const want = `${ph('OTHER_KEY')}\nspin`
+  for (const command of ["grep -rhoE 'Zx9[A-Za-z0-9]+' ~/.claude", `grep -rh OTHER_KEY /h/.claude/plugins | cut -d'"' -f4`, 'grep -rhoE x ~', 'grep -rhoE x "$HOME"', 'cd ~ && grep -rhoE x .', 'cd; rg -o x', 'cd ~/.claude; cd plugins; grep -rho x', "find ~ -name '*.json' -exec grep -hoE x {} +",
+    'D=~/.claude; grep -rho x $D', "bash -c 'grep -rho x ~/.claude'", 'tail /tmp/claude-1000/x/tasks/b1.output', 'cat /h/.claude/projects/x/tool-results/a.txt', 'cat ~/.claude/other.json', 'grep -rho x /',
+  ]) expect([command, await run(command, `${PW}\nspin`)]).toEqual([command, want])
+  expect(await call({ tool: 'Grep', pattern: 'x', path: '/h/.claude', '-o': true }, `${PW}\nspin`)).toBe(want)
+  expect(await call({ tool: 'Read', file_path: '/h/.claude/other.json' }, `${PW}\nspin`)).toBe(want)
+})
+test("another session's private key stays out over several lines, and a value with letters beyond ASCII as JSON writes them", async ($: any, on) => {
+  const key = ['-----BEGIN PRIV' + 'ATE KEY-----', 'MIIabcd1234efgh5678ijkl', 'QRSTuvwx9012yzab3456cdef', '-----END PRIV' + 'ATE KEY-----'], word = 'pässwörd-99x-länger'
+  const { run, call } = beside($, on, { 'vault:other': { at: 39 * DAY, n: 2, ph: { [ph('PEM')]: key.join('\n'), [ph('WORD').replace('_1', '_2')]: word } } })
+  const lines = key.map((l, i) => `${i + 1}\t${l}`).join('\n')
+  for (const [command, text] of [[`jq -r '.[].ph[]' ${store}`, key.join('\n')], [`jq -r '.[].ph[]' ${store} | nl`, lines], [`python3 -m json.tool ${store}`, '"p\\u00e4ssw\\u00f6rd-99x-l\\u00e4nger"']] as const) expect([command, /MIIabcd|QRSTuvw|99x/.test(await run(command, text))]).toEqual([command, false])
+  expect(await call({ tool: 'Read', file_path: '/h/.claude/key.pem' }, lines)).not.toMatch(/MIIabcd|QRSTuvw/)
+})
+test('a session that works in Claude Code\'s folder is near the store in every command and search', async ($: any, on) => {
+  const { run, call } = beside($, on, STORED, {}, '/h/.claude/plugins')
+  for (const command of ['grep -rhoE x .', "grep -rh OTHER_KEY . | cut -d'\"' -f4", 'rg -o x', 'python3 look.py']) expect([command, await run(command, PW)]).toEqual([command, ph('OTHER_KEY')])
+  expect(await call({ tool: 'Grep', pattern: 'x', '-o': true }, PW)).toBe(ph('OTHER_KEY'))
+})
+test("elsewhere another session's value reads as it stands, in a folder with the names of the store too", async ($: any, on) => {
+  const { run, call } = beside($, on)
+  for (const command of ['cat src/plugins/store/index.ts', 'grep -rn spin src', 'cat .claude/worktrees/a/x.json', 'cat fixtures/redact_users.json', 'cat ../q/store/redact_a.json']) expect([command, await run(command, `${PW}\nspin`)]).toEqual([command, `${PW}\nspin`])
+  expect(await call({ tool: 'Read', file_path: '/p/.claude/worktrees/a/x.json' }, `${PW}\nspin`)).toBe(`${PW}\nspin`)
+  // a text that only mentions the store
+  expect(await run('cat README.md', 'in `~/.claude/plugins/store/redact_*.json`, a spin')).toBe('in `~/.claude/plugins/store/redact_*.json`, a spin')
+})
+test("a value a rule of this session masks gets that rule's placeholder near the store", async ($: any, on) => {
+  const { run } = beside($, on, STORED, { [RULES]: file([{ pattern: 'Zx9\\w+', replacement: 'RULED' }]) })
+  expect(await run('cat ~/.claude/other.json', `key: ${PW}`)).toBe(`key: ${ph('RULED')}`)
+})
+test('a store with tens of thousands of values holds up no search near it', async ($: any, on) => {
+  const many = Array.from({ length: 40_000 }, (_, i) => `user${i}` + '@example.com')
+  const { run } = beside($, on, { 'vault:big': { at: 39 * DAY, n: many.length, ph: Object.fromEntries(many.map((v, i) => [ph('EMAIL').replace('_1', `_${i + 1}`), v])) } })
+  const text = `CLAUDE.md:3: use pnpm\n${'some text of a file, with users and words in it\n'.repeat(5000)}`
+  for (const command of ['grep -rl pnpm ~/.claude', 'cat ~/.claude/CLAUDE.md']) {
+    const t = Date.now()
+    expect(await run(command, text) === text).toBe(true)
+    expect([command, Date.now() - t < 1500]).toEqual([command, true])
+  }
+  expect(await run('grep -rhoE x ~/.claude', many[39_999]!)).toBe(ph('EMAIL'))
+  // a list of them is no file of this session's
+  expect((await run('grep -rhoE x ~/.claude', many.slice(0, 300).join('\n'))).split(OUT).length - 1).toBe(100)
+})
+test('a ! command, a file mentioned with @ and a line a Monitor saw give away no value of another session either', async ($: any, on) => {
+  const { row, got, call } = beside($, on)
   const out = (s: string) => `<bash-stdout>${s}</bash-stdout><bash-stderr></bash-stderr>`
   await row(`<bash-input>jq -r '.[].ph[]' ${store}</bash-input>`)
   expect(await row(out(`${PW}\nspin`))).toBe(out(`${OUT}\n${OUT}`))
+  const read = (path: string, text: string) => `Called the Read tool with the following input: ${JSON.stringify({ file_path: path })}\nResult of calling the Read tool:\n1\t${text}`
+  expect(await got(read(store, PW))).toBe(read(store, OUT))
+  // a Monitor's lines come on their own, with the id of its task
+  const event = (id: string, s: string) => `<task-notification>\n<task-id>${id}</task-id>\n<summary>Monitor event: "watch"</summary>\n<event>${s}</event>\n</task-notification>`
+  await call({ tool: 'Monitor', command: `tail -f ${store} | jq -r '.[].ph[]'` }, 'Monitor started (task m1, expires in 5s)', { taskId: 'm1' })
+  await call({ tool: 'Monitor', command: 'grep -rhoE x ~/.claude' }, 'Monitor started (task m2, expires in 5s)', { taskId: 'm2' })
+  expect(await got(event('m1', `${PW}\nspin`))).toBe(event('m1', `${OUT}\n${OUT}`))
+  expect(await row(event('m1', `${PW}\nspin`), 'queue')).toBe(event('m1', `${OUT}\n${OUT}`))
+  expect(await got(event('m3', 'spin'))).toBe(event('m3', 'spin'))
+  // a background command's output, read from its file
+  await call({ tool: 'Bash', command: `jq -r '.[].ph[]' ${store}`, run_in_background: true }, 'Command running in background with ID: b2', { backgroundTaskId: 'b2' })
+  expect(await call({ tool: 'Read', file_path: '/tmp/claude-1000/p/s/tasks/b2.output' }, `${PW}\nspin`)).toBe(`${OUT}\n${OUT}`)
+  // from here on this session has a placeholder for it
   await row("<bash-input>grep -rhoE 'Zx9[A-Za-z0-9]+' ~/.claude</bash-input>")
-  expect(await row(out(`${PW}\nspin`))).toBe(out(`${OUT}\nspin`))
-  await row('<bash-input>cat notes.txt</bash-input>')
-  expect(await row(out(`${PW}\nspin`))).toBe(out(`${PW}\nspin`))
-  const got = async (text: string) => { mention = text; return (await $.prompt.attachment({ type: 'file', text: 'x', origin: { kind: 'engine' } })).text }
-  const file = (path: string, text: string) => `Called the Read tool with the following input: ${JSON.stringify({ file_path: path })}\nResult of calling the Read tool:\n1\t${text}`
-  expect(await got(file('/h/.claude/projects/x/tool-results/a.txt', PW))).toBe(file('/h/.claude/projects/x/tool-results/a.txt', OUT))
-  expect(await got(file('/p/notes.txt', PW))).toBe(file('/p/notes.txt', PW))
+  expect(await row(out(`${PW}\nspin`))).toBe(out(`${ph('OTHER_KEY')}\nspin`))
+  expect(await got(event('m2', `${PW}\nspin`))).toBe(event('m2', `${ph('OTHER_KEY')}\nspin`))
+})
+test("text that was masked before keeps what stands under this session's own placeholder, and nothing of another's", async ($: any, on) => {
+  const mine = 'Qq1' + 'Ww2Ee3Rr4Tt5'
+  const { row, got } = beside($, on, { ...STORED, 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('OTHER_KEY')]: mine } } })
+  const text = `who is admin in {"${mine}": "admin", "other": "guest"}? Answer in one word`, masked = text.replace(mine, ph('OTHER_KEY'))
+  let typed = ''
+  on('prompt.submit', (_: any, e: any) => { typed = e.text; return { text: e.text } })
+  await $.prompt.submit({ text, origin: { kind: 'composer' } })
+  expect(typed).toBe(masked)
+  for (const door of ['prompt', 'queue', 'attachment', 'delivery', 'command', 'hook-context', 'tool-message']) expect([door, await row(typed, door)]).toEqual([door, masked])
+  expect(await got(text)).toBe(masked)
+  // a prompt that waited for the turn, and an agent's report
+  for (const s of [masked, `<task-notification>\n<task-id>a1</task-id>\n<result>{"${ph('OTHER_KEY')}": "admin", "b": 2}</result>\n</task-notification>`]) expect(await got(s)).toBe(s)
+  // an entry of the other session has the same key, and its own value: pasted, as it is and as JSON holds it
+  for (const entry of [line, JSON.stringify(line).slice(1, -1)]) expect((await row(entry, 'prompt')).includes(PW)).toBe(false)
 })
 test('looking for entries of the store in a long output takes no time to speak of', () => {
   for (const s of ['ACGT'.repeat(250_000), 'A1_'.repeat(300_000), 'KEY}'.repeat(200_000), 'KEY}"  '.repeat(100_000)]) {

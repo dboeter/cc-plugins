@@ -1,7 +1,7 @@
 import { holdsPh } from './placeholder'
 import { ALNUM, EXAMPLES, strong } from './rules'
 
-// Env files: which files are, what values they hold, which of those are secret, and where one is read or printed.
+// Env files: which files are, what values they hold, and which of those are secret.
 
 // The env files at the top of the folder a session starts in: `.env`, `.env.*` and `*.env`
 // (dotenv, Docker), `.envrc` (direnv: its `export KEY=value` lines read, the rest of its shell
@@ -45,7 +45,8 @@ const lineValues = (l: string) => {
   for (KEY.lastIndex = 0; all.length < 200;) {
     const key = KEY.exec(l)?.[1]
     if (key === undefined) break
-    const from = KEY.lastIndex, q = l[from]
+    // `$'…'` is a shell's quote too
+    const from = KEY.lastIndex + (l.startsWith("$'", KEY.lastIndex) ? 1 : 0), q = l[from]
     if (q !== '"' && q !== "'") { all.push({ key, value: q === '#' ? '' : l.slice(from).replace(/\s#.*$/, '').trimEnd().replace(/;$/, '') }); break }
     let end = 0, isSlashed = false
     for (let i = from + 1; i < l.length && !(end && i > end + 5000); i++) {
@@ -74,7 +75,7 @@ const wordsOf = (key: string) => key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUp
 // has to look like a password (`saysMaybe`). KEY says it only where the word before it does not
 // make it a key of another kind. A word run together with another counts where it can't be the end
 // of an ordinary one (PGPASSWORD).
-const SECRET_WORD = /^(?:PASS|PASSWORDS?|PASSWD|PWD|PW|PASSPHRASE|PASSCODE|SECRETS?|TOKENS?|KEYS?|CREDENTIALS?|BEARER|PIN|SALT|PEPPER|MNEMONIC)$|(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|(?:API|SECRET|ACCESS|AUTH|PRIVATE)KEY)$/
+const SECRET_WORD = /^(?:PASS|PASSWORDS?|PASSWD|PWD|PW|PASSPHRASE|PASSCODE|SECRETS?|TOKENS?|KEYS?|CREDENTIALS?|BEARER|PIN|SALT|PEPPER|MNEMONIC)$|(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|(?:API|SECRET|ACCESS|AUTH|PRIVATE)KEY|(?<!^(?:BY|COM|ENCOM|SUR|TRES|OVER|UNDER))PASS|(?<!^OLD)PWD)$/
 const WHICH = /^(?:V?\d+|DEV|DEVELOPMENT|TEST|TESTING|QA|UAT|E2E|STAGING|STAGE|STG|PREPROD|PREVIEW|DEMO|BETA|CANARY|ACC|ACCEPTANCE|INT|INTEGRATION|PROD|PRD|PRODUCTION|LOCAL|LIVE|SANDBOX|CI|OLD|NEW|PREVIOUS|CURRENT|NEXT|BACKUP|PRIMARY|SECONDARY|REPLICA|READONLY|RO|RW|ADMIN|ROOT|MASTER|DEFAULT|MAIN|BASE|BASE64|B64|HEX|RAW|PLAIN|VALUE|ENCRYPTED|[A-H]|EU|US|UK)$/
 // what follows a word for a secret in the name of a setting about one
 const ABOUT = /^(?:URLS?|URI|ENDPOINT|HOST|PORT|NAMES?|IDS?|TYPES?|PREFIX|SUFFIX|LEN|LENGTH|SIZE|BITS|BYTES|MIN|MAX|TTL|EXP|EXPIRY|EXPIRES|EXPIRATION|LIFETIME|AGE|DAYS|HOURS|MINUTES|SECONDS|TIMEOUT|FILES?|PATHS?|DIR|FOLDER|ARN|HEADERS?|ISSUER|ISS|AUDIENCE|AUD|ALGORITHM|ALGO|ALG|CURVE|FORMAT|POLICY|MODE|ENABLED?|DISABLED?|REQUIRED|OPTIONAL|COUNT|LIMITS?|BUDGET|WINDOW|VERSION|ALIAS|FIELDS?|COLUMNS?|PARAMS?|QUERY|MANAGER|PROVIDER|STORES?|STORAGE|STRATEGY|BACKEND|SERVICE|SERVER|DRIVER|ENGINE|CLASS|HASHERS?|HASHING|ROUNDS|COST|ITERATIONS|ROTATION|REFRESH|INTERVAL|METHODS?|SCOPES?|CLAIMS?|REGION|KIND|USER|USERNAME|EMAIL|HINT|PATTERN|REGEX|CASE|ENCODING|LEEWAY|SEPARATOR|DELIMITER|RESET|LOGIN|AUTH|FLOW|ENV|VAR|LABELS?|TAGS?|STATUS|STATE|LEVEL|USAGE|OPS|ALLOWED|SOURCE|TARGET|TOPIC|QUEUE|TABLE|INDEX|MAP|LIST|ICON|COLOR|TEXT|MESSAGE|TITLE|PLACEHOLDER|GROUPS?|NAMESPACE|PROJECT|CLUSTER|BUCKET|DOMAIN|ORG|REALM|SCHEMA|ADDRESS|CONTRACT|SYMBOL|PLAN|TIER|SDK|JOB|TASK|FUNCTION|LAMBDA|ROLES?|RULES?|CONFIG|OPTIONS|SETTINGS|PAGE|ROUTE|FORM|INPUT)$/
@@ -187,92 +188,4 @@ export const urlParts = (v: string): { text: string; suffix: string }[] => {
   return [...own ? [['PASSWORD', own]] : [], ...asked.map(m => [m[1]!.toUpperCase().replace(/[.-]/g, '_'), m[2]!])]
     .flatMap(([name, x]) => [...new Set([plain(x!), x!])].map(text => ({ text, suffix: `_${name}` })))
     .concat(own && bare ? [{ text: bare, suffix: '' }] : [])
-}
-
-// ---- Env files a call names or prints
-
-const nameOf = (path: string) => path.replace(/^.*[\\/]/, '')
-// Whether a path is an env file's, and no template's. A name that starts with no dot can be code too (`this.env`): `isDotted`
-// tells them apart, and a caller looks whether such a file is there.
-export const isEnvPath = (path: string) => { const n = nameOf(path); return ENV_FILE.test(n) && !TEMPLATE.test(n) }
-export const isDotted = (path: string) => nameOf(path).startsWith('.')
-const MAY_NAME = /\.(?:env|dev\.vars|flaskenv)/i
-// the words of a shell command as bash splits them, their quotes and backslashes undone
-const WORD = /(?:[^\s'"\\;|&()<>]|\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*")+/g
-const wordsIn = (s: string) => (s.match(WORD) ?? []).map(w => w.replace(/'([^']*)'|"((?:[^"\\]|\\[\s\S])*)"|\\([\s\S])/g, (_, a, b, c) => a ?? (b === undefined ? c : b.replace(/\\(["\\$`])/g, '$1'))))
-// The env files a text names: as a path by itself, as a word of a command or a sentence, and after the `=`, `:` or `@` of
-// `--env-file=…`, `HEAD~1:…` and `-d @…`. A command within a command (`ssh web 'cat …'`) is read too.
-export const envPathsIn = (s: string, depth = 0): string[] => {
-  if (!MAY_NAME.test(s)) return []
-  const found = new Set<string>()
-  const take = (p: string) => { const path = p.replace(/^-{0,2}[\w.-]+=/, '').replace(/[.,!?*]+$/, ''); if (path.length < 500 && isEnvPath(path)) found.add(path) }
-  // with blanks in it, only one that starts as a path does
-  if (!s.includes('\n') && (!/\s/.test(s) || /^(?:[\\/~.]|[A-Za-z]:)/.test(s))) take(s)
-  for (const w of wordsIn(s)) {
-    if (!MAY_NAME.test(w)) continue
-    take(w)
-    take(w.replace(/^.*[=:@,]/, ''))
-    if (depth < 2 && /\s/.test(w)) for (const p of envPathsIn(w, depth + 1)) found.add(p)
-  }
-  return [...found]
-}
-// the folders a shell command moves to or is told to work in, and every word that may be a folder it looks through
-export const foldersIn = (command: string) => {
-  const words = wordsIn(command)
-  return {
-    moves: words.flatMap((w, i) => /^(?:cd|pushd|-C|--cwd|--prefix|--directory)$/.test(w) ? words.slice(i + 1, i + 2) : /^--(?:cwd|prefix|directory)=/.exec(w) ? [w.replace(/^[^=]*=/, '')] : []),
-    words: words.filter(w => /^[^-$*?[{]/.test(w) && !/[*?[{$\n]/.test(w)).slice(0, 20),
-  }
-}
-// Whether a command looks through folders itself, and so may print an env file it does not name.
-export const looksThrough = (command: string) => /(?:^|[\s;&|(`])(?:(?:find|fd|fdfind|tar|rsync|xargs)\s|(?:[ezf]?grep|rg|ag|ack)\s(?:[^|;&]*?\s)?-(?:-recursive|-hidden|-no-ignore\S*|-unrestricted|[A-Za-z]*[rRu])(?=[A-Za-z\s]|$))|\*\*\//.test(command)
-// The `KEY=value` lines a tool printed of an env file, each with the file it is from. Lines of other files stay out: their
-// path stands before the line (`grep -r`), or in a heading above it (`head`, a diff). A line with neither is from `file`,
-// the env file the call named, if it did. Only as an env file writes one, with no blank around the `=`, so not a line of
-// code. A tool that answers in JSON has the text in its strings.
-const OWN = /^(?:export\s+)?[A-Za-z_][\w.-]*=/
-const HEADING = /^(?:==> (.+) <==|(?:\+\+\+|---) (?:[ab]\/)?([^\t]+)|diff --git a\/.+ b\/(.+))/
-const PATH_BEFORE = /^(.{1,400}?)([:-])(?:\d+\2)?(?=(?:export\s+)?[A-Za-z_][\w.-]*=)/
-export const printedValues = (printed: string, file: string | undefined, stringsIn: (v: unknown) => string[]) => {
-  const found: { key: string; value: string; file: string }[] = []
-  let texts = [printed]
-  if (/^\s*[[{"]/.test(printed)) try { texts = stringsIn(JSON.parse(printed)) } catch {}
-  for (const s of texts) {
-    let from = file, isDiff = false
-    for (const line of s.split(/\r?\n/)) {
-      if (line.length > 20_000) continue // no line of an env file
-      const heading = HEADING.exec(line)
-      if (heading) {
-        const path = heading.slice(1).find(Boolean)!
-        isDiff ||= !line.startsWith('==>')
-        // a file made or removed is /dev/null on one side
-        if (path !== '/dev/null') from = isEnvPath(path) ? path : undefined
-        continue
-      }
-      let rest = line.replace(/^\s*\d+(?:\t|→|[:-])/, '').trimStart()
-      if (isDiff || !OWN.test(rest)) rest = rest.replace(/^[+-]\s*/, '')
-      let at = from
-      if (!OWN.test(rest)) {
-        const path = PATH_BEFORE.exec(line)
-        if (!path) continue
-        at = isEnvPath(path[1]!) ? path[1] : undefined
-        rest = line.slice(path[0].length)
-      }
-      if (at !== undefined) found.push(...envValues(rest).map(x => ({ ...x, file: at! })))
-    }
-  }
-  return found
-}
-// the env files whose path a tool printed: before a line, in a heading, or anywhere in one
-export const envPathsPrinted = (printed: string) => {
-  const found = new Set<string>()
-  let left = 300
-  for (const line of printed.split(/\r?\n/)) {
-    if (line.length > 20_000 || !MAY_NAME.test(line)) continue
-    if (!left--) break
-    const path = HEADING.exec(line)?.slice(1).find(Boolean) ?? PATH_BEFORE.exec(line)?.[1]
-    if (path !== undefined && isEnvPath(path)) found.add(path)
-    else for (const p of envPathsIn(line.slice(0, 2000))) found.add(p)
-  }
-  return [...found]
 }

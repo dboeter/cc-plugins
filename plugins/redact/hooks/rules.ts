@@ -46,3 +46,7 @@ export const ALNUM = /[A-Za-z0-9]/
 // of letters, digits and symbols (whitespace is no symbol, so a misread phrase is not one). A
 // `strong` rule, which guesses from context alone, masks only such a value.
 export const strong = (s: string) => s.length >= 8 && [/[A-Za-z]/, /[0-9]/, /[^A-Za-z0-9\s]/].filter(k => k.test(s)).length >= 2
+// Whether a value is long and mixed enough to be nothing else: 12 or more characters, with a letter
+// and a digit. Such a value matches inside a word too (`tok_` and the value, a colour code and the
+// value). Any other (`hunter2`, a PIN) matches as a whole word only.
+export const standsOut = (s: string) => s.length >= 12 && /[A-Za-z]/.test(s) && /[0-9]/.test(s)
