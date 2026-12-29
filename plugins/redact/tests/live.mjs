@@ -180,7 +180,7 @@ const scenarios = {
       return !run.sent(value).length
     }
     const tries = await Promise.all(Array.from({ length: 10 }, () => once()))
-    check('an env value a SessionStart hook prints is masked, 10 times out of 10', tries.flatMap((ok, i) => ok ? [] : [`time ${i + 1}`]), 'T-437')
+    check('an env value a SessionStart hook prints is masked, 10 times out of 10', tries.flatMap((ok, i) => ok ? [] : [`time ${i + 1}`]))
     check('a rule masks it there', await once(rules(['Cc3\\w+', 'RULED'])))
   },
 

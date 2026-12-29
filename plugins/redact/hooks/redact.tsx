@@ -467,7 +467,7 @@ const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'se
 // A value from the rules file's `values`: its text, label, ignoreCase, and its index in the raw list
 type Val = { text: string; label: string; ci: boolean; at: number }
 type Kept = { rules: unknown[]; compiled: Pattern[]; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; theirs: Map<string, string[]>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; done: Promise<void> }; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; theirs: Map<string, string[]>; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -924,16 +924,6 @@ const draw = async ($: EngineInterface, k: Kept, surface: string, v: unknown): P
   return h.byValue.size ? unmasked(h) : undefined
 }
 
-// One hook's masking: the session's vault with the file's rules that are on, then the settings'.
-// The file's values are seeded here too, so one added mid-turn masks the next tool result; seedValues
-// returns at once while the session id and the file's text are unchanged.
-const masker = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[]) => {
-  await sync($, k)
-  await seedValues($, k)
-  const h = await hold($, k)
-  const patterns = [...k.compiled, ...fixed]
-  return { h, m: (s: string) => mask(s, h, patterns), done: async () => { await keep($, k, h); badge($, k, h) } }
-}
 // Why a hook failed, for the person, Claude or the debug log. The cause can quote a value: what the
 // vault holds or a rule matches is hidden in it first, and with no vault to hide it with it is not
 // given. Never throws, as a .catch calls it.
@@ -1180,6 +1170,37 @@ const seedHere = async ($: EngineInterface, k: Kept, dir?: string) => {
   } catch (err) { $.ui.log(`redact: env files not read: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
 }
 
+// Reads the env files, once per session id before anything of that session is masked: a SessionStart
+// hook's output reaches masking while session.start still reads them, or before it began. Every
+// caller waits for the one read. One that fails is not tried again until the next prompt (`again`),
+// and one that never answers (an env file that is a pipe) holds the session up this long, once.
+const ENV_WAIT_MS = 5_000
+const envRead = async ($: EngineInterface, k: Kept, again = false, dir?: string) => {
+  const { id } = await hold($, k)
+  if (k.envLoad?.id !== id || (again && k.envLoad.isDone)) {
+    const started = { id, isDone: false, done: Promise.resolve() }
+    started.done = seedHere($, k, dir).then(() => { started.isDone = true })
+    k.envLoad = started
+  }
+  const load = k.envLoad
+  if (load.isDone) return
+  await Promise.race([load.done, $.clock.sleep(ENV_WAIT_MS).then(() => {
+    if (load.isDone) return
+    load.isDone = true
+    told($, 'redact: the env files take too long to read, so their values are not masked yet')
+  }, () => load.done)])
+}
+// One hook's masking: the session's vault with the file's rules that are on, then the settings'.
+// The file's values are seeded here too, so one added mid-turn masks the next tool result; seedValues
+// returns at once while the session id and the file's text are unchanged.
+const masker = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[]) => {
+  await sync($, k)
+  await seedValues($, k)
+  await envRead($, k)
+  const h = await hold($, k)
+  const patterns = [...k.compiled, ...fixed]
+  return { h, m: (s: string) => mask(s, h, patterns), done: async () => { await keep($, k, h); badge($, k, h) } }
+}
 // Tamper guard: what decides this plugin's masking, kept out of the model's reach. The patterns
 // file, read or written (/redact show lists it); the store file of vaults (Bash is checked whole,
 // so reading it is refused too); and its enabledPlugins and pluginConfigs entries in a settings
@@ -1256,7 +1277,7 @@ export const register: Register = (on, options) => {
     catch (err) { $.ui.log(`redact: vault not loaded: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
     try { await touch($, kept) } catch (err) { $.ui.log(`redact: vault time not refreshed: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
     // the project's env values, masked from the first request on
-    await seedHere($, kept, e.cwd)
+    try { await envRead($, kept, false, e.cwd) } catch (err) { $.ui.log(`redact: env files not read: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
     return next(e)
   })
 
@@ -1290,7 +1311,7 @@ export const register: Register = (on, options) => {
       return { drop: 'redact: kept out of the conversation' }
     }
     // an env file changed since the last prompt masks from this one on
-    await seedHere($, kept)
+    await envRead($, kept, true)
     if (e.command) return next(e)
     const { m, done } = await masker($, kept, fromSettings)
     const text = m(e.text)

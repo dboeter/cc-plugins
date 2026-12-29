@@ -311,7 +311,7 @@ test('a pattern that can match empty inserts no placeholders', () => {
 
 // The world beneath the plugin in a test: one session, a clock, a store and files whose contents
 // a test reads, HOME at /h, and the prompt as it entered (`entered()`). Registered before the
-// test's first call on `$`. `links` maps a path to where it lands; a test sets `ops.set` to answer a store write itself.
+// test's first call on `$`. `links` maps a path to where it lands; a test sets `ops.set` to answer a store write itself, `ops.read` to hold a read up.
 const world = (on: any, entries: Record<string, unknown> = {}, given: Record<string, string> = {}, links: Record<string, string> = {}) => {
   const store = new Map(Object.entries(entries))
   const files = new Map(Object.entries(given))
@@ -319,7 +319,7 @@ const world = (on: any, entries: Record<string, unknown> = {}, given: Record<str
   const clock = mock.clock(on, { now: 40 * DAY })
   on('session.id', () => ({ value: 's1' }))
   on('store.get', (_$: any, e: any) => ({ value: store.get(e.key) }))
-  const ops: { set?: (e: { key: string; value: unknown }) => unknown } = {}
+  const ops: { set?: (e: { key: string; value: unknown }) => unknown; read?: (path: string) => Promise<void> } = {}
   on('store.set', (_$: any, e: any) => { if (ops.set) return ops.set(e); store.set(e.key, e.value); return { value: undefined } })
   on('store.delete', (_$: any, e: any) => { store.delete(e.key); return { value: undefined } })
   on('store.keys', () => ({ value: [...store.keys()] }))
@@ -327,7 +327,7 @@ const world = (on: any, entries: Record<string, unknown> = {}, given: Record<str
   on('fs.exists', (_$: any, e: any) => ({ value: files.has(e.path) }))
   // mtimes: a file's time, 0 (no time) unless a test sets one; reads: how often each path was read
   const mtimes = new Map<string, number>(), reads = new Map<string, number>()
-  on('fs.read', (_$: any, e: any) => { reads.set(e.path, (reads.get(e.path) ?? 0) + 1); if (!files.has(e.path)) throw new Error(`ENOENT ${e.path}`); return { value: files.get(e.path) } })
+  on('fs.read', async (_$: any, e: any) => { await ops.read?.(e.path); reads.set(e.path, (reads.get(e.path) ?? 0) + 1); if (!files.has(e.path)) throw new Error(`ENOENT ${e.path}`); return { value: files.get(e.path) } })
   on('fs.write', (_$: any, e: any) => { files.set(e.path, e.text); return { value: undefined } })
   on('fs.stat', (_$: any, e: any) => ({ value: { kind: 'file', size: files.get(e.path)?.length ?? 0, mtimeMs: mtimes.get(e.path) ?? 0, isLink: e.path in links, realPath: links[e.path] ?? e.path } }))
   on('prompt.submit', (_$: any, e: any) => { last = e.text; return { text: e.text } })
@@ -1355,6 +1355,70 @@ test('a session starts with the secret-shaped values of the env files where it s
   await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
   expect((store.get('vault:s1') as any).ph).toEqual(vault.ph)
   expect(toasts.length).toBe(1)
+})
+
+// a tool result or hook row as the engine appends it, and the text kept of it
+const rowOf = (session: any) => async ($: any, text: string, uuid = 'u1') => {
+  await $.session.append({ door: 'hook-context', origin: { kind: 'hook', event: 'SessionStart' }, uuid, message: { type: 'attachment', role: 'user', content: [{ type: 'text', text }] } } as any)
+  return (session.appended() as any[]).at(-1).message.content[0].text as string
+}
+
+test('a SessionStart hook row that arrives while the env files are still being read waits for them', async ($, on) => {
+  const { files, ops } = world(on, {}, { '/p/.env': `A_KEY=${ACME}` })
+  listed(on, files)
+  on('session.cwd', () => ({ value: '/p' }))
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  let release = () => {}
+  const held = new Promise<void>(r => { release = r })
+  let asked = 0
+  ops.read = async (path: string) => { if (path === '/p/.env') { asked++; await held } }
+  const row = rowOf(mock.session(on))
+  const start = $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
+  const kept = row($, `the hook says ${ACME}`)
+  for (let i = 0; !asked && i < 100; i++) await new Promise<void>(go => (globalThis as any).setTimeout(go, 5))
+  release()
+  expect(await kept).toBe(`the hook says ${ph('A_KEY')}`)
+  await start
+})
+
+test('a hook row before session.start reads the env files itself', async ($, on) => {
+  const { files } = world(on, {}, { '/p/.env': `A_KEY=${ACME}` })
+  listed(on, files)
+  on('session.cwd', () => ({ value: '/p' }))
+  expect(await rowOf(mock.session(on))($, `the hook says ${ACME}`)).toBe(`the hook says ${ph('A_KEY')}`)
+})
+
+test('env files that cannot be read: the session starts, rows go on, and they are tried again at the next prompt, not at every row', async ($, on) => {
+  const { files, entered } = world(on, {}, { '/p/.env': `A_KEY=${ACME}`, ...BOTH })
+  let lists = 0, down = true
+  on('fs.list', (_$: any, e: any) => { lists++; if (down) return { deny: 'EACCES' } as any; return { value: [...files.keys()].filter(p => p.startsWith(e.path + '/')).map(p => ({ name: p.slice(e.path.length + 1), kind: 'file', size: 0, mtimeMs: 0, isLink: false })) } as any })
+  on('session.cwd', () => ({ value: '/p' }))
+  let started = false
+  on('session.start', (_$: any, e: any) => { started = true; return { cwd: e.cwd } })
+  const row = rowOf(mock.session(on))
+  await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
+  expect(started).toBe(true)
+  for (const uuid of ['u1', 'u2', 'u3']) expect(await row($, `mail ${MAIL}`, uuid)).toBe(`mail ${ph('EMAIL')}`)
+  expect(lists).toBe(1)
+  down = false
+  expect(await entered($, `use ${ACME}`)).toBe(`use ${ph('A_KEY', 2)}`)
+  expect(lists).toBe(2)
+})
+
+test('an env file that never answers holds the session up once, and the person is told', async ($, on) => {
+  const { files, ops, clock } = world(on, {}, { '/p/.env': `A_KEY=${ACME}`, ...BOTH })
+  listed(on, files)
+  on('session.cwd', () => ({ value: '/p' }))
+  let asked = 0
+  ops.read = async (path: string) => { if (path === '/p/.env') { asked++; await new Promise(() => {}) } }
+  const toasts = toasted(on), row = rowOf(mock.session(on))
+  const kept = row($, `mail ${MAIL}`)
+  for (let i = 0; !asked && i < 100; i++) await new Promise<void>(go => (globalThis as any).setTimeout(go, 5))
+  await clock.advance(5_000)
+  expect(await kept).toBe(`mail ${ph('EMAIL')}`)
+  expect(toasts.at(-1)).toContain('env files take too long')
+  expect(await row($, `mail ${MAIL}`, 'u2')).toBe(`mail ${ph('EMAIL')}`)
+  expect(asked).toBe(1)
 })
 
 test('composeEnvFiles reads env_file as a scalar, a flow list, a list and path entries', () => {
