@@ -2276,6 +2276,20 @@ test('an env file that does not read is told of, and tried again at the next pro
   expect(await entered($, `use ${ACME}`)).toBe(`use ${ph('A_KEY')}`)
 })
 
+test('after a cd, a key that changed in the folder the session started in masks from the next prompt on, as one of the new folder does', async ($, on) => {
+  const { store, files, mtimes, entered } = world(on, {}, { '/p/.env': `A_KEY=${ACME}`, '/p/apps/web/.env': `WEB_KEY=${GH}` })
+  let here = '/p'
+  listed(on, files)
+  on('session.cwd', () => ({ value: here }))
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
+  here = '/p/apps/web'
+  files.set('/p/.env', `A_KEY=${ANT}`)
+  mtimes.set('/p/.env', 5)
+  expect(await entered($, `use ${ANT} and ${GH}`)).toBe(`use ${ph('A_KEY', 2)} and ${ph('WEB_KEY', 3)}`)
+  expect(Object.values((store.get('vault:s1') as any).by)).toEqual(['.env: A_KEY', '.env: A_KEY', 'apps/web/.env: WEB_KEY'])
+})
+
 // A named pipe, as the local .env files of 1Password are: `cat` waits for the program behind it.
 const pipe = (on: any, answers: () => string) => {
   const runs: [string, number][] = []

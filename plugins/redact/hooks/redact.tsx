@@ -1210,8 +1210,8 @@ const seed = async ($: EngineInterface, k: Kept, h: Held, dir: string, seen: See
   for (const [i, { got, changed }] of (await Promise.all(reads)).entries()) if (changed) for (const x of got) if (put(h, x, prefix + names[i], k.envSkip)) added++
   return added
 }
-// a folder as the pane names its env files, from the one the session works in
-const relativeTo = (cwd: string, d: string) => d === cwd ? '' : `${d.startsWith(`${cwd}/`) ? d.slice(cwd.length + 1) : d}/`
+// a folder as the pane names its env files, from the one the session started in, whatever folder it works in by now
+const relativeTo = (start: string, d: string) => d === start ? '' : `${d.startsWith(`${start}/`) ? d.slice(start.length + 1) : d}/`
 // One env value in the vault, and the parts of it that come back alone; whether it was new.
 const put = (h: Held, { key, value }: { key: string; value: string }, file: string, skip: readonly string[]) => {
   if (skip.includes(key) || !isEnvSecret(key, value)) return false
@@ -1334,8 +1334,8 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
     const files = new Set<string>()
     // the ones that are there first, as a text can name any number that are not
     for (const dir of [...new Set([...await envFolders($, [...roots]), ...dirs])].slice(0, 1000)) {
-      const n = await seed($, k, h, dir, k.env.seen, relativeTo(cwd, dir)).catch(() => 0) // no such folder
-      if (n) files.add(`${relativeTo(cwd, dir)}.env`)
+      const n = await seed($, k, h, dir, k.env.seen, relativeTo(start, dir)).catch(() => 0) // no such folder
+      if (n) files.add(`${relativeTo(start, dir)}.env`)
       added += n
     }
     if (printed !== undefined) {
@@ -1395,10 +1395,10 @@ const heldAgainst = async ($: EngineInterface, k: Kept, printed: string, canLook
     if (!got.length) return
     if (k.env?.id !== h.id) k.env = { id: h.id, seen: new Map() }
     let n = 0
-    for (const d of got) n += await seed($, k, h, d, k.env.seen, relativeTo(cwd, d)).catch(() => 0)
+    for (const d of got) n += await seed($, k, h, d, k.env.seen, relativeTo(start, d)).catch(() => 0)
     await keep($, k, h)
     badge($, k, h)
-    if (n) told($, `redact: masked ${n} value${n > 1 ? 's' : ''} from ${got.length === 1 ? `${relativeTo(cwd, got[0]!)}.env` : `${got.length} env files`} (/redact)`)
+    if (n) told($, `redact: masked ${n} value${n > 1 ? 's' : ''} from ${got.length === 1 ? `${relativeTo(start, got[0]!)}.env` : `${got.length} env files`} (/redact)`)
   } catch (err) { $.ui.log(`redact: env files not held against an output: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
 }
 // What an output would show of the env files in a folder: each value that can be nothing else and its parts, as it is, as JSON
@@ -1486,10 +1486,10 @@ const seedHere = async ($: EngineInterface, k: Kept, dir?: string) => {
     if (k.envOn === false) return
     const h = await hold($, k)
     if (k.env?.id !== h.id) k.env = { id: h.id, seen: new Map() }
-    const here = dir ?? await $.session.cwd()
-    let n = await seed($, k, h, here, k.env.seen)
-    // and those that a call got to before the person forgot them all
-    for (const d of k.again?.splice(0) ?? []) n += await seed($, k, h, d, k.env.seen, relativeTo(join(here, '.'), d)).catch(() => 0)
+    const here = join(dir ?? await $.session.cwd(), '.'), start = k.start ?? here
+    let n = await seed($, k, h, start, k.env.seen)
+    // and those of the folder it works in by now, and those that a call got to before the person forgot them all
+    for (const d of new Set([here, ...k.again?.splice(0) ?? []])) if (d !== start) n += await seed($, k, h, d, k.env.seen, relativeTo(start, d)).catch(() => 0)
     await keep($, k, h)
     badge($, k, h)
     if (n) told($, `redact: masked ${n} value${n > 1 ? 's' : ''} from .env files (/redact)`)
