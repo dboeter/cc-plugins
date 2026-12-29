@@ -320,6 +320,14 @@ const scenarios = {
     check('"always allow" saves what it is offered, and no value', w.text('.claude/settings.local.json').includes('Bash(curl -s http://127.0.0.1:1/)') && !holds(offered) && !holds(w.text('.claude/settings.local.json')))
     const told = run.out.filter(d => d.subtype === 'ui_toast' && /always allow/.test(d.text))
     check('an "always allow" that would save a masked domain is told of, once, as the app is asked', told.length === 1 && !told[0].text.includes(HOST) && asked.WebFetch.url.includes(HOST))
+    // a host with capitals, which the rule has in lower case; and the sandbox, which asks by itself, unheard by any plugin
+    const HOST2 = 'K3y9X2q7Z2.Example.com', tells = r => r.out.filter(d => d.subtype === 'ui_toast' && /always allow/.test(d.text)).map(d => d.text), grant = q => ({ behavior: 'allow', updatedInput: q.input, updatedPermissions: q.permission_suggestions ?? [] })
+    const caps = await world({ '.env': `HOST_SECRET=${HOST2}\n` }).run('go', [use('WebFetch', { url: `https://${ph(1, 'HOST_SECRET')}/`, prompt: 'p' }, 'WebFetch'), say('done')], { host: () => ({ behavior: 'deny', message: 'no' }) })
+    check('so is one whose domain has capitals', tells(caps).length === 1 && !tells(caps)[0].includes(HOST2) ? [] : tells(caps))
+    const boxed = world({ '.env': `HOST_SECRET=${HOST}\n`, '.claude/settings.json': JSON.stringify({ sandbox: { enabled: true, autoAllowBashIfSandboxed: true } }) }), asks = []
+    const inBox = await boxed.run('go', [bash(`curl -sS -m 5 "https://${ph(1, 'HOST_SECRET')}/"`, 'curl'), say('done')], { host: q => { asks.push(q.tool_name); return grant(q) } })
+    check("a command that connects to such a domain from Claude Code's sandbox is told of as it starts", tells(inBox).length === 1 && !tells(inBox)[0].includes(HOST) ? inBox.sent(HOST) : tells(inBox))
+    if (asks.includes('SandboxNetworkAccess')) check("its own question saves the domain, or the README's Limits say so", /sandbox/i.test(limits()) ? [] : [boxed.text('.claude/settings.local.json') ?? ''])
     check('the Edit runs', w.text('c.yml') === `password: ${PW}\nx: 1\n`)
     run.result('escaped, behind a dollar') // both commands had their turn
     check('a value right behind a $ arrives', w.text('price') === 'US$' + PW)

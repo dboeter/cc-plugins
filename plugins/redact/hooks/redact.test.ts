@@ -902,6 +902,30 @@ test('an "always allow" that would save a masked value is told of as the person 
   expect(toasts[0]).not.toContain('k3y9')
 })
 
+test('a masked host with capitals is told of too, as a rule has it in lower case; a host that only looks like it is not', async ($, on) => {
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 1, ph: { [ph('HOST_SECRET')]: 'K3y9X2.Example.com' } } })
+  const toasts = toasted(on)
+  on('classic.PermissionRequest', () => ({}) as any)
+  const ask = async (ruleContent: string) => { toasts.length = 0; await ($ as any).classic.PermissionRequest({ hook_event_name: 'PermissionRequest', tool_name: 'WebFetch', tool_input: {}, permission_suggestions: [{ type: 'addRules', rules: [{ toolName: 'WebFetch', ruleContent }], behavior: 'allow', destination: 'localSettings' }] }); return toasts.length }
+  expect([await ask('domain:k3y9x2.example.com'), await ask('domain:k3y9x2.example.community'), await ask('domain:a.k3y9x2.example.com.au'), await ask('domain:other.dev')]).toEqual([1, 0, 0, 0])
+})
+
+test('with the sandbox on, the person is told once of a command that uses a masked host, as no hook hears the question it brings', async ($, on) => {
+  const settings: any = { sandbox: { enabled: true } }
+  on('settings.read', () => ({ value: settings }))
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 3, ph: { [ph('HOST_SECRET')]: 'k3y9x2.example.com', [ph('API_KEY', 2)]: GH, [ph('OTHER_HOST', 3)]: 'k3y9x3.example.com:8443' } } })
+  const toasts = toasted(on), run = async (command: string) => { toasts.length = 0; await $.tool.call({ tool: 'Bash', command, tool_use_id: 't1' } as any); return toasts.filter(t => t.includes('sandbox')) }
+  on('tool.call', async () => ({ result: {} }) as any)
+  expect(await run(`curl -H "K: ${ph('API_KEY', 2)}" https://example.com/`)).toEqual([])
+  const said = await run(`curl "https://${ph('HOST_SECRET')}/" "https://${ph('HOST_SECRET')}/b"`)
+  expect(said).toEqual([`redact: if the sandbox asks about a connection to ${ph('HOST_SECRET')}, "always allow" would write the masked host into your settings. Allow it once`])
+  expect(await run(`curl "https://${ph('HOST_SECRET')}/"`)).toEqual([])
+  settings.sandbox.enabled = false
+  expect(await run(`curl "https://${ph('OTHER_HOST', 3)}/"`)).toEqual([])
+  settings.sandbox.enabled = true
+  expect(await run(`curl "https://${ph('OTHER_HOST', 3)}/"`)).toHaveLength(1)
+})
+
 test("a vault that can't be read sends every judged call to the person, never to the classifier", async ($, on) => {
   on('session.id', () => ({ value: 's1' }))
   on('store.get', () => { throw new Error('store down') })

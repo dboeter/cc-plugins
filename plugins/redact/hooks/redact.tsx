@@ -287,6 +287,9 @@ const carries = (h: Held, v: unknown) => {
   if (known) deep(v, s => { found ||= has(s) || (s.search(CODES) >= 0 && has(s.replace(CODES, ''))); return s })
   return found
 }
+// A value that is a host: a rule that Claude Code offers to save has it in lower case, whatever its own.
+const HOST = /^[\w-]+(?:\.[\w-]+)+(?::\d+)?$/
+const carriesHost = (h: Held, v: unknown) => { const s = JSON.stringify(v).toLowerCase(); return [...h.byValue.keys()].some(x => HOST.test(x) && new RegExp(`(?<![\\w.-])${escape(x.toLowerCase())}(?![\\w-]|\\.\\w)`).test(s)) }
 const TOO_MANY = 'this session holds more values than redact can look for. Press "forget all" in /redact, or start a new session'
 const knownIn = (k: Known, s: string) => /[\\%]/.test(s) ? k.full : k.re
 // A match spanning lines restores to its lines alone, as they stood: the prefixes (a line number, an
@@ -487,15 +490,15 @@ export const migrate = (t: string) => {
 // the calls whose row is made of a masked record, `tasks` has the command of an output that comes back later, by its id,
 // and `calls` what tool.call knew of a call now running. `again` has the folders whose env files are to be read again after
 // "forget all". `preamble` has the shell commands of a skill that is loading, by its name. `plans` has the plan files
-// Claude Code named, each with its time and size once settled. `withheld` is why the person was last told that a row was
-// left out.
+// Claude Code named, each with its time and size once settled. `hosts` are those the person was told the sandbox may ask
+// about. `withheld` is why the person was last told that a row was left out.
 type Tab = 'session' | 'rules'
 // help and guide open Session with its help shown: the Help tab became a toggle on each tab
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
 // A value from the rules file's `values`: its text, label, ignoreCase, and its index in the raw list
 type Val = { text: string; label: string; ci: boolean; at: number }
 type Kept = { rules: unknown[]; compiled: Pattern[]; loose: number[]; warned: Set<string>; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; done: Promise<void> }; bang?: string; again?: string[]; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; calls: Map<string, { source?: Source; isCarrying: boolean }>; preamble: Map<string, string>; plans: Map<string, string>; homes?: Promise<Homes>; others?: Others; withheld?: string; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; done: Promise<void> }; bang?: string; again?: string[]; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; calls: Map<string, { source?: Source; isCarrying: boolean }>; preamble: Map<string, string>; plans: Map<string, string>; hosts: Set<string>; homes?: Promise<Homes>; others?: Others; withheld?: string; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -1103,6 +1106,14 @@ const failed = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], er
   return say(quick ?? LOGGED)
 }
 const failure = ($: EngineInterface, k: Kept, fixed: readonly Pattern[], where: string, error: { kind: string; message?: string }) => failed($, k, fixed, error, why => `redact could not mask ${where} (${why})`)
+// The sandbox asks about each new host a command connects to, with the real one in it, and "always allow" saves that. No plugin
+// hears of that question, so the person is told as the command starts, once for each host.
+const warnSandbox = async ($: EngineInterface, k: Kept, h: Held, command: string) => {
+  const hosts = [...new Set(command.match(PLAIN_PH) ?? [])].filter(p => HOST.test(h.v.ph[p] ?? '') && !k.hosts.has(h.v.ph[p]!))
+  if (!hosts.length || ((await $.settings.read({ key: 'sandbox' }).catch(() => undefined)) as any)?.enabled !== true) return
+  for (const p of hosts) k.hosts.add(h.v.ph[p]!)
+  told($, `redact: if the sandbox asks about a connection to ${hosts.join(' or ')}, "always allow" would write the masked host into your settings. Allow it once`)
+}
 // drops the vaults of sessions not used for KEEP_MS (a session's start marks it used); a --resume of one finds its placeholders gone
 const prune = async ($: EngineInterface) => {
   const now = await $.clock.now()
@@ -1513,7 +1524,7 @@ export const register: Register = (on, options) => {
   const fromSettings = compile(settings.flatMap(line => lineFault(line) ? [] : [read(line)]), 'pattern from settings')
   const skipped = settings.flatMap((src, i) => lineFault(src) ? [`#${i + 1}`] : [])
   // note: the pane's answer to its last add, remove or forget
-  const kept: Kept = { rules: [], compiled: [], loose: [], warned: new Set(), note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), reach: new Map(), recorded: new Set(), tasks: new Map(), calls: new Map(), preamble: new Map(), plans: new Map(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
+  const kept: Kept = { rules: [], compiled: [], loose: [], warned: new Set(), note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), reach: new Map(), recorded: new Set(), tasks: new Map(), calls: new Map(), preamble: new Map(), plans: new Map(), hosts: new Set(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
   // The tamper guard is off while redact is being developed (it refuses the work on its own
   // files); the tests turn it on with this undeclared option. Default it back to on before release.
   const guarded = options.guard === true
@@ -1762,6 +1773,7 @@ export const register: Register = (on, options) => {
     let lent: string[] = []
     try {
       if (!h || !SHELLS.includes(tool) || typeof written !== 'string') return await next(input)
+      await warnSandbox($, kept, h, written)
       const run = await lend($, kept.vars, h.v, written, command => $.tool.check({ tool, input: { ...given, command } } as any).catch(() => undefined))
       lent = run.lent
       if (run.deny !== undefined) return { deny: run.deny }
@@ -1815,7 +1827,8 @@ export const register: Register = (on, options) => {
   // they are asked.
   on('classic.PermissionRequest', async ($, e, next) => {
     const saved = (e.permission_suggestions ?? []).filter(x => x.destination !== 'session' && x.destination !== 'cliArg')
-    if (saved.length && carries(await hold($, kept), saved)) told($, 'redact: "always allow" here would write a masked value into your settings. Allow this call only, or write the rule yourself')
+    const h = saved.length ? await hold($, kept) : undefined
+    if (h && (carries(h, saved) || carriesHost(h, saved))) told($, 'redact: "always allow" here would write a masked value into your settings. Allow this call only, or write the rule yourself')
     return next(e)
   })
 
