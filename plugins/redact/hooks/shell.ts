@@ -19,7 +19,7 @@ const spots = (cmd: string): Spot[] | undefined => {
     for (const m of cmd.slice(from, to).matchAll(PH_OR_ESC)) out.push({ at: from + m.index, esc: !!m[1], how })
   }
   // the length of the placeholder at i, 0 when none is there
-  const phAt = (i: number) => { const m = PH_START.exec(cmd.slice(i, i + 300)); return m ? m[0].length : 0 }
+  const phAt = (i: number) => cmd[i] === '$' ? PH_START.exec(cmd.slice(i))?.[0].length ?? 0 : 0
   // `sh`: a command, at the top or in $( ); `dq`: inside double quotes, where ' is a plain character
   const stack: ('sh' | 'dq')[] = ['sh']
   // where the last escaped character stands: an escaped blank or `;` ends no word

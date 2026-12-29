@@ -507,6 +507,16 @@ test('an escaped placeholder is quoted where bash would expand its literal text'
   for (const s of ['a `b` "' + e + '"', `case x in x) a "${e}";; esac`, `cat <<EOF\n$(a "${e}")\nEOF`]) expect([s, quoteEscaped(s)]).toEqual([s, undefined])
 })
 
+// restore reads a label of any length, so the check of the quoting must too: one it missed would go unquoted
+test('a placeholder with a long label is read whole', () => {
+  const label = 'K'.repeat(300), e = esc(label), p = ph(label)
+  for (const [s, want] of [
+    [`a "x ${e}"`, `a "x \\${e}"`], [`a ${e} b`, `a '${e}' b`], [`cat <<EOF\nk: ${e}\nEOF`, `cat <<EOF\nk: \\${e}\nEOF`],
+  ] as [string, string][]) expect([s, quoteEscaped(s)]).toEqual([s, want])
+  expect(expands(`a "${p}"`)).toBe(true)
+  for (const s of [`a \\${p}`, `a "\\${p}"`, `a '${p}'`]) expect([s, expands(s)]).toEqual([s, false])
+})
+
 // bash joins a line ending in a backslash with the next before it looks for words and delimiters
 test('a continued line, an escaped blank or a # after a substitution is not read as a comment or a delimiter', () => {
   const e = esc('K'), p = ph('K')
