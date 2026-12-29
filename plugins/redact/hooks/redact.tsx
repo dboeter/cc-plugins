@@ -1395,10 +1395,12 @@ export const register: Register = (on, options) => {
   on('prompt.attachment', async ($, e, next) => {
     const r = await next(e)
     if (typeof r.text !== 'string') return r
-    const row = rowSource(kept, r.text)
-    if (row.source.prints) await envTouched($, kept, row.source, row.printed) // an @apps/web/.env
+    // an @apps/web/.env, or an output saved with values of another session in it
+    const { source, printed } = rowSource(kept, r.text)
+    if (source.prints) await envTouched($, kept, source, printed)
+    const theirs = source.prints ? await storeRead($, kept, source.said.join('\n'), printed) : undefined
     const { m, done } = await masker($, kept, fromSettings)
-    const text = m(withhold(r.text))
+    const text = m(withhold(r.text, theirs))
     await done()
     return text === r.text ? r : { ...r, text }
   }).catch(async ($, e, next) => { told($, `${await failure($, kept, fromSettings, `an injected ${e.type}`, next.error)}, so it was left out.`); return { text: null } })
@@ -1422,12 +1424,17 @@ export const register: Register = (on, options) => {
     // the engine records them empty already, this holds should it stop
     const scrubbed = blocks(e.message.content, s => s.replace(REDACT_ARGS, '$1$2'))
     if (e.door === 'notice') return next(scrubbed === e.message.content ? e : { ...e, message: { ...e.message, content: scrubbed } })
-    // a prompt that names an env file, or a ! command that prints one; a tool's answer had this at tool.call
-    if (e.origin.kind !== 'tool') { const row = rowSource(kept, textsIn(scrubbed).join('\n')); await envTouched($, kept, row.source, row.printed) }
+    // a prompt that names an env file, or a ! command that prints one or the store; a tool's answer had this at tool.call
+    let shown: Held | undefined
+    if (e.origin.kind !== 'tool') {
+      const { source, printed } = rowSource(kept, textsIn(scrubbed).join('\n'))
+      await envTouched($, kept, source, printed)
+      if (source.prints) shown = await storeRead($, kept, source.said.join('\n'), printed)
+    }
     const { m, done } = await masker($, kept, fromSettings)
     // Another session's vault in it, printed off the store. Not where a placeholder of this session
     // can be a JSON key: in what an agent or the model wrote, and in a row made of a masked record.
-    const ids = blockIds(scrubbed), theirs = ids.map(id => kept.theirs.get(id)).find(Boolean)
+    const ids = blockIds(scrubbed), theirs = ids.map(id => kept.theirs.get(id)).find(Boolean) ?? shown
     const isMasked = e.door === 'delivery' || e.door === 'compaction' || (e.origin.kind === 'tool' && BY_AGENT.test(e.origin.tool)) || ids.some(id => kept.withheld.has(id))
     const content = blocks(scrubbed, isMasked ? m : s => m(withhold(s, theirs)))
     await done()

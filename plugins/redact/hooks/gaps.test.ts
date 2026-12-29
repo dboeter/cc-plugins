@@ -161,6 +161,24 @@ test('a call that names the store gets no value of another session in any shape;
   expect(await run('ls ~/.claude/plugins/store', listing)).toBe(listing)
   for (const text of ['/h/.claude/CLAUDE.md:3:use pnpm', '{ "${API_KEY}": "from the shell", "a": "b" }', `the key is ${ph('OTHER_KEY').replace('{', '{!')}: see "docs"`]) expect(await run('grep -r pnpm ~/.claude', text)).toBe(text)
 })
+test('a ! command and a file mentioned with @ give away no value of another session either', async ($: any, on) => {
+  world(on, STORED)
+  const rows = mock.session(on), OUT = "(another session's value, withheld by redact)"
+  let mention = ''
+  on('prompt.attachment', () => ({ text: mention }))
+  const row = async (text: string) => { await $.session.append({ door: 'command', origin: { kind: 'composer' }, uuid: 'u1', message: { type: 'user', role: 'user', content: [{ type: 'text', text }] } }); return (rows.appended() as any[]).at(-1).message.content[0].text as string }
+  const out = (s: string) => `<bash-stdout>${s}</bash-stdout><bash-stderr></bash-stderr>`
+  await row(`<bash-input>jq -r '.[].ph[]' ${store}</bash-input>`)
+  expect(await row(out(`${PW}\nspin`))).toBe(out(`${OUT}\n${OUT}`))
+  await row("<bash-input>grep -rhoE 'Zx9[A-Za-z0-9]+' ~/.claude</bash-input>")
+  expect(await row(out(`${PW}\nspin`))).toBe(out(`${OUT}\nspin`))
+  await row('<bash-input>cat notes.txt</bash-input>')
+  expect(await row(out(`${PW}\nspin`))).toBe(out(`${PW}\nspin`))
+  const got = async (text: string) => { mention = text; return (await $.prompt.attachment({ type: 'file', text: 'x', origin: { kind: 'engine' } })).text }
+  const file = (path: string, text: string) => `Called the Read tool with the following input: ${JSON.stringify({ file_path: path })}\nResult of calling the Read tool:\n1\t${text}`
+  expect(await got(file('/h/.claude/projects/x/tool-results/a.txt', PW))).toBe(file('/h/.claude/projects/x/tool-results/a.txt', OUT))
+  expect(await got(file('/p/notes.txt', PW))).toBe(file('/p/notes.txt', PW))
+})
 test('looking for entries of the store in a long output takes no time to speak of', () => {
   for (const s of ['ACGT'.repeat(250_000), 'A1_'.repeat(300_000), 'KEY}'.repeat(200_000), 'KEY}"  '.repeat(100_000)]) {
     const t = Date.now()
