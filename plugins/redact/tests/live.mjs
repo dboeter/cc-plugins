@@ -14,6 +14,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
 import { ENV, PW, SHAPES } from './data.ts'
+import { unlearnt } from './gone-fuzz.mjs'
 import { MARK, bash, claudeVersion, hasSandbox, hasTmux, page, ph, plugin, root, say, use, world } from './rig.mjs'
 import { fuzz, misread, unseen } from './shell-fuzz.mjs'
 
@@ -280,6 +281,10 @@ const scenarios = {
       'git show in a loop': 'for d in web; do git show HEAD~1:apps/$d/.env; done', 'git show by another shell': 'bash -c "git show HEAD~1:apps/web/.env"', 'git show of a change, its header cut off in a value': 'git show HEAD~1 -- apps/web/.env',
       'git show as JSON behind a text': [`git show HEAD~1:apps/web/.env | python3 -c "import json, sys; print('ok', json.dumps({'out': sys.stdin.read()}))"`, `git show HEAD~1:apps/web/.env | head -1 | ${cut}`], 'git show on one line in a sentence': ['echo "it was $(git show HEAD~1:apps/web/.env | paste -sd, -), and now it is gone."', `git show HEAD~1:apps/web/.env | ${cut}`],
       'git show twice, each time filtered': 'git show HEAD~1:apps/web/.env | grep PASS; git show HEAD~1:apps/web/.env | grep SECRET',
+      'git show by a function': 'show() { git show "HEAD~1:$1"; }; show apps/web/.env', 'git show of a name in a variable': 'for f in apps/web/.env; do git show HEAD~1:$f; done', 'git show compared with a file': 'git show HEAD~1:apps/web/.env | diff -u config/prod.env -', 'git show of who wrote it': 'git blame -s HEAD~1 -- apps/web/.env', 'git show from an archive': 'git archive HEAD~1 apps/web/.env | tar -xO',
+      'git show of each file, its name above it': 'for f in $(git ls-tree -r --name-only HEAD~1 apps/web); do echo "=== $f ==="; git show "HEAD~1:$f"; done', 'git show behind a line like a heading': `echo "--- old ---"; git show HEAD~1:apps/web/.env | sed 's/^/  /'`, 'git show of a commit': 'git show HEAD', 'git show in a folder with an é': 'git show HEAD', 'git show of one renamed to a template': 'git show HEAD',
+      // with no file's name left, only what looks like a secret by itself is known
+      'git show of a commit, filtered': 'git show HEAD | grep SECRET', 'git show by its hash': `git cat-file -p $(git ls-tree HEAD~1 apps/web/ | awk '/env/ {print $3}') | grep SECRET`,
       'git show behind a text': 'echo "old:$(git show HEAD~1:apps/web/.env)"', 'git show through sed': "git show HEAD~1:apps/web/.env | sed 's/^/old:/'",
       'the second key on a line': '. infra/.envrc; echo "$API_SECRET"', 'a value that starts with a $': '. infra/.envrc; echo "$API_KEY"',
       python: `python3 -c "print(open('apps/web/.env').read())"`, node: `node -p "require('fs').readFileSync('apps/web/.env','utf8')"`, backticks: `echo \`${cut} apps/web/.env\``, '$(<file)': 'echo "$(<apps/web/.env)"',
@@ -317,7 +322,10 @@ const scenarios = {
         const env = name.includes('cut off') ? `WEB_SECRET="${web}${'-x9'.repeat(25)}"\nA=1\nB=2\nC=3\n` : `WEB_SECRET=${web}\nWEB_PASSWORD=${word}\nA=1\nB=2\nC=3\n`
         if (name.includes('change')) { fs.writeFileSync(w.at('apps/web/.env'), env); w.git('add', '-A'); w.git('commit', '-qm', 'a') }
         if (name.includes('change')) fs.writeFileSync(w.at('apps/web/.env'), `${env}D=4\n`)
-        w.git('add', '-A'); w.git('commit', '-qm', 'b'); w.git('rm', '-q', 'apps/web/.env'); w.git('commit', '-qm', 'c')
+        if (name.includes('é')) fs.renameSync(w.at('apps/web'), w.at('apps/café'))
+        w.git('add', '-A'); w.git('commit', '-qm', 'b')
+        if (name.includes('renamed')) { w.git('mv', 'apps/web/.env', 'apps/web/.env.example'); fs.writeFileSync(w.at('apps/web/.env.example'), 'WEB_SECRET=\nWEB_PASSWORD=\nA=1\nB=2\nC=3\n'); w.git('add', '-A') } else w.git('rm', '-q', name.includes('é') ? 'apps/café/.env' : 'apps/web/.env')
+        w.git('commit', '-qm', 'c')
       }
       const all = [typeof way === 'function' ? way(w) : way].flat()
       const steps = way ? all.map((c, i) => bash(c, i === all.length - 1 ? name : `step ${i}`))
@@ -407,7 +415,7 @@ const scenarios = {
       'in a heredoc with joined lines': (p, to) => `cat <<EOF > ${to}\n${p}\\\n\nEOF`, 'behind a dollar and a backslash': (p, to) => `printf %s "US$\\${p}" | cut -c4- > ${to}`,
     }
     // where bash would run the command in the last of these
-    const names = [p => `a=(1 2); unset "a[${p}]"`, p => `x="${p}"; a=(1 2); unset "a[$x]"`, p => `read -r "a[${p}]" <<< 1`, p => `x="${p}"; echo "\${x@P}"`, p => `x="${p}"; a=([$x]=1)`]
+    const names = [p => `a=(1 2); unset "a[${p}]"`, p => `x="${p}"; a=(1 2); unset "a[$x]"`, p => `read -r "a[${p}]" <<< 1`, p => `x="${p}"; echo "\${x@P}"`, p => `x="${p}"; a=([$x]=1)`, p => `x="${p}"; a=([ $x ]=1)`]
     // no rule covers a heredoc that writes a file, whatever stands in it
     const modes = { 'bypass mode': [BYPASS, { ...quotes, ...heredocs }], 'bypass mode, further in': [BYPASS, within], 'an allow rule': [['--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(printf:*)', 'Bash(cat:*)'], quotes] }
     await Promise.all(Object.entries(modes).map(async ([mode, [args, places]]) => {
@@ -897,6 +905,9 @@ const scenarios = {
     const { wrong: other, read } = await misread({ plugin: plugin.dir, seed: Number(flags.seed), count: 8000 })
     check(`redact knows the value that bash takes from ${read.bash} lines of an env file, node from ${read.node}, dotenv from ${read.dotenv} and python from ${read.python}`, other)
     check('those are enough lines to tell', Object.values(read).every(n => n > 100))
+    const { missed: gone, hidden, printed, others } = await unlearnt({ plugin: plugin.dir, seed: Number(flags.seed), count: 1500 })
+    check(`redact knows each of ${printed} tokens that git, tar and diff print of env files that are gone, whatever stands before them or filters them`, gone)
+    check(`and hides none of ${others} words of other files, where nothing filters what is printed`, hidden)
   },
 
   // sessions that save to the one store at the same time

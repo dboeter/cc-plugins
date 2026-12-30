@@ -1,8 +1,9 @@
 import type { AgentInfo, EngineInterface, Register, ToolCallResult } from 'claude-code'
-import { basesOf, envPathsIn, envPathsPrinted, filesPrinted, fitsGlob, folderOf, isEnvPath, isPlain, isSurelyEnv, join, looksThrough, mayBeEnv, openAt, parent, pathsIn, placed, printedBy, printedValues, quotedPaths, reachOf, readings, removes, savedIds, savesOutput, type Reach, type Values } from './calls'
+import { basesOf, envPathsIn, fitsGlob, folderOf, isEnvPath, isPlain, isSurelyEnv, join, looksThrough, mayBeEnv, openAt, parent, pathsIn, placed, printedBy, quotedPaths, reachOf, readings, removes, savedIds, savesOutput, type Reach, type Values } from './calls'
 import { COMPOSE, ENV_FILE, TEMPLATE, composeEnvFiles, envValues, isEnvSecret, partsOf, type EnvValue } from './env'
 import { THEIRS, finder, holdsEntry, spellings, withhold, type Finder, type Judge } from './others'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, STAMPED, baseOf, holdsPh, labelOf, numberOf, stampOf, token } from './placeholder'
+import { envPathsPrinted, filesNamed, filesPrinted, printedValues } from './printed'
 import { canMiss } from './repeats'
 import { bodyOf, deep, leaving } from './request'
 import { ALNUM, EXAMPLES, standsOut, strong, type Rule } from './rules'
@@ -1447,7 +1448,7 @@ const envTouched = async ($: EngineInterface, k: Kept, s: Source, printed?: stri
   // what a command writes to a file can be read later
   const isSaved = command !== undefined && savesOutput(command), isOut = printed !== undefined && (isSaved || !!printed.trim())
   const how = command !== undefined && isOut ? looksThrough(command) : undefined
-  if (!shown.length && !how && !texts.some(n => envPathsIn(n).length) && !(command !== undefined && /[*?[{]/.test(command))) return
+  if (!shown.length && !how && !texts.some(n => envPathsIn(n).length) && !(command !== undefined && (/[*?[{]/.test(command) || (isOut && (isSaved || /\w=\S/.test(printed)) && printedBy(command).isAny)))) return
   const isWaiting = s.isCall || s.isRun
   if (!await canSeed($, k) || (!isWaiting && k.isStuck)) return
   const run = envGotTo($, k, s, how, isSaved, isOut, shown, printed, since)
@@ -1484,7 +1485,8 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
       isSure &&= isThere || (isExact && openAt(p) < 0 && /^(?:[A-Za-z]:)?[\\/][^\\/]+[\\/]/.test(p))
       go(p)
     }
-    for (const p of shown) if (openAt(p) < 0 && await isHere(p)) go(p)
+    const there = new Set<string>()
+    for (const p of shown) if (openAt(p) < 0 && await isHere(p)) { go(p); there.add(p) }
     // `cat config/*`, whose glob a file such as prod.env there fits
     for (const p of paths) if (mayBeEnv(p)) for (const b of bases) { const at = parent(join(b, p)); if (openAt(at) < 0) dirs.add(at); else roots.add(folderOf(at)) }
     const isAll = isNamed && !isSure
@@ -1515,12 +1517,11 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
       for (const p of whole || !by ? [] : by.maybe) if (!whole && (openAt(p) >= 0 || !p.includes('/') || !await isHere(p))) { whole = p; isSure = false }
       // what the command saved in a file it names counts as printed, and that file spares no line
       const saved = isSaved && since !== undefined ? await writtenSince($, paths, bases, since) : new Map<string, string>()
-      const found = [printed, ...saved.values()].flatMap((t, i) => printedValues(t, whole, textsIn, isSure).map(x => i ? { ...x, line: undefined } : x)), others = found.some(x => x.line) ? await textsOf($, paths, bases, saved) : [], own: typeof found = []
+      const found = [printed, ...saved.values()].flatMap((t, i) => printedValues(t, { whole, isSure, isAny: by?.isAny, isRun: command !== undefined, isHere: p => there.has(p) }, textsIn).map(x => i ? { ...x, line: undefined } : x)), others = found.some(x => x.line) ? await textsOf($, [...paths.slice(0, 40), ...filesNamed(printed)], bases, saved) : [], own: typeof found = []
       for (const x of found) {
         // Where the line can be from another file, one that a named file has is, and any other counts by the shape of its value
-        // alone: `STATE_KEY=prod/terraform.tfstate` is no secret for its key. What stands behind the heading of a file that is
-        // here was read there.
-        if (x.line && (others.some(t => t.includes(x.line!)) || (x.isHead ? await isHere(x.file) || !isEnvSecret('X', x.value, x.isLiteral) : !isSure && !isEnvSecret('X', x.value, x.isLiteral)))) continue
+        // alone: `STATE_KEY=prod/terraform.tfstate` is no secret for its key.
+        if ((x.line && others.some(t => t.includes(x.line!))) || (!x.isSure && !isEnvSecret('X', x.value, x.isLiteral))) continue
         own.push(x)
       }
       const fresh = putAll(h, own, k.envSkip)
@@ -1601,7 +1602,7 @@ const globbed = async ($: EngineInterface, path: string) => {
 // (`HEAD:deploy.sh`) counts as it is here.
 const textsOf = async ($: EngineInterface, paths: readonly string[], bases: readonly string[], but: ReadonlyMap<string, string>) => {
   const files = new Set<string>()
-  for (const p of new Set(paths.slice(0, 40).flatMap(x => [x, x.replace(/^[^:]*:/, '')]))) for (const b of bases.slice(0, 10))
+  for (const p of new Set(paths.slice(0, 80).flatMap(x => [x, x.replace(/^[^:]*:/, '')]))) for (const b of bases.slice(0, 10))
     for (const f of openAt(p) < 0 ? [join(b, p)] : await globbed($, join(b, p))) if (!isEnvPath(f) && !but.has(f)) files.add(f)
   return (await Promise.all([...files].slice(0, 200).map(f => $.fs.read(f, { length: 1_000_000 }).then(String, () => '')))).filter(Boolean).slice(0, 30)
 }

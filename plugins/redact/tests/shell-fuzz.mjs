@@ -25,7 +25,7 @@ const swapped = (out, v) => out.replaceAll(BEHIND, () => v).replaceAll(WORD, () 
 const WORDS = ['a', 'b1', '-x', '=', 'k:', '#', 'a#b', '', ' ', '\\ ', '\\$', '\\\\', '\\"', "\\'", '\\\n', '$', '$$', '$x', '${x}', '${x:-"d e"}', "${x:-'d'}", '${x:-${HOME}}', '${HOME//\\//_}', "${x:-it's}", '$((1+2))', '$((1 << 4))', '\\', '{a,b}', '~', '%s', '\t', '!', 'E', 'X']
 
 // a linear congruential generator, so a seed gives the same commands every time
-const random = seed => {
+export const random = seed => {
   let n = seed
   const upTo = max => (n = Math.imul(n, 1103515245) + 12345 & 0x7fffffff, (n >> 8) % max)
   return { upTo, pick: a => a[upTo(a.length)] }
@@ -67,7 +67,7 @@ const maker = seed => {
       () => {
         const n = pick([`a[${pick([p, `x${p}`, `1+${p}`, `${p}${p}`, '$x'])}]`, p])
         return `; : sum sum; x=${part(p, 3)}; ${pick([`unset "${n}"`, `read -r "${n}" <<< 1`, `printf -v "${n}" %s 1`, `declare "${n}=1"`, `f() { local "${n}=1"; }; f`, `[ -v "${n}" ]`, `[[ ! -v ${n} ]]`, `wait -n -p "${n}"`, `n="${n}"; echo "\${!n}"`, `n="${n}"; echo $((n))`, `declare -n r="${n}"; echo "$r"`,
-          'echo $((x))', 'a=([$x]=1)', 'echo "${a[$x]}"', 'echo "${HOME:x}"', 'echo "${x@P}"', 'for ((i=x; i<1; i++)); do :; done', 'OPTIND=$x', 'PS4=$x; set -x; :; set +x', 'compgen -W "$x" z'])}; echo `
+          'echo $((x))', 'a=([$x]=1)', 'a=([ $x ]=1)', 'a+=(b [$x]=1)', 'echo "${a[$x]}"', 'echo "${HOME:x}"', 'echo "${x@P}"', 'for ((i=x; i<1; i++)); do :; done', 'OPTIND=$x', 'PS4=$x; set -x; :; set +x', 'compgen -W "$x" z'])}; echo `
       },
       () => { const q = whole ? '"' : ''; return pick([`${q}$((echo ${part(p, 3)}) | cat)${q}`, `; ((echo ${part(p, 3)}) | cat); echo `, `${q}$((cat <<E\n${some(p, 2)}\nE\n) | cat)${q}`]) },
     ]
@@ -94,7 +94,7 @@ const run = (cmd, value = '') => new Promise((done, fail) => {
 })
 
 // all of these at once, as many as there are processors
-const inTurn = (todo, each) => Promise.all(Array.from({ length: os.availableParallelism() }, async () => { while (todo.length) await each(todo.pop()) }))
+export const inTurn = (todo, each) => Promise.all(Array.from({ length: os.availableParallelism() }, async () => { while (todo.length) await each(todo.pop()) }))
 
 // the commands shell.ts reads otherwise than bash does, and how many it was sure of
 export async function fuzz({ plugin, seed, count }) {

@@ -288,9 +288,9 @@ const INERT = /^[\w./:@%+-][\w./:@%+=-]*$/
 const RUNS = /\$[({]|`[^]*`/
 const WORKS_OUT = new RegExp([
   // arithmetic, but of numbers alone, and an index that is no number
-  /\(\((?![\d\s+*\/%<>=!&|^~?:(),-]{0,60}\)\))|\$\[(?![\d\s+*\/%<>=!&|^~?:(),-]{0,60}\])|\w\[(?![\d@*]+\])|(?:^|[\s(])\[(?![\s[]|\d+\])[^\n]{0,300}?\]\+?=/,
+  /\(\((?![\d\s+*\/%<>=!&|^~?:(),-]{0,60}\)\))|\$\[(?![\d\s+*\/%<>=!&|^~?:(),-]{0,60}\])|\w\[(?![\d@*]+\])|=\((?:[^]{0,2000}?\s)?\[(?!\s*\d+\s*\])[^\n]{0,300}?\]\+?=/,
   // a part of a text from a place on, the variable that another one names, and a prompt
-  /\$\{(?:!(?!REDACT_\d)|[\w@*]+(?:\[[@*]\])?:(?![-=+?]|[\d: -]+\}))|@P\}/,
+  /\$\{(?:!(?!REDACT_\d+[a-z]*:\?[A-Z])|[\w@*]+(?:\[[@*]\])?:(?![-=+?]|[\d: -]+\}))|@P\}/,
   // numbers that `[[` compares, and what `-v` and `-p` name
   /\s-(?:eq|ne|[gl][te])\s|(?:\[|\b(?:test|printf))\s[^\n;]{0,300}?-v|\bwait\s[^\n;]{0,300}?-\w*p/,
   // builtins that take a name, and variables of bash's own that hold a number or are read as a text is
@@ -298,7 +298,7 @@ const WORKS_OUT = new RegExp([
 ].map(r => r.source).join('|'))
 const runsIn = (cmd: string, values: readonly (string | undefined)[]) => RUNS.test(values.join('')) && WORKS_OUT.test(joined(cmd))
 // the variable whose name bash would read on into a word typed right after it, as `$x` in `a$x`
-const nameBefore = (s: string) => /(?<![\\$])(?:\\[\\$]|\$\$)*\$([A-Za-z_]\w*)$/.exec(s)?.[1]
+const nameBefore = (s: string) => /(?<![\\$])(?:\\[\\$]|\$(?:\$|(?=\\)))*\$([A-Za-z_]\w*)$/.exec(s)?.[1]
 // a text with each line that ends in a backslash joined with the next
 const joined = (s: string) => s.replace(/(?<!\\)((?:\\\\)*)\\\n/g, '$1')
 const word = (v: string) => !v.includes("'") ? `'${v}'` : !LIVE.test(v) ? `"${v}"` : `'${v.replaceAll("'", "'\\''")}'`

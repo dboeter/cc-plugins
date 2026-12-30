@@ -2,7 +2,7 @@
 // parser. It has to find every command that can run, also in a text it can't read to the end; one too many does no harm.
 
 // an escaped character or joined lines, a quoted text, blanks, what ends a command, redirects, or plain characters
-const PIECE = /\\[\s\S]|\$'(?:[^'\\]|\\[\s\S])*'|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|[ \t\r]+|[\n;&|()`]|[<>]+|(?:[^\s\\'"\n;&|()`<>$]|\$(?!['"]|\{[\s|]))+|[\s\S]/y
+const PIECE = /\\[\s\S]|\$'(?:[^'\\]|\\[\s\S])*'|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|[ \t\r]+|[\n;&|()`]|[<>]+|(?:[^\s\\'"\n;&|()`<>$]|\$(?!['"(]|\{[\s|]))+|[\s\S]/y
 // in double quotes, and in a heredoc a shell expands, where a `"` keeps its backslash
 const unslashed = (s: string) => s.replace(/\\(?:(["\\$`])|\n)/g, '$1')
 const ESCAPES: Record<string, string> = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' }
@@ -111,6 +111,19 @@ export const commandsIn = (text: string, depth = 0): string[][] => {
       inner(quoted.inner)
       i = quoted.to
       continue
+    }
+    // One without quotes is a part of its word, `$_` here as only the shell knows it, and `<(…)` is a word that names no file.
+    const isPart = /^(?:\$\(|`)/.test(text.slice(i, i + 2)), bare = depth < 3 && tries > 0 && (isPart || /^[<>]\(/.test(text.slice(i, i + 2)))
+    if (bare) {
+      SPAN.lastIndex = i
+      const m = text[i] === '`' ? SPAN.exec(text) : null, x = m ? { to: SPAN.lastIndex, inner: [unslashed(m[1]!)] } : text[i] === '`' ? undefined : within(text, i, own)
+      if (x) {
+        if (isPart) word = (word ?? '') + '$_'; else { endWord(); words.push('-') }
+        inner(x.inner)
+        i = x.to
+        continue
+      }
+      tries--
     }
     const doc = text[i] === '<' ? docAt(text, i, own) : undefined
     if (doc) { endWord(); docs.push(doc); i = doc.to; continue }
