@@ -40,5 +40,6 @@ export const outgoing = (b: any, f: Mask, known: Mask): any => {
   })
 }
 
-// Whether a request is signed over its body, as those to Amazon Bedrock are without an API key: one that is changed is refused.
+// Whether a request is signed over its body, as those to Amazon Bedrock and Claude Platform on AWS are without an API key: one
+// that is changed is refused.
 export const isSigned = (headers: Record<string, string> = {}) => Object.keys(headers).some(k => /^x-amz-(?:date|content-sha256)$/i.test(k))

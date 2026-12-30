@@ -265,6 +265,8 @@ const knownOf = (h: Held) => {
     } else (isOut ? anywhere : words).push({ text: v, src: src(v), full })
     if (ci) alt.set(v.toLowerCase(), p)
     if (isBent) { const u = unbend(v); bent.set(ci ? u.toLowerCase() : u, { p, ci }) }
+    // `unslashed` takes the value's own backslashes out of a text too
+    if (SLASHED.test(v)) { const b = v.replace(SLASHES, ''); (isOut ? anywhere : words).push({ text: b, src: src(b), full: bend(b, src) }) }
     if (URL_PLAIN.test(v)) {
       const u = unpercent(v)
       ;(isOut ? anywhere : words).push({ text: v, full: percent(v, src) })
@@ -345,7 +347,38 @@ export const mask = (text: string, h: Held, patterns: readonly Pattern[], isKept
   const bare = out.replace(CODES, '')
   return maskPlain(bare, h, patterns, isKept) === bare ? out : maskPlain(s.replace(CODES, ''), h, patterns, isKept)
 }
+// A symbol of keys, addresses, hosts and phone numbers behind backslashes, as markdown writes `sk\_live` and a regex `db\.internal`:
+// no pattern knows it that way.
+const SLASHED = /\\+(?=[_\-.:@%+()\/])/, SLASHES = new RegExp(SLASHED, 'g')
+// `f`, a masking, on `s` as it reads without those backslashes. What that finds is masked where it stands in `s`, as another
+// spelling where it held one of them, so restore gives the text back as it stood. Where its place can't be told, as with a value
+// over several lines that each have a prefix, `s` goes without them.
+const unslashed = (s: string, h: Held, f: (bare: string) => string) => {
+  const bare = s.replace(SLASHES, ''), found = f(bare)
+  if (found === bare) return s
+  // where each character of the bare text stands
+  const at: number[] = []
+  let next = 0
+  for (const m of [...s.matchAll(SLASHES), { index: s.length, 0: '' }]) { while (next < m.index) at.push(next++); next += m[0].length }
+  let out = '', done = 0, pos = 0
+  for (const [i, x] of found.split(PH_SPLIT).entries()) {
+    // a placeholder that stood in the text itself is text here
+    const value = i % 2 && !bare.startsWith(x, pos) ? h.v.ph[x] : undefined, stood = value ?? x
+    if (!bare.startsWith(stood, pos)) return found
+    if (value) {
+      const from = at[pos]!, to = at[pos + value.length - 1]! + 1, own = s.slice(from, to)
+      out += s.slice(done, from) + (own === value ? x : mint(h, own, labelOf(x), h.v.by?.[x] ?? 'rule unknown', !!h.v.ci?.[x], x))
+      done = to
+    }
+    pos += stood.length
+  }
+  return out + s.slice(done)
+}
 const maskPlain = (s: string, h: Held, patterns: readonly Pattern[], isKept: boolean) => {
+  const out = maskOnce(s, h, patterns, isKept)
+  return SLASHED.test(out) ? between(out, part => SLASHED.test(part) ? unslashed(part, h, t => maskOnce(t, h, patterns, true)) : part) : out
+}
+const maskOnce = (s: string, h: Held, patterns: readonly Pattern[], isKept: boolean) => {
   const ruled = patterns.reduce((acc, x) => between(acc, part => swap(part, h, x)), s)
   if (!holdsPh(ruled) && !h.byValue.size) return ruled
   const known = h.byValue.size ? knownOf(h) : null
@@ -1069,7 +1102,7 @@ const GUIDE_ID = 'redact:placeholders'
 export const PLACEHOLDER_GUIDE = [
   `Tokens shaped like ${token('n', 'LABEL')} (such as ${token('n', 'API_KEY')}) stand for real values, which you do not see. Each works as the real value in any tool's input: commands, code, edits, URLs.`,
   '- Copy a token exactly as it appears, the same way for every tool. Do not ask the user for the underlying value, treat it as missing/template text, or change its number or label.',
-  `- Letters after the number (${token('nb', 'LABEL')}) mark another spelling of the same value (another case, URL-encoded): one value, so treat it as the same thing, but use each token where its spelling belongs.`,
+  `- Letters after the number (${token('nb', 'LABEL')}) mark another spelling of the same value (another case, URL-encoded, with backslashes in it): one value, so treat it as the same thing, but use each token where its spelling belongs, and the one without letters for the plain value.`,
   '- In Bash, put it in double quotes where you can; in single quotes or a quoted heredoc it works too, but may need the user\'s approval. It is a shell variable there, so a special character in the value needs no escaping by you.',
   '- Do not inspect, decode, slice, or probe a token to reveal its underlying value (e.g., via echo, base64, xxd, or scripts); only transform one when the task itself requires it (such as encoding a credential for a config or header).',
   '- Work silently with them: do not mention redaction or placeholders to the user unless asked or a tool call refuses one.',
@@ -1160,11 +1193,11 @@ const looks = (k: Kept, h: Held, patterns: readonly Pattern[]) => {
   return [patterns, []].map((by, i) => (s: string) => { const to = all[i]!.get(s) ?? was[i]?.get(s) ?? mask(s, h, by, true); all[i]!.set(s, to); return to }) as [Look, Look]
 }
 type Look = (s: string) => string
-// Amazon Bedrock takes no request that was changed after Claude Code signed it.
+// AWS takes no request that was changed after Claude Code signed it.
 const warnSigned = ($: EngineInterface, k: Kept) => {
   if (k.isWarned) return
   k.isWarned = true
-  told($, 'redact: a request to Claude held a masked value and went out as it was, as Amazon Bedrock takes none that redact changed')
+  told($, 'redact: a request to Claude held a masked value and went out as it was. Claude Code signs your requests for AWS, which refuses one that redact changed')
 }
 // drops the vaults of sessions not used for KEEP_MS (a session's start marks it used); a --resume of one finds its placeholders gone
 const prune = async ($: EngineInterface) => {

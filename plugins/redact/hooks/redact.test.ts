@@ -161,6 +161,32 @@ test('a held value is masked however much of it is percent-encoded, in either ca
   expect(mask('100%sure-9x 100%25sure-9x', w, [])).toBe(`${ph('SECRET')} ${ph('SECRET', '1b')}`)
 })
 
+const TOK = 'tk_live.7Gd-Rs4Np8Wc1', tok = pat('tk_live\\.[\\w-]+', 'TOKEN')
+for (const [how, write] of Object.entries({ 'as markdown writes it': (v: string) => v.replaceAll('_', '\\_'), 'as a regex does': (v: string) => v.replace(/\W/g, '\\$&'), 'as JSON writes a regex': (v: string) => v.replace(/\W/g, '\\\\$&') }))
+  test(`a value with backslashes before its symbols, ${how}, is masked where it stands, and restore gives the text back`, () => {
+    const h = fresh(), text = `see a\\_b\\.c: ${write(TOK)}\\. ${TOK} end\\-`
+    mask(TOK, h, [tok])
+    const masked = mask(text, h, [])
+    expect(masked).toBe(`see a\\_b\\.c: ${ph('TOKEN', '1b')}\\. ${ph('TOKEN')} end\\-`)
+    expect([restore(masked, h), mask(masked, h, [])]).toEqual([text, masked])
+    // one that a rule finds in this spelling is known as itself after that
+    const ruled = fresh(), found = mask(`key ${write(TOK)}, next`, ruled, [tok])
+    expect([found, restore(found, ruled), restore(ph('TOKEN'), ruled)]).toEqual([`key ${ph('TOKEN', '1b')}, next`, `key ${write(TOK)}, next`, TOK])
+  })
+
+test('beside a value over several lines, one with backslashes is masked too, and all other backslashes stay', () => {
+  const h = fresh(), key = ['-----BEGIN PRIVATE' + ' KEY-----', 'MIIabcd1234efgh5678ijkl', '-----END PRIVATE' + ' KEY-----']
+  mask(key.join('\n'), h, [pat('-----BEGIN [\\s\\S]*?-----END [A-Z ]+-----', 'PEM')]); mask(TOK, h, [tok])
+  const text = [...key, 'match: /\\.ya?ml$/', `token: ${TOK.replace('_', '\\_')}`, 'see a\\_b'].map((l, i) => `${i + 1}\t${l}`).join('\n')
+  expect(mask(text, h, [])).toBe(`1\t${ph('PEM')}\n4\tmatch: /\\.ya?ml$/\n5\ttoken: ${ph('TOKEN', '2b')}\n6\tsee a\\_b`)
+})
+
+test('a text about placeholders in markdown stays as it is', () => {
+  const h = fresh()
+  mask(TOK, h, [tok])
+  for (const text of ['write ${REDACT\\_1:?TOKEN} there', 'write ${REDACT\\_9:?API\\_KEY} there']) expect(mask(text, h, [tok])).toBe(text)
+})
+
 test('a held value comes back as JSON or a shell escapes it, and masks as a variant, so restore writes each spelling back', () => {
   const v = 'a&b/c"d<e\'f+g=1$2`3é9'
   const h = fresh()

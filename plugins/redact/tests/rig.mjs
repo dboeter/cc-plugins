@@ -43,8 +43,8 @@ const framed = event => {
 
 // The Messages API: keeps each request and answers with the script's next step, counted by the turns the request holds, so
 // a retry gets the same answer. A resumed session starts counting at its own. `own` answers the requests Claude Code makes
-// for itself, such as one for a title, auto mode's check of a call or WebFetch's reading of a page. It is Amazon Bedrock too,
-// which refuses a request that was changed after it was signed.
+// for itself, such as one for a title, auto mode's check of a call or WebFetch's reading of a page. It is Amazon Bedrock and
+// Claude Platform on AWS too, which refuse a request that was changed after it was signed.
 const standIn = (steps, sub, answerOwn = () => 'ok') => new Promise(ready => {
   const requests = [], ids = new Map(), first = {}
   const server = http.createServer(async (req, res) => {
@@ -71,6 +71,8 @@ const standIn = (steps, sub, answerOwn = () => 'ok') => new Promise(ready => {
     const block = s.tool ? { type: 'tool_use', id, name: s.tool, input } : { type: 'text', text: s.text }
     const usage = { input_tokens: 1000, output_tokens: 20, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
     const stop = { stop_reason: s.tool ? 'tool_use' : 'end_turn', stop_sequence: null }
+    // auto mode's check, which finds nothing wrong
+    if (b.safeguards) stop.safeguard_results = [{ type: 'dangerous_tool_use', status: { type: 'available', tool_uses: s.tool ? { [id]: { type: 'evaluated', outcome: 'not_flagged' } } : {} } }]
     const message = { id: `msg_${requests.length}`, type: 'message', role: 'assistant', model: b.model ?? model, content: [], stop_reason: null, stop_sequence: null, usage }
     if (!b.stream && how !== 'invoke-with-response-stream') return json({ ...message, content: [block], ...stop })
     res.writeHead(200, { 'content-type': model ? 'application/vnd.amazon.eventstream' : 'text/event-stream' })
@@ -124,7 +126,7 @@ export function world(files = {}, home = {}) {
   if (typeof home.home !== 'string') put(own, home)
   // nothing of the person's own environment but the PATH
   const envOf = (url, more) => ({
-    PATH: process.env.PATH, HOME: own, LANG: 'C.UTF-8', SHELL: '/bin/bash', TERM: 'xterm-256color', CLAUDE_CODE_TMPDIR: tmp, ANTHROPIC_BASE_URL: url, ANTHROPIC_API_KEY: LOGIN, ANTHROPIC_BEDROCK_BASE_URL: url, AWS_ENDPOINT_URL: url,
+    PATH: process.env.PATH, HOME: own, LANG: 'C.UTF-8', SHELL: '/bin/bash', TERM: 'xterm-256color', CLAUDE_CODE_TMPDIR: tmp, ANTHROPIC_BASE_URL: url, ANTHROPIC_API_KEY: LOGIN, ANTHROPIC_BEDROCK_BASE_URL: url, ANTHROPIC_AWS_BASE_URL: url, AWS_ENDPOINT_URL: url,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: '1', ...more,
   })
   const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: proj, env: envOf('', {}), stdio: 'pipe' })

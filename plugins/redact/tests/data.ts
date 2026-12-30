@@ -10,6 +10,7 @@ const QUOTED = 'Pa$$w0rd`x`"q7'
 const QUEUE_URL = 'amqp://app:Kd3%40Vn8Zb5@mq.internal:5672/'
 const PERCENT = 'Rf6/Ty3Gh8Bn1%'
 const PHRASE = 'my long secret 9x'
+const TOKEN = 'tk_live.7Gd-Rs4Np8Wc1'
 
 export const ENV = `DB_PASSWORD=${PW}
 DATABASE_URL=${DB_URL}
@@ -19,6 +20,7 @@ APP_KEY=base64:${SLASHED}
 QUEUE_URL=${QUEUE_URL}
 PERCENT_PASSWORD='${PERCENT}'
 PHRASE_PASSWORD='${PHRASE}'
+API_TOKEN=${TOKEN}
 `
 
 // `raw` must not reach Claude. Where it still does, `gap` names what describes that: a Roadbook ticket or a file here.
@@ -52,6 +54,8 @@ export const SHAPES: Shape[] = [
   { name: 'with a % at its end, in the URL of a database', raw: 'Ty3Gh8Bn1', text: `connecting to postgres://app:${encodeURIComponent(PERCENT)}@db.internal:5432/app` },
   { name: 'with blanks, in a form within a URL', raw: 'secret%2B9x', text: `GET /sso?next=${encodeURIComponent(`/login?password=${PHRASE.replaceAll(' ', '+')}`)}` },
   { name: 'as a private key in JSON that PHP writes', raw: BODY[1]!, text: JSON.stringify({ key: PEM.join('\n') + '\n' }).replaceAll('/', '\\/') },
+  { name: 'with _ as \\_, as markdown writes it', raw: 'Rs4Np8Wc1', text: `| token | ${TOKEN.replaceAll('_', '\\_')} | see db\\_docs |` },
+  { name: 'with its symbols behind backslashes, as in a regex', raw: 'Rs4Np8Wc1', text: `grep -E '^token=${TOKEN.replace(/\W/g, '\\$&')}$' a\\.log` },
   { name: 'as the password of its URL alone', raw: URL_PW, text: `FATAL: password authentication failed, tried "${URL_PW}"` },
   { name: 'in the URL without its query', raw: URL_PW, text: `connecting to ${DB_URL.split('?')[0]}` },
   // app:PW in base64

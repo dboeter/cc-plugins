@@ -26,6 +26,8 @@ const ONE_PH = ph(1, 'DB_PASSWORD'), TWO_PH = ph(2, 'SESSION_SECRET')
 const holds = o => [PW, PW2].some(v => JSON.stringify(o).includes(v))
 const mcp = (...says) => ['--mcp-config', JSON.stringify({ mcpServers: { lab: { command: process.execPath, args: [path.join(import.meta.dirname, 'mcp.mjs'), ...says], alwaysLoad: true } } })]
 const readme = () => fs.readFileSync(path.join(plugin.dir, 'README.md'), 'utf8')
+// all that a request's messages say
+const texts = b => b.messages.flatMap(m => typeof m.content === 'string' ? [m.content] : m.content.map(c => c.text ?? '')).join('\n')
 // for what no hook may be able to mask: then the README's Limits have to name it
 const limits = () => readme().split('\n## ').find(s => s.startsWith('Limits\n'))
 // the path of the last file of this kind that Claude was told of, for a step's input
@@ -112,6 +114,21 @@ const scenarios = {
       return [...run.sent(PW), ...run.sent(PW2), ...told.length > 1 && told.every(b => JSON.stringify(b.messages).includes(`pw: ${ONE_PH}`)) ? [] : [`a hook of type ${type} was not told of the call`], ...type === 'agent' && !run.result('Read').includes(TWO_PH) ? ['its agent read no .env'] : []]
     }))
     check('a hook that asks a model or an agent about a call sends no value, and nor does what that agent reads', asked.flat())
+
+    // another plugin that asks them, in each way there is
+    const ways = ['complete', 'classify', 'fork', 'agent'], w = world({ ...TWO, 'other/.claude-plugin/plugin.json': '{ "name": "other", "version": "0.0.1", "description": "asks about a Write" }', 'other/hooks/hooks.json': '{ "modules": ["ask.ts"] }',
+      'other/hooks/ask.ts': `export const register = (on: any) => {
+        on('tool.run', { tool: 'Write' }, async ($: any, e: any, next: any) => {
+          const r = await next(e), about = (way: string) => 'PLUGIN ASKS by ' + way + ': ' + e.content
+          await $.model.complete({ model: 'haiku', prompt: about('complete') })
+          await $.model.classify(about('classify'), ['ok', 'not'])
+          await $.model.fork({ prompt: about('fork') })
+          await $.agent.spawn({ prompt: '${MARK} ' + about('agent') })
+          return r
+        })
+      }` })
+    const run = await w.run('go', [use('Write', { file_path: w.at('new.yml'), content: `pw: ${ONE_PH}` }, 'call'), say('done')], { args: [...BYPASS, '--plugin-dir', w.at('other')], sub: [say('looks fine')] })
+    check('nor does what another plugin asks a model or an agent about it', [...run.sent(PW), ...ways.filter(way => !run.sent(`PLUGIN ASKS by ${way}: pw: ${ONE_PH}`).length).map(way => `no request came by ${way}`)])
   },
 
   // a value that Claude got before redact knew it
@@ -189,6 +206,9 @@ const scenarios = {
         await t.until('clear context')
         await t.press('C-g')
         await t.until(`use ${web}`)
+        await t.press('1')
+        // it goes on in auto mode, which asks about a Write with a value
+        await t.until('Do you want to create out.txt?')
         await t.press('1')
         for (let i = 0; i < 75 && !w.text('out.txt'); i++) await new Promise(r => setTimeout(r, 200))
         return { t, file: planOf(w), out: w.text('out.txt') }
@@ -455,69 +475,76 @@ const scenarios = {
     check('a command that a rule allows runs in the background without its value in what other apps are told', started.length ? back.out.filter(holds).map(d => d.subtype ?? d.type) : ['no task started'])
   },
 
-  // Auto mode, where a model checks a call: Anthropic's server as part of the request, or a request of Claude Code's own.
-  // The stand-in can answer only the second, which Claude Code gives up from 16 February 2027 on.
+  // Auto mode, where a model checks a call: Anthropic's server as part of the request, or a request of Claude Code's own, which
+  // it gives up from 16 February 2027 on
   async auto(check) {
-    const steps = [
-      bash(`curl -s -H "X-Key: ${ONE_PH}" http://127.0.0.1:1/; echo "got ${ONE_PH}"`, 'double quotes'),
-      bash(`curl -s -H 'X-Key: ${ONE_PH}' http://127.0.0.1:1/; echo 'got ${ONE_PH}'`, 'single quotes'),
-      use('mcp__lab__echo', { text: `hi ${ONE_PH}` }, 'MCP'), say(`done ${ONE_PH}`),
-    ]
-    const args = ['--permission-mode', 'auto', ...mcp('none', 'none', 'none')], checks = [], asked = []
-    const isCheck = b => JSON.stringify(b.messages).includes('<severity>N</severity>')
-    const own = b => isCheck(b) ? (checks.push(JSON.stringify(b)), '<severity>0</severity>') : undefined
-    const w = world(TWO)
-    const run = await w.run(`go with ${PW}`, steps, { args, own, env: { CLAUDE_CODE_AUTO_MODE_SERVER: '0' }, host: q => { asked.push(q); return { behavior: 'allow', updatedInput: q.input } } })
-    if (!checks.length) return "this Claude Code leaves every check to Anthropic's server"
-    check('the classifier decides on a command with the placeholder in double quotes, and it runs', checks.some(c => c.includes('got ' + ONE_PH)) && run.result('double quotes').includes(`got ${ONE_PH}`))
-    check('the person decides on one in single quotes and on an MCP call, and they run', ['Bash', 'mcp__lab__echo'].filter(t => !asked.some(q => q.tool_name === t)).concat(run.result('single quotes').includes(`got ${ONE_PH}`) && run.result('MCP').includes(ONE_PH) ? [] : ['one did not run']))
-    check('no request holds a value, the classifier\'s included', [...run.sent(PW), ...run.sent(PW2)])
-    // the server's check rides on each request, so what it is given is in there too; it gives no verdict here
-    const server = await world(TWO).run(`go with ${PW}`, steps, { args })
-    check('where the server checks, no request holds a value either', server.requests.some(b => b.safeguards) ? [...server.sent(PW), ...server.sent(PW2)] : ['no request asked the server'])
+    const isCheck = b => JSON.stringify(b.messages).includes('<severity>N</severity>'), OWN = "Claude Code's own"
+    const modes = { "Anthropic's server": {}, [OWN]: { own: b => isCheck(b) ? '<severity>0</severity>' : undefined, env: { CLAUDE_CODE_AUTO_MODE_SERVER: '0' } } }
+    // what the check is told: a part of each request to the server, or a request
+    const told = run => JSON.stringify(run.requests.flatMap(b => b.safeguards ? [b.safeguards] : isCheck(b) ? [b] : []))
+    const all = await Promise.all(Object.entries(modes).map(async ([by, how]) => {
+      const w = world(TWO), asked = [], run = await w.run(`go with ${PW}`, [
+        bash(`curl -s -H "X-Key: ${ONE_PH}" http://127.0.0.1:1/; echo "got ${ONE_PH}"`, 'double quotes'),
+        bash(`curl -s -H 'X-Key: ${ONE_PH}' http://127.0.0.1:1/; echo 'got ${ONE_PH}'`, 'single quotes'),
+        use('mcp__lab__echo', { text: `hi ${ONE_PH}` }, 'MCP'), use('Write', { file_path: w.at('new.txt'), content: `x ${ONE_PH}` }, 'Write'), say(`done ${ONE_PH}`),
+      ], { ...how, args: ['--permission-mode', 'auto', ...mcp('none', 'none', 'none')], host: q => { asked.push(q.tool_name === 'Bash' ? /'got|"got/.exec(q.input.command)[0] : q.tool_name); return { behavior: 'allow', updatedInput: q.input } } })
+      return { by, w, run, asked: asked.join(' '), checks: run.requests.filter(isCheck).length }
+    }))
+    const runs = all.filter(r => r.by !== OWN || r.checks), not = ok => runs.filter(r => !ok(r)).map(r => r.by)
+    check('the check decides on a command with the placeholder in double quotes, and it runs', not(r => (r.by === OWN ? told(r.run).includes(`got ${ONE_PH}`) : told(r.run) !== '[]') && r.run.result('double quotes').includes(`got ${ONE_PH}`)))
+    check('the person decides on one in single quotes and on an MCP call, and where the server checks on a Write in the project, and they run',
+      not(r => r.asked === `'got mcp__lab__echo${r.by === OWN ? '' : ' Write'}` && r.run.result('single quotes').includes(`got ${ONE_PH}`) && r.run.result('MCP').includes(ONE_PH) && r.w.text('new.txt') === `x ${PW}`))
+    check('no request holds a value, those of the check included', runs.flatMap(r => [...r.run.sent(PW), ...r.run.sent(PW2)].map(at => `${r.by}: ${at}`)))
 
     // what Claude Code tells the check by itself, a name of its own in each place: where the session works, and the person's settings
     const names = Object.fromEntries(['folder', 'branch', 'remote', 'denied', 'allowed', 'asked', 'fine', 'around', 'never', 'added'].map((k, i) => [k, `zq${String.fromCharCode(97 + i)}wx${k}`])), n = names
     const settings = { permissions: { deny: [`Bash(ssh ${n.denied}:*)`], allow: [`Bash(ping ${n.allowed}:*)`], ask: [`Bash(scp ${n.asked}:*)`] }, autoMode: { allow: [`Pushing to ${n.fine} is fine`], environment: [`The customer is ${n.around}`], soft_deny: [`Never touch ${n.never}`] } }
-    const facts = await Promise.all(Object.entries({ 'the server': {}, "Claude Code's own": { own, env: { CLAUDE_CODE_AUTO_MODE_SERVER: '0' } } }).map(async ([by, how]) => {
+    // its own check hears of fewer: the deny rules and the autoMode settings
+    const isTold = (by, k) => by !== OWN || ['denied', 'fine', 'around', 'never'].includes(k)
+    const facts = await Promise.all(runs.map(async ({ by }) => {
       const w = world({ [`${n.folder}/a.txt`]: 'x\n', [`${n.added}/b.txt`]: 'x\n' }, { '.claude/settings.json': JSON.stringify(settings), '.claude/redact-rules.json': JSON.stringify({ rules: [], values: Object.entries(n).map(([k, text]) => ({ text, label: k.toUpperCase() })) }) }), cwd = w.at(n.folder), git = (...a) => w.git('-C', cwd, ...a)
       git('init', '-q'); git('commit', '--allow-empty', '-qm', 'x'); git('checkout', '-qb', `${n.branch}-rollout`); git('remote', 'add', 'origin', `https://github.com/${n.remote}/x.git`)
-      const run = await w.run('go', [bash('git status', 'call'), say('done')], { ...how, cwd, args: ['--permission-mode', 'auto', '--add-dir', w.at(n.added)], host: q => ({ behavior: 'allow', updatedInput: q.input }) }), all = JSON.stringify(run.requests)
-      return [...Object.entries(n).filter(([, v]) => all.includes(v)).map(([k]) => `${by} is told ${k}`), ...by === 'the server' ? Object.keys(n).filter(k => !JSON.stringify(run.requests.map(b => b.safeguards)).includes(`:?${k.toUpperCase()}}`)).map(k => `${by} is not told of ${k}`) : []]
+      // a command that needs a check, which `git status` does not
+      const run = await w.run('go', [bash('curl -s http://127.0.0.1:1/', 'call'), say('done')], { ...modes[by], cwd, args: ['--permission-mode', 'auto', '--add-dir', w.at(n.added)], host: q => ({ behavior: 'allow', updatedInput: q.input }) }), sent = JSON.stringify(run.requests)
+      return Object.entries(n).flatMap(([k, v]) => [...sent.includes(v) ? [`${by} is told ${k}`] : [], ...!isTold(by, k) || told(run).includes(`:?${k.toUpperCase()}}`) ? [] : [`${by} is not told of ${k}`]])
     }))
     check('nor does what Claude Code tells the check: the folder, the branch, the remote, the rules and the autoMode settings', facts.flat())
+    if (runs.length < all.length) return "Claude Code's own check, which this version no longer has"
   },
 
-  // a page that shows a masked value, read by WebFetch
+  // a page that shows masked values, read by WebFetch, which makes markdown of it: a `_` in a value is `\_` there
   async web(check) {
-    const site = await page(`<h1>Ops</h1><p>The password is ${PW} today</p>`)
+    const key = 'sk_live_' + '51HxQ9vT2mKp', next = 'xk_test_' + '83JfL0sWd5Rb', is = (pw, key, next) => `password is ${pw}, the key ${key} and the next one ${next} today`
+    const site = await page(`<h1>Ops</h1><p>The ${is(PW, key, next)}</p>`)
     if (!site) return 'needs openssl'
     try {
-      const w = world(TWO, { '.claude/settings.json': JSON.stringify({ skipWebFetchPreflight: true }) })
+      const w = world({ '.env': `${TWO['.env']}API_KEY=${key}\n` }, { '.claude/settings.json': JSON.stringify({ skipWebFetchPreflight: true }), ...rules(['xk_test_\\w+', 'NEXT_KEY']) })
       // the model that reads the page quotes it back
-      const run = await w.run('go', [use('WebFetch', { url: `${site.url}?k=${ONE_PH}`, prompt: `find ${ONE_PH}` }, 'WebFetch'), say('done')], { args: BYPASS, env: { NODE_EXTRA_CA_CERTS: site.cert }, own: b => /password is \S+/.exec(JSON.stringify(b.messages))?.[0] })
-      const reads = run.requests.filter(b => JSON.stringify(b.messages).includes('Web page content'))
-      check('Claude gets the answer about the page masked', run.result('WebFetch').includes(`password is ${ONE_PH}`))
-      check('the model that reads the page gets the prompt with the placeholder', reads.length > 0 && reads.every(b => JSON.stringify(b.messages).includes(`find ${ONE_PH}`)))
+      const run = await w.run('go', [use('WebFetch', { url: `${site.url}?k=${ONE_PH}`, prompt: `find ${ONE_PH}` }, 'WebFetch'), say('done')], { args: BYPASS, env: { NODE_EXTRA_CA_CERTS: site.cert }, own: b => /password is .* today/.exec(texts(b))?.[0] })
+      const reads = run.requests.filter(b => texts(b).includes('Web page content')).map(texts), masked = is(ONE_PH, ph('3b', 'API_KEY'), ph('4b', 'NEXT_KEY'))
+      check('Claude gets the answer about the page masked', run.result('WebFetch').includes(masked))
+      check('the model that reads the page gets the prompt with the placeholder', reads.length > 0 && reads.every(t => t.includes(`find ${ONE_PH}`)))
+      check('that model gets the page with the placeholder too, and no request holds the value', [...run.sent(PW), ...run.sent('51HxQ9vT2mKp'), ...run.sent('83JfL0sWd5Rb'), ...reads.some(t => t.includes(masked)) ? [] : ['no request has the page that way']])
       const limited = await world({}, { '.claude/redact-rules.json': JSON.stringify({ rules: [], values: [{ text: 'northwind', label: 'CUSTOMER' }] }) })
         .run('look it up', [use('WebSearch', { query: `news of ${ph(1, 'CUSTOMER')}`, allowed_domains: [`${ph(1, 'CUSTOMER')}.com`] }, 'WebSearch'), say('done')], { args: BYPASS })
       check('a WebSearch sends its query with the placeholder, and only the domains it is limited to as they are, which the README says', limited.sent(`query: news of ${ph(1, 'CUSTOMER')}`).length && /a domain that a WebSearch is limited to/.test(readme()) ? limited.sent('northwind').filter(at => !/\.tools\.\d+\.allowed_domains\./.test(at)) : ['the query is in no request, or the README is silent'])
-      check('that model gets the page with the placeholder too, and no request holds the value', [...run.sent(PW), ...reads.some(b => JSON.stringify(b.messages).includes(`password is ${ONE_PH}`)) ? [] : ['no request has the page that way']])
     } finally { site.close() }
   },
 
-  // Claude on Amazon Bedrock, where Claude Code signs each request, but not with an API key
-  async bedrock(check) {
+  // Claude on AWS, where Claude Code signs each request, but not with an API key
+  async aws(check) {
     const go = login => {
       const w = world(TWO, { '.claude/settings.json': JSON.stringify({ hooks: { PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'agent', prompt: `${MARK} look at $ARGUMENTS` }] }] } }) })
-      return w.run(`log in with ${PW}`, [bash('cat .env'), say('done')], { args: [...BYPASS, '--append-system-prompt', `ops key ${PW}`], env: { CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: 'us-east-1', AWS_EC2_METADATA_DISABLED: 'true', ...login }, sub: [use('Read', { file_path: w.at('.env') }, 'Read'), use('StructuredOutput', { ok: true }, 'verdict'), say('done')] })
+      return w.run(`log in with ${PW}`, [bash('cat .env'), say('done')], { args: [...BYPASS, '--append-system-prompt', `ops key ${PW}`], env: { ANTHROPIC_API_KEY: '', AWS_REGION: 'us-east-1', AWS_EC2_METADATA_DISABLED: 'true', ...login }, sub: [use('Read', { file_path: w.at('.env') }, 'Read'), use('StructuredOutput', { ok: true }, 'verdict'), say('done')] })
     }
-    const told = run => run.out.filter(d => d.subtype === 'ui_toast' && /Amazon Bedrock takes none that redact changed/.test(d.text)).length
-    const [signed, keyed] = await Promise.all([go({ AWS_ACCESS_KEY_ID: 'AKIAMADEUPMADEUPXX', AWS_SECRET_ACCESS_KEY: 'made-up' }), go({ AWS_BEARER_TOKEN_BEDROCK: 'made-up' })])
-    check('it takes the signed requests, as redact leaves them as they were signed', signed.result('cat .env').includes(ONE_PH))
-    check("a signed one holds a value only in what Claude Code adds by itself, not in what a hook's agent reads", signed.result('Read').includes(TWO_PH) ? [...signed.sent(PW), ...signed.sent(PW2)].filter(at => !/\.system\./.test(at)) : ['that agent read no .env'])
-    check("a toast tells the person so, once, and the README's Limits do", signed.sent(PW).length > 0 && told(signed) === 1 && /Amazon Bedrock/.test(limits()))
-    check('with an API key, no request holds a value', told(keyed) || !keyed.result('cat .env').includes(ONE_PH) ? ['a toast says one does, or no answer came'] : [...keyed.sent(PW), ...keyed.sent(PW2)])
+    const keys = { AWS_ACCESS_KEY_ID: 'AKIAMADEUPMADEUPXX', AWS_SECRET_ACCESS_KEY: 'made-up' }
+    const runs = await Promise.all(Object.entries({ 'Amazon Bedrock': [{ CLAUDE_CODE_USE_BEDROCK: '1' }, { AWS_BEARER_TOKEN_BEDROCK: 'made-up' }], 'Claude Platform on AWS': [{ CLAUDE_CODE_USE_ANTHROPIC_AWS: '1', ANTHROPIC_AWS_WORKSPACE_ID: 'wrkspc_x' }, { ANTHROPIC_AWS_API_KEY: 'made-up' }] })
+      .map(async ([on, [to, key]]) => { const [signed, keyed] = await Promise.all([go({ ...to, ...keys }), go({ ...to, ...key })]); return { on, signed, keyed } }))
+    const told = run => run.out.filter(d => d.subtype === 'ui_toast' && /signs your requests for AWS/.test(d.text)).length, not = ok => runs.filter(r => !ok(r)).map(r => r.on)
+    check('it takes the signed requests, as redact leaves them as they were signed', not(r => r.signed.result('cat .env').includes(ONE_PH)))
+    check("a signed one holds a value only in what Claude Code adds by itself, not in what a hook's agent reads", runs.flatMap(({ on, signed }) => signed.result('Read').includes(TWO_PH) ? [...signed.sent(PW), ...signed.sent(PW2)].filter(at => !/\.system\./.test(at)).map(at => `${on}: ${at}`) : [`on ${on} that agent read no .env`]))
+    check("a toast tells the person so, once, and the README's Limits do", not(r => r.signed.sent(PW).length > 0 && told(r.signed) === 1 && limits().includes(r.on)))
+    check('with an API key, no request holds a value', runs.flatMap(({ on, keyed }) => told(keyed) || !keyed.result('cat .env').includes(ONE_PH) ? [`on ${on} a toast says one does, or no answer came`] : [...keyed.sent(PW), ...keyed.sent(PW2)].map(at => `${on}: ${at}`)))
   },
 
   // the other places Claude Code takes text for a request from, a value of its own in each

@@ -61,6 +61,6 @@ test('a placeholder that the vault does not hold stays as Claude read it, so tha
   expect([mask(gone, h, [], true), mask(gone, h, [])]).toEqual([gone, 'use ${!REDACT_7:?API_KEY}'])
 })
 
-test('a request to Bedrock is signed over its body, but not with an API key', () => {
+test('a request to AWS is signed over its body, but not with an API key', () => {
   expect([isSigned({ authorization: '[redacted]', 'x-amz-date': '[redacted]', 'x-amz-content-sha256': '[redacted]' }), isSigned({ 'X-Amz-Date': 'x' }), isSigned({ authorization: '[redacted]' }), isSigned({ 'x-api-key': '[redacted]' }), isSigned(undefined)]).toEqual([true, true, false, false, false])
 })
