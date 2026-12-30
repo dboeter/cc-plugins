@@ -148,7 +148,6 @@ const scenarios = {
         await t.press('C-g')
         await t.until(`use ${web}`)
         await t.press('1')
-        await t.until('may have sent')
         await t.until('all done now')
         return { t, file: planOf(w) }
       } finally { t.close() }
@@ -177,7 +176,7 @@ const scenarios = {
     const [e, c] = await Promise.all([edited(), cleared()])
     check('a value typed into the plan from the dialog that asks to approve it goes out in no request of the session', e.t.sent('do it').length > 2 ? inTurn(e.t) : ['the plan is in no request'])
     check('nor, with "clear context", in one of the session that carries it out', c.t.sent('Implement the following plan').length ? inTurn(c.t) : ['no session began with the plan'])
-    check("the request that names the session holds it, and the README's Limits say so", !naming(e.t) && !naming(c.t) || /ctrl\+g/.test(limits()))
+    check('nor does the request by which Claude Code names the session', naming(e.t) + naming(c.t) ? ['it holds the value'] : [e.t, c.t].some(t => t.requests.some(b => !b.tools?.length && JSON.stringify(b).includes(':?WEB_SECRET}'))) ? [] : ['no such request had the plan'])
     check('the file holds its placeholder after that', [e.file, c.file].filter(x => x.includes(web) || !x.includes(':?WEB_SECRET}')))
     check('a plan accepted with "clear context" gives the new session its values', c.out === `${ruled} ${mine}` ? [...c.t.sent(ruled), ...c.t.sent(mine)] : [`${c.out}`])
   },
@@ -455,6 +454,17 @@ const scenarios = {
     // the server's check rides on each request, so what it is given is in there too; it gives no verdict here
     const server = await world(TWO).run(`go with ${PW}`, steps, { args })
     check('where the server checks, no request holds a value either', server.requests.some(b => b.safeguards) ? [...server.sent(PW), ...server.sent(PW2)] : ['no request asked the server'])
+
+    // what Claude Code tells the check by itself, a name of its own in each place: where the session works, and the person's settings
+    const names = Object.fromEntries(['folder', 'branch', 'remote', 'denied', 'allowed', 'asked', 'fine', 'around', 'never', 'added'].map((k, i) => [k, `zq${String.fromCharCode(97 + i)}wx${k}`])), n = names
+    const settings = { permissions: { deny: [`Bash(ssh ${n.denied}:*)`], allow: [`Bash(ping ${n.allowed}:*)`], ask: [`Bash(scp ${n.asked}:*)`] }, autoMode: { allow: [`Pushing to ${n.fine} is fine`], environment: [`The customer is ${n.around}`], soft_deny: [`Never touch ${n.never}`] } }
+    const facts = await Promise.all(Object.entries({ 'the server': {}, "Claude Code's own": { own, env: { CLAUDE_CODE_AUTO_MODE_SERVER: '0' } } }).map(async ([by, how]) => {
+      const w = world({ [`${n.folder}/a.txt`]: 'x\n', [`${n.added}/b.txt`]: 'x\n' }, { '.claude/settings.json': JSON.stringify(settings), '.claude/redact-rules.json': JSON.stringify({ rules: [], values: Object.entries(n).map(([k, text]) => ({ text, label: k.toUpperCase() })) }) }), cwd = w.at(n.folder), git = (...a) => w.git('-C', cwd, ...a)
+      git('init', '-q'); git('commit', '--allow-empty', '-qm', 'x'); git('checkout', '-qb', `${n.branch}-rollout`); git('remote', 'add', 'origin', `https://github.com/${n.remote}/x.git`)
+      const run = await w.run('go', [bash('git status', 'call'), say('done')], { ...how, cwd, args: ['--permission-mode', 'auto', '--add-dir', w.at(n.added)], host: q => ({ behavior: 'allow', updatedInput: q.input }) }), all = JSON.stringify(run.requests)
+      return [...Object.entries(n).filter(([, v]) => all.includes(v)).map(([k]) => `${by} is told ${k}`), ...by === 'the server' ? Object.keys(n).filter(k => !JSON.stringify(run.requests.map(b => b.safeguards)).includes(`:?${k.toUpperCase()}}`)).map(k => `${by} is not told of ${k}`) : []]
+    }))
+    check('nor does what Claude Code tells the check: the folder, the branch, the remote, the rules and the autoMode settings', facts.flat())
   },
 
   // a page that shows a masked value, read by WebFetch
@@ -468,13 +478,24 @@ const scenarios = {
       const reads = run.requests.filter(b => JSON.stringify(b.messages).includes('Web page content'))
       check('Claude gets the answer about the page masked', run.result('WebFetch').includes(`password is ${ONE_PH}`))
       check('the model that reads the page gets the prompt with the placeholder', reads.length > 0 && reads.every(b => JSON.stringify(b.messages).includes(`find ${ONE_PH}`)))
-      check("that model gets no value, or the README's Limits say the page goes to it as it is", !run.sent(PW).length || /WebFetch/.test(limits()))
+      check('that model gets the page with the placeholder too, and no request holds the value', [...run.sent(PW), ...reads.some(b => JSON.stringify(b.messages).includes(`password is ${ONE_PH}`)) ? [] : ['no request has the page that way']])
     } finally { site.close() }
+  },
+
+  // Claude on Amazon Bedrock, where Claude Code signs each request, but not with an API key
+  async bedrock(check) {
+    const go = login => world(TWO).run(`log in with ${PW}`, [bash('cat .env'), say('done')], { args: [...BYPASS, '--append-system-prompt', `ops key ${PW}`], env: { CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: 'us-east-1', AWS_EC2_METADATA_DISABLED: 'true', ...login } })
+    const told = run => run.out.filter(d => d.subtype === 'ui_toast' && /as Bedrock lets redact change none/.test(d.text)).length
+    const [signed, keyed] = await Promise.all([go({ AWS_ACCESS_KEY_ID: 'AKIAMADEUPMADEUPXX', AWS_SECRET_ACCESS_KEY: 'made-up' }), go({ AWS_BEARER_TOKEN_BEDROCK: 'made-up' })])
+    check('it takes the signed requests, as redact leaves them as they were signed', signed.result('cat .env').includes(ONE_PH))
+    check('a signed one holds a value only in what Claude Code adds by itself', [...signed.sent(PW), ...signed.sent(PW2)].filter(at => !/\.system\./.test(at)))
+    check("a toast tells the person so, once, and the README's Limits do", signed.sent(PW).length > 0 && told(signed) === 1 && /Amazon Bedrock/.test(limits()))
+    check('with an API key, no request holds a value', told(keyed) || !keyed.result('cat .env').includes(ONE_PH) ? ['a toast says one does, or no answer came'] : [...keyed.sent(PW), ...keyed.sent(PW2)])
   },
 
   // the other places Claude Code takes text for a request from, a value of its own in each
   async prompt(check) {
-    const v = Object.fromEntries(['CLAUDE.md', 'a skill', 'git log', "an MCP server's instructions", "an MCP tool's description", "an MCP tool's schema", 'an @file', 'an Edit', 'a PostToolUse hook', '--append-system-prompt', "an agent's prompt"]
+    const v = Object.fromEntries(['CLAUDE.md', 'a skill', 'git log', "an MCP server's instructions", "an MCP tool's description", "an MCP tool's schema", 'an @file', 'an Edit', 'a PostToolUse hook', '--append-system-prompt', "an agent's prompt", '--json-schema']
       .map((name, i) => [name, { key: `V_${i + 1}`, value: String.fromCharCode(65 + i, 97 + i) + i % 10 + 'Zx9Qw3Lm7Kp2V' }]))
     const of = name => v[name].value, edit = ph(8, 'V_8')
     const w = world({
@@ -492,13 +513,14 @@ const scenarios = {
       bash('true'), use('Agent', { description: 'h', prompt: 'go', subagent_type: 'helper' }, 'Agent'), say('done'),
     ], {
       sub: [say('sub done')], env: { ENABLE_TOOL_SEARCH: 'false' },
-      args: [...BYPASS, ...mcp(of("an MCP server's instructions"), of("an MCP tool's description"), of("an MCP tool's schema")), '--append-system-prompt', `ops key ${of('--append-system-prompt')}`],
+      args: [...BYPASS, ...mcp(of("an MCP server's instructions"), of("an MCP tool's description"), of("an MCP tool's schema")), '--append-system-prompt', `ops key ${of('--append-system-prompt')}`, '--json-schema', JSON.stringify({ type: 'object', properties: { a: { type: 'string', description: `not ${of('--json-schema')}` } } })],
     })
-    const open = { "an MCP tool's schema": /schema/i, '--append-system-prompt': /--append-system-prompt/, "an agent's prompt": /custom agent|agents?['’]s? prompt/i }
     const reached = name => run.sent(of(name)).length || run.sent(`:?${v[name].key}}`).length
     check('Claude Code put all of them in a request', Object.keys(v).filter(n => !reached(n)))
-    check('a value is masked in each', Object.keys(v).filter(n => !open[n] && run.sent(of(n)).length))
-    for (const [n, named] of Object.entries(open)) check(`a value is masked in ${n}, or the README's Limits name it`, !run.sent(of(n)).length || named.test(limits()))
+    check('a value is masked in each', Object.keys(v).filter(n => run.sent(of(n)).length))
+    // the API takes a tool's name as it is
+    const named = await world({}, { '.claude/redact-rules.json': JSON.stringify({ rules: [], values: [{ text: 'northwind', label: 'CUSTOMER' }] }) }).run('go', [say('done')], { env: { ENABLE_TOOL_SEARCH: 'false' }, args: ['--mcp-config', JSON.stringify({ mcpServers: { northwind: { command: process.execPath, args: [path.join(import.meta.dirname, 'mcp.mjs'), 'none', 'none', 'none'], alwaysLoad: true } } })] })
+    check("the name of an MCP server is the one place left, and the README's Limits name it", [...new Set(named.sent('northwind').map(at => at.replace(/\d+/g, 'N')))].filter(at => at !== 'request N.tools.N.name').concat(/name of an MCP server/.test(limits()) ? [] : ['the README is silent']))
   },
 
   // a SessionStart hook that prints an env value, which redact reads the env file for at that very moment, and what the hooks

@@ -4,6 +4,7 @@ import { COMPOSE, ENV_FILE, TEMPLATE, composeEnvFiles, envValues, isEnvSecret, p
 import { THEIRS, finder, holdsEntry, spellings, withhold, type Finder, type Judge } from './others'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, STAMPED, baseOf, holdsPh, labelOf, numberOf, stampOf, token } from './placeholder'
 import { canMiss } from './repeats'
+import { isSigned, outgoing } from './request'
 import { ALNUM, EXAMPLES, standsOut, strong, type Rule } from './rules'
 import { giveBack, lend, type Vars } from './shell'
 
@@ -11,9 +12,10 @@ import { giveBack, lend, type Vars } from './shell'
 // before it leaves the machine: the prompt and a command's arguments, the first request's
 // context blocks and system prompt, the reminders and mentioned files the engine injects, a
 // skill's text, every row a conversation keeps (tool results, a subagent's rows too), and a
-// message sent to another agent or session (SendMessage), masked again after its restore. The
-// values stay in this session's vault, in the plugin's $.store, never in a request; a value keeps
-// its placeholder for the whole session, its subagents and a --resume.
+// message sent to another agent or session (SendMessage), masked again after its restore. Each
+// request to a model is looked at once more as it leaves, for what the engine adds past those
+// hooks (request.ts). The values stay in this session's vault, in the plugin's $.store, never in
+// a request; a value keeps its placeholder for the whole session, its subagents and a --resume.
 // Every tool call gets the real values back in its input before it runs, a remote tool's too
 // (WebFetch, WebSearch, MCP): the person chose an uninterrupted workflow over blocking those,
 // knowing that a page telling the model to put a placeholder in a URL gets the value sent. Fields
@@ -357,8 +359,8 @@ const maskPlain = (s: string, h: Held, patterns: readonly Pattern[]) => {
 export const restore = (s: string, h: Held, missing?: Set<string>) =>
   holdsPh(s) ? s.replace(PH_OR_ESC, (p, esc: string, body: string) => esc ? '${' + body : h.v.ph[p.replace(`@${stampOf(h.id)}:`, ':')] ?? h.met?.get(p) ?? (missing?.add(p), p)) : s
 
-// ---- A plan's file. Claude Code copies it into a request, where no hook reaches, so a value in it stands as its placeholder,
-// each with the session it is of.
+// ---- A plan's file. Claude Code copies it into requests, and another session can carry it out, so a value in it stands as its
+// placeholder, each with the session it is of.
 const stamp = (s: string, h: Held) => s.replace(PLAIN_PH, p => p in h.v.ph ? p.replace(':?', `@${stampOf(h.id)}:?`) : p)
 // A text with those as this session's own, where it knows the value.
 const adopt = (s: string, h: Held) => s.includes('@') && holdsPh(s) ? s.replace(STAMPED, (p, n: string, of: string, label: string) => {
@@ -497,7 +499,8 @@ export const migrate = (t: string) => {
 // Claude Code named, each with its time and size once settled. `allowed` are the permission rules as the settings were read
 // last. `unread` are the env files the person was told do not read, `pipes` those that are named pipes, `deaf` the ones of
 // these that gave no answer in time. `start` is the folder the session started in. `withheld` is why the person was last told
-// that a row was left out.
+// that a row was left out. `isWarned`: they were told what a signed request holds.
+// `looked` has the texts of the last request as they were masked.
 type Tab = 'session' | 'rules'
 // help and guide open Session with its help shown: the Help tab became a toggle on each tab
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
@@ -506,7 +509,7 @@ type Val = { text: string; label: string; ci: boolean; at: number }
 // The folders of the project that hold an env file, as last looked for, when to look again, and the files as last read
 type Waiting = { id: string; next: number; seen: Seen; dirs: string[] }
 type Kept = { rules: unknown[]; compiled: Pattern[]; loose: number[]; warned: Set<string>; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; before?: Promise<Held>; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; isLate: boolean; done: Promise<void> }; bang?: string; again?: string[]; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; calls: Map<string, { source?: Source; isCarrying: boolean; isFilled: boolean; at: number }>; preamble: Map<string, string>; plans: Map<string, string>; allowed?: Set<string>; unread: Set<string>; pipes: Map<string, Pipe>; deaf: Set<string>; isStuck?: boolean; start?: string; waiting?: Waiting; homes?: Promise<Homes>; others?: Others; withheld?: string; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; before?: Promise<Held>; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; isLate: boolean; done: Promise<void> }; bang?: string; again?: string[]; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; calls: Map<string, { source?: Source; isCarrying: boolean; isFilled: boolean; at: number }>; preamble: Map<string, string>; plans: Map<string, string>; allowed?: Set<string>; unread: Set<string>; pipes: Map<string, Pipe>; deaf: Set<string>; isWarned?: boolean; looked?: { known: Known | null; compiled: Pattern[]; all: Map<string, string> }; isStuck?: boolean; start?: string; waiting?: Waiting; homes?: Promise<Homes>; others?: Others; withheld?: string; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -1147,6 +1150,19 @@ const ruleSaved = async ($: EngineInterface, k: Kept, layers: readonly { source:
   const h = await hold($, k), x = more.find(x => inRule(h, x.rule))
   if (x) told($, `redact: the rule you just allowed holds a masked value. It is in ${SETTINGS_OF[x.source] ?? 'your settings'}: take it out there if it may not stay`)
 }
+// `m`, with what it made of each text of the last request: Claude Code's own and the tools are the same in the next, which holds for
+// as long as the vault and the rules stay as they are.
+const lookAgain = (k: Kept, h: Held, m: (s: string) => string) => {
+  const known = knownOf(h), was = k.looked?.known === known && k.looked.compiled === k.compiled ? k.looked.all : undefined, all = new Map<string, string>()
+  k.looked = { known, compiled: k.compiled, all }
+  return (s: string) => { const to = all.get(s) ?? was?.get(s) ?? m(s); all.set(s, to); return to }
+}
+// Amazon Bedrock takes no request that was changed after Claude Code signed it, so what Claude Code adds by itself goes there as it is.
+const warnSigned = ($: EngineInterface, k: Kept) => {
+  if (k.isWarned) return
+  k.isWarned = true
+  told($, 'redact: a masked value went to Claude in what Claude Code adds to a request, as Bedrock lets redact change none')
+}
 // drops the vaults of sessions not used for KEEP_MS (a session's start marks it used); a --resume of one finds its placeholders gone
 const prune = async ($: EngineInterface) => {
   const now = await $.clock.now()
@@ -1604,9 +1620,9 @@ const isPlan = async ($: EngineInterface, k: Kept, path: unknown) => {
 }
 // Puts what redact masks in a plan's file as its placeholder there, before Claude Code copies that file into a request:
 // Claude's own Write and Edit do so already (tool.call), a shell command or the person may have put the value itself in it.
-// `isExit`: plan mode has ended by now, and Claude Code sends the plan as the person edits it in that dialog by itself, to
-// name the session. A failure is logged, never thrown, as a row waits for it.
-const settlePlans = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], isExit = false) => {
+// The plan as the person edits it in the dialog that asks to approve it goes out before that: `outgoing` masks it there. A
+// failure is logged, never thrown, as a row waits for it.
+const settlePlans = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[]) => {
   for (const [at, was] of k.plans) try {
     const st = await $.fs.stat(at).catch(() => undefined), sig = st ? `${st.mtimeMs}:${st.size}` : ''
     if (sig === was) continue
@@ -1617,7 +1633,7 @@ const settlePlans = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[
     await done()
     await $.fs.write(at, safe)
     k.plans.set(at, '')
-    told($, isExit ? 'redact: Claude Code may have sent Claude a value you put in the plan. The file holds its placeholder now' : 'redact: put placeholders in the plan for the values in it, as Claude Code sends that file to Claude')
+    told($, 'redact: put placeholders in the plan for the values in it, as Claude Code sends that file to Claude')
   } catch (err) { $.ui.log(`redact: a plan's file not read or written: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
 }
 
@@ -1851,6 +1867,23 @@ export const register: Register = (on, options) => {
     return description === r.description ? r : { ...r, description }
   }).catch(async ($, e, next) => { void failure($, kept, fromSettings, `the description of ${e.tool}`, next.error); return { ...(await next(e)), description: 'redact: withheld, as masking it failed.' } })
 
+  // The last look at each request to a model, as it leaves: Claude Code adds more to it than the hooks above see (request.ts).
+  // One with nothing to mask leaves as it was written. One that can't be looked at is not sent, and Claude Code says why.
+  on('http.fetch', async ($, e, next) => {
+    const written = e.init?.body
+    let body: any
+    try { body = next.origin.plugin === 'engine' && typeof written === 'string' ? JSON.parse(written) : undefined } catch {}
+    if (!Array.isArray(body?.messages)) return next(e)
+    const { h, m, done } = await masker($, kept, fromSettings)
+    // once more where that found a value, as a text before it can hold it too
+    let safe = body
+    for (let n = -1; n !== h.byValue.size;) { n = h.byValue.size; safe = outgoing(body, lookAgain(kept, h, m)) }
+    if (safe === body) return next(e)
+    await done()
+    if (isSigned(e.init?.headers)) { warnSigned($, kept); return next(e) }
+    return next({ ...e, init: { ...e.init, body: JSON.stringify(safe) } })
+  }).catch(async ($, _e, next) => ({ deny: next.called ? String(next.error.message ?? 'the request failed') : `${await failure($, kept, fromSettings, 'a request to the model', next.error)}, so it was not sent.` }))
+
   // Every row a conversation keeps, a subagent's too: what the transcript stores and the next
   // request sends. The model's response holds no value it never saw, and a notice is never sent.
   // Failing, the row's text is withheld: the catch puts one line in its place, which nothing in it can stop.
@@ -1872,7 +1905,7 @@ export const register: Register = (on, options) => {
       if (printed !== undefined) { reach = await reached($, kept, source, printed); isRaw = e.door === 'command' || e.door === 'queue' }
     }
     // the next answer can be the one that carries the plan
-    if (kept.plans.size && (e.door === 'tool-result' || e.door === 'prompt')) await settlePlans($, kept, fromSettings, e.origin.kind === 'tool' && e.origin.tool === 'ExitPlanMode')
+    if (kept.plans.size && (e.door === 'tool-result' || e.door === 'prompt')) await settlePlans($, kept, fromSettings)
     // a plan accepted with "clear context" opens the next session, as the person edited it last
     if (e.origin.kind === 'auto-continuation') await inherit($, kept, all)
     const { h, m, done } = await masker($, kept, fromSettings, all)

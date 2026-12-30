@@ -1124,14 +1124,14 @@ test('a value that a shell command or the person puts in the plan stands there a
   expect([files.get(PLAN), toasts.length]).toEqual([kept, 2])
 })
 
-test('a value that the person puts in the plan as they approve it: the file holds its placeholder after that, and they are told that it may have gone out', async ($, on) => {
+test('a value that the person puts in the plan as they approve it: the file holds its placeholder after that', async ($, on) => {
   on('prompt.attachment', () => ({ text: 'x' }))
   const toasts = toasted(on), { files, call } = planning($, on, { [PLAN]: 'a: b\n' })
   await says($, PLAN)
   files.set(PLAN, `a: ${GH}\nand more\n`)
   await call({ tool: 'ExitPlanMode', plan: 'a: b\n', planFilePath: PLAN }, 'User has approved your plan')
   expect(files.get(PLAN)).toBe(`a: ${stamped('API_KEY')}\nand more\n`)
-  expect(toasts).toEqual(['redact: Claude Code may have sent Claude a value you put in the plan. The file holds its placeholder now'])
+  expect(toasts).toEqual(['redact: put placeholders in the plan for the values in it, as Claude Code sends that file to Claude'])
 })
 
 test('the session that a plan opens has the values in it that only the session before knew, and no other prompt does', async ($, on) => {

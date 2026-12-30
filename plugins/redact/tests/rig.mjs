@@ -1,13 +1,14 @@
 // What live.mjs runs on: the real `claude` in a throwaway home and project, a stand-in for the Claude API that answers from
 // a script, and lookups in what was sent, shown and left on disk.
 import { execFileSync, spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline'
+import { crc32 } from 'node:zlib'
 
 const LOGIN = 'made-up-for-the-stand-in'
 // realpath: Claude Code knows a project by it, and a temp folder can be a link
@@ -30,9 +31,20 @@ const strings = function* (v, at = '') {
   else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) yield* strings(x, `${at}.${k}`)
 }
 
+// an event of an answer as Amazon Bedrock frames it
+const framed = event => {
+  const head = Buffer.concat(Object.entries({ ':event-type': 'chunk', ':content-type': 'application/json', ':message-type': 'event' }).map(([k, v]) => Buffer.concat([Buffer.from([k.length]), Buffer.from(k), Buffer.from([7, 0, v.length]), Buffer.from(v)])))
+  const body = Buffer.from(JSON.stringify({ bytes: Buffer.from(JSON.stringify(event)).toString('base64') })), all = Buffer.alloc(16 + head.length + body.length)
+  all.writeUInt32BE(all.length, 0); all.writeUInt32BE(head.length, 4); all.writeUInt32BE(crc32(all.subarray(0, 8)), 8)
+  head.copy(all, 12); body.copy(all, 12 + head.length)
+  all.writeUInt32BE(crc32(all.subarray(0, -4)), all.length - 4)
+  return all
+}
+
 // The Messages API: keeps each request and answers with the script's next step, counted by the turns the request holds, so
 // a retry gets the same answer. A resumed session starts counting at its own. `own` answers the requests Claude Code makes
-// for itself, such as one for a title, auto mode's check of a call or WebFetch's reading of a page.
+// for itself, such as one for a title, auto mode's check of a call or WebFetch's reading of a page. It is Amazon Bedrock too,
+// which refuses a request that was changed after it was signed.
 const standIn = (steps, sub, answerOwn = () => 'ok') => new Promise(ready => {
   const requests = [], ids = new Map(), first = {}
   const server = http.createServer(async (req, res) => {
@@ -40,8 +52,10 @@ const standIn = (steps, sub, answerOwn = () => 'ok') => new Promise(ready => {
     let text = ''
     for await (const d of req) text += d
     const json = o => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)) }
-    if (!req.url.startsWith('/v1/messages')) return json({})
+    const [, model, how] = /^\/model\/([^/]+)\/(invoke.*)$/.exec(req.url) ?? [], sum = req.headers['x-amz-content-sha256']
+    if (!model && !req.url.startsWith('/v1/messages')) return json({})
     if (req.url.includes('count_tokens')) return json({ input_tokens: 1000 })
+    if (sum && sum !== createHash('sha256').update(text).digest('hex')) { res.writeHead(403); return res.end('{"message":"The request signature does not match"}') }
     const b = JSON.parse(text)
     requests.push(b)
     const who = JSON.stringify([b.system, b.messages[0]]).includes(MARK) ? 'sub' : 'main'
@@ -57,10 +71,10 @@ const standIn = (steps, sub, answerOwn = () => 'ok') => new Promise(ready => {
     const block = s.tool ? { type: 'tool_use', id, name: s.tool, input } : { type: 'text', text: s.text }
     const usage = { input_tokens: 1000, output_tokens: 20, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
     const stop = { stop_reason: s.tool ? 'tool_use' : 'end_turn', stop_sequence: null }
-    const message = { id: `msg_${requests.length}`, type: 'message', role: 'assistant', model: b.model, content: [], stop_reason: null, stop_sequence: null, usage }
-    if (!b.stream) return json({ ...message, content: [block], ...stop })
-    res.writeHead(200, { 'content-type': 'text/event-stream' })
-    const send = (type, d) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...d })}\n\n`)
+    const message = { id: `msg_${requests.length}`, type: 'message', role: 'assistant', model: b.model ?? model, content: [], stop_reason: null, stop_sequence: null, usage }
+    if (!b.stream && how !== 'invoke-with-response-stream') return json({ ...message, content: [block], ...stop })
+    res.writeHead(200, { 'content-type': model ? 'application/vnd.amazon.eventstream' : 'text/event-stream' })
+    const send = (type, d) => res.write(model ? framed({ type, ...d }) : `event: ${type}\ndata: ${JSON.stringify({ type, ...d })}\n\n`)
     send('message_start', { message })
     send('content_block_start', { index: 0, content_block: s.tool ? { ...block, input: {} } : { type: 'text', text: '' } })
     send('content_block_delta', { index: 0, delta: s.tool ? { type: 'input_json_delta', partial_json: JSON.stringify(input) } : { type: 'text_delta', text: s.text } })
@@ -110,7 +124,7 @@ export function world(files = {}, home = {}) {
   if (typeof home.home !== 'string') put(own, home)
   // nothing of the person's own environment but the PATH
   const envOf = (url, more) => ({
-    PATH: process.env.PATH, HOME: own, LANG: 'C.UTF-8', SHELL: '/bin/bash', TERM: 'xterm-256color', CLAUDE_CODE_TMPDIR: tmp, ANTHROPIC_BASE_URL: url, ANTHROPIC_API_KEY: LOGIN,
+    PATH: process.env.PATH, HOME: own, LANG: 'C.UTF-8', SHELL: '/bin/bash', TERM: 'xterm-256color', CLAUDE_CODE_TMPDIR: tmp, ANTHROPIC_BASE_URL: url, ANTHROPIC_API_KEY: LOGIN, ANTHROPIC_BEDROCK_BASE_URL: url, AWS_ENDPOINT_URL: url,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: '1', ...more,
   })
   const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: proj, env: envOf('', {}), stdio: 'pipe' })
