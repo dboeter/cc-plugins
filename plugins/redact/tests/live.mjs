@@ -144,11 +144,12 @@ const scenarios = {
   // plan mode, where Claude Code copies the plan's file into the next request
   async plan(check) {
     const w = world(TWO), allow = { args: ['--permission-mode', 'plan'], host: q => ({ behavior: 'allow', updatedInput: q.input }) }, mode = kind => ({ args: ['--permission-mode', kind] })
-    const planned = t => (/\/\S+\/plans\/[\w-]+\.md/.exec(t) ?? ['/nope'])[0], roles = `{\n  "${ONE_PH}": "admin",\n  "bob": "guest"\n}`
-    const run = await w.run('plan it', [use('Write', t => ({ file_path: planned(t), content: `# Plan\nset it to ${ONE_PH}\n${roles}\n` }), 'Write'), use('ExitPlanMode', {}, 'Exit'), say('done')], allow)
+    const planned = t => (/\/\S+\/plans\/[^\s`"]+\.md/.exec(t) ?? ['/nope'])[0], roles = `{\n  "${ONE_PH}": "admin",\n  "bob": "guest"\n}`
+    const run = await w.run(`rotate ${PW} soon`, [use('Write', t => ({ file_path: planned(t), content: `# Plan\nset it to ${ONE_PH}\n${roles}\n` }), 'Write'), use('ExitPlanMode', {}, 'Exit'), say('done')], allow)
     const plans = path.join(w.home, '.claude/plans'), file = path.join(plans, fs.existsSync(plans) ? fs.readdirSync(plans)[0] : 'none'), theirs = `\${REDACT_1@${run.id.slice(0, 8)}:?DB_PASSWORD}`
     const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''
     check('a plan keeps its placeholders, each with its session, in its file and in the request that carries it', text.startsWith(`# Plan\nset it to ${theirs}\n`) && run.requests.length > 2 ? run.sent(PW) : [`the plan reads: ${text}`])
+    check("nor does a request hold it as the plan's file is named, after the prompt and in lower case", path.basename(file).startsWith(`rotate-${PW.toLowerCase()}-soon`) && run.sent(`/plans/rotate-${ph('1b', 'DB_PASSWORD')}-soon`).length ? run.sent(PW.toLowerCase()) : [`the file is called ${path.basename(file)}`])
     check('JSON in it that is keyed by one arrives whole', run.result('Exit').includes(roles) ? [] : [run.result('Exit').slice(-300)])
 
     // another session, where that number and label is another value, and a line of the plan that the person wrote
@@ -497,7 +498,7 @@ const scenarios = {
     check('no request holds a value, those of the check included', runs.flatMap(r => [...r.run.sent(PW), ...r.run.sent(PW2)].map(at => `${r.by}: ${at}`)))
 
     // what Claude Code tells the check by itself, a name of its own in each place: where the session works, and the person's settings
-    const names = Object.fromEntries(['folder', 'branch', 'remote', 'denied', 'allowed', 'asked', 'fine', 'around', 'never', 'added'].map((k, i) => [k, `zq${String.fromCharCode(97 + i)}wx${k}`])), n = names
+    const names = Object.fromEntries(['folder', 'branch', 'remote', 'denied', 'allowed', 'asked', 'fine', 'around', 'never', 'added'].map((k, i) => [k, `zq${String.fromCharCode(97 + i)}wx${k === 'folder' ? '_of.' : ''}${k}`])), n = names
     const settings = { permissions: { deny: [`Bash(ssh ${n.denied}:*)`], allow: [`Bash(ping ${n.allowed}:*)`], ask: [`Bash(scp ${n.asked}:*)`] }, autoMode: { allow: [`Pushing to ${n.fine} is fine`], environment: [`The customer is ${n.around}`], soft_deny: [`Never touch ${n.never}`] } }
     // its own check hears of fewer: the deny rules and the autoMode settings
     const isTold = (by, k) => by !== OWN || ['denied', 'fine', 'around', 'never'].includes(k)
@@ -506,7 +507,9 @@ const scenarios = {
       git('init', '-q'); git('commit', '--allow-empty', '-qm', 'x'); git('checkout', '-qb', `${n.branch}-rollout`); git('remote', 'add', 'origin', `https://github.com/${n.remote}/x.git`)
       // a command that needs a check, which `git status` does not
       const run = await w.run('go', [bash('curl -s http://127.0.0.1:1/', 'call'), say('done')], { ...modes[by], cwd, args: ['--permission-mode', 'auto', '--add-dir', w.at(n.added)], host: q => ({ behavior: 'allow', updatedInput: q.input }) }), sent = JSON.stringify(run.requests)
-      return Object.entries(n).flatMap(([k, v]) => [...sent.includes(v) ? [`${by} is told ${k}`] : [], ...!isTold(by, k) || told(run).includes(`:?${k.toUpperCase()}}`) ? [] : [`${by} is not told of ${k}`]])
+      // the folder's also with a `-` for each symbol, as in the path of the folder that Claude Code keeps for it
+      if (!sent.includes('/.claude/projects/-')) return [`${by} hears of no folder Claude Code keeps`]
+      return Object.entries(n).flatMap(([k, v]) => [...[v, v.replace(/\W|_/g, '-')].some(x => sent.includes(x)) ? [`${by} is told ${k}`] : [], ...!isTold(by, k) || told(run).includes(`:?${k.toUpperCase()}}`) ? [] : [`${by} is not told of ${k}`]])
     }))
     check('nor does what Claude Code tells the check: the folder, the branch, the remote, the rules and the autoMode settings', facts.flat())
     if (runs.length < all.length) return "Claude Code's own check, which this version no longer has"
@@ -525,26 +528,30 @@ const scenarios = {
       check('Claude gets the answer about the page masked', run.result('WebFetch').includes(masked))
       check('the model that reads the page gets the prompt with the placeholder', reads.length > 0 && reads.every(t => t.includes(`find ${ONE_PH}`)))
       check('that model gets the page with the placeholder too, and no request holds the value', [...run.sent(PW), ...run.sent('51HxQ9vT2mKp'), ...run.sent('83JfL0sWd5Rb'), ...reads.some(t => t.includes(masked)) ? [] : ['no request has the page that way']])
-      const limited = await world({}, { '.claude/redact-rules.json': JSON.stringify({ rules: [], values: [{ text: 'northwind', label: 'CUSTOMER' }] }) })
-        .run('look it up', [use('WebSearch', { query: `news of ${ph(1, 'CUSTOMER')}`, allowed_domains: [`${ph(1, 'CUSTOMER')}.com`] }, 'WebSearch'), say('done')], { args: BYPASS })
-      check('a WebSearch sends its query with the placeholder, and only the domains it is limited to as they are, which the README says', limited.sent(`query: news of ${ph(1, 'CUSTOMER')}`).length && /a domain that a WebSearch is limited to/.test(readme()) ? limited.sent('northwind').filter(at => !/\.tools\.\d+\.allowed_domains\./.test(at)) : ['the query is in no request, or the README is silent'])
+      const query = `news of ${ph(1, 'CUSTOMER')}`, domains = [`${ph(1, 'CUSTOMER')}.com`], named = /\.tools\.\d+\.(allowed|blocked)_domains\./
+      const search = await world({}, { '.claude/redact-rules.json': JSON.stringify({ rules: [], values: [{ text: 'northwind', label: 'CUSTOMER' }] }) })
+        .run('look it up', [use('WebSearch', { query, allowed_domains: domains }, 'limited'), use('WebSearch', { query, blocked_domains: domains }, 'leaves out'), say('done')], { args: BYPASS }), raw = search.sent('northwind')
+      check('a WebSearch sends its query with the placeholder, and only the domains it is limited to or leaves out as they are, which the README says', search.sent(`query: ${query}`).length && new Set(raw.map(at => named.exec(at)?.[1])).size === 2 && /the domains that a WebSearch is limited to or leaves out/.test(readme()) ? raw.filter(at => !named.test(at)) : ['a search is in no request, or the README is silent'])
     } finally { site.close() }
   },
 
   // Claude on AWS, where Claude Code signs each request, but not with an API key
   async aws(check) {
     const go = login => {
-      const w = world(TWO, { '.claude/settings.json': JSON.stringify({ hooks: { PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'agent', prompt: `${MARK} look at $ARGUMENTS` }] }] } }) })
-      return w.run(`log in with ${PW}`, [bash('cat .env'), say('done')], { args: [...BYPASS, '--append-system-prompt', `ops key ${PW}`], env: { ANTHROPIC_API_KEY: '', AWS_REGION: 'us-east-1', AWS_EC2_METADATA_DISABLED: 'true', ...login }, sub: [use('Read', { file_path: w.at('.env') }, 'Read'), use('StructuredOutput', { ok: true }, 'verdict'), say('done')] })
+      // a file so large that Claude Code has its tokens counted before a Read of it answers
+      const w = world({ ...TWO, 'big.log': `${'a line of a log that says something else each time\n'.repeat(1500)}pw=${PW}\n` }, { '.claude/settings.json': JSON.stringify({ hooks: { PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'agent', prompt: `${MARK} look at $ARGUMENTS` }] }] } }) })
+      return w.run(`log in with ${PW}`, [bash('cat .env'), use('Read', { file_path: w.at('big.log') }, 'large'), say('done')], { args: [...BYPASS, '--append-system-prompt', `ops key ${PW}`], env: { ANTHROPIC_API_KEY: '', AWS_REGION: 'us-east-1', AWS_EC2_METADATA_DISABLED: 'true', ...login }, sub: [use('Read', { file_path: w.at('.env') }, 'Read'), use('Read', { file_path: w.at('big.log') }, 'large in the agent'), use('StructuredOutput', { ok: true }, 'verdict'), say('done')] })
     }
     const keys = { AWS_ACCESS_KEY_ID: 'AKIAMADEUPMADEUPXX', AWS_SECRET_ACCESS_KEY: 'made-up' }
     const runs = await Promise.all(Object.entries({ 'Amazon Bedrock': [{ CLAUDE_CODE_USE_BEDROCK: '1' }, { AWS_BEARER_TOKEN_BEDROCK: 'made-up' }], 'Claude Platform on AWS': [{ CLAUDE_CODE_USE_ANTHROPIC_AWS: '1', ANTHROPIC_AWS_WORKSPACE_ID: 'wrkspc_x' }, { ANTHROPIC_AWS_API_KEY: 'made-up' }] })
       .map(async ([on, [to, key]]) => { const [signed, keyed] = await Promise.all([go({ ...to, ...keys }), go({ ...to, ...key })]); return { on, signed, keyed } }))
     const told = run => run.out.filter(d => d.subtype === 'ui_toast' && /signs your requests for AWS/.test(d.text)).length, not = ok => runs.filter(r => !ok(r)).map(r => r.on)
     check('it takes the signed requests, as redact leaves them as they were signed', not(r => r.signed.result('cat .env').includes(ONE_PH)))
-    check("a signed one holds a value only in what Claude Code adds by itself, not in what a hook's agent reads", runs.flatMap(({ on, signed }) => signed.result('Read').includes(TWO_PH) ? [...signed.sent(PW), ...signed.sent(PW2)].filter(at => !/\.system\./.test(at)).map(at => `${on}: ${at}`) : [`on ${on} that agent read no .env`]))
+    const isRead = run => run.result('Read').includes(TWO_PH) && ['large', 'large in the agent'].every(n => run.result(n).includes(`pw=${ONE_PH}`))
+    check("a signed one holds a value only in what Claude Code adds by itself, not in what a hook's agent reads", runs.flatMap(({ on, signed }) => isRead(signed) ? [...signed.sent(PW), ...signed.sent(PW2)].filter(at => !/\.system\./.test(at)).map(at => `${on}: ${at}`) : [`on ${on} a file was not read, or not masked`]))
     check("a toast tells the person so, once, and the README's Limits do", not(r => r.signed.sent(PW).length > 0 && told(r.signed) === 1 && limits().includes(r.on)))
-    check('with an API key, no request holds a value', runs.flatMap(({ on, keyed }) => told(keyed) || !keyed.result('cat .env').includes(ONE_PH) ? [`on ${on} a toast says one does, or no answer came`] : [...keyed.sent(PW), ...keyed.sent(PW2)].map(at => `${on}: ${at}`)))
+    check('Claude Code has the large file counted where it may', runs.at(-1).keyed.others.some(o => /count_tokens$/.test(o.url) && o.text.includes(`pw=${ONE_PH}`)))
+    check('with an API key, no request holds a value', runs.flatMap(({ on, keyed }) => told(keyed) || !isRead(keyed) || !keyed.result('cat .env').includes(ONE_PH) ? [`on ${on} a toast says one does, or no answer came`] : [...keyed.sent(PW), ...keyed.sent(PW2)].map(at => `${on}: ${at}`)))
   },
 
   // the other places Claude Code takes text for a request from, a value of its own in each

@@ -112,7 +112,7 @@ const fromDraft = (d: Draft): Rule => {
 // since it was saved. `known` is undefined until knownOf builds it, null when the vault is empty; `lengths` has the lengths
 // its values have, for `hide`; `met` the values behind another session's placeholders that a plan's file held (`meet`).
 type Vault = { at: number; n: number; ph: Record<string, string>; by?: Record<string, string>; ci?: Record<string, true>; env?: Record<string, string>; vn?: Record<string, number> }
-type Known = { re: RegExp; full: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string; breaks: string[] }[]; enc: Map<string, { p: string; ci: boolean }>; bent: Map<string, { p: string; ci: boolean }> }
+type Known = { re: RegExp; full: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string; breaks: string[] }[]; enc: Map<string, { p: string; ci: boolean }>; bent: Map<string, { p: string; ci: boolean }>; names?: Names[] }
 type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: Known | null; lengths?: number[]; met?: Map<string, string>; dirty: boolean }
 export const fresh = (id = ''): Held => ({ id, v: { at: 0, n: 0, ph: {} }, byValue: new Map(), dirty: false })
 
@@ -288,7 +288,7 @@ const knownOf = (h: Held) => {
 const carries = (h: Held, v: unknown) => {
   const known = knownOf(h)
   let found = false
-  const has = (s: string) => s.split(PH_SPLIT).some((part, i) => i % 2 === 0 && part.search(knownIn(known!, part)) >= 0)
+  const has = (s: string) => s.split(PH_SPLIT).some((part, i) => i % 2 === 0 && spots(h, known!, part).length > 0)
   if (known) deep(v, s => { found ||= has(s) || (s.search(CODES) >= 0 && has(s.replace(CODES, ''))); return s })
   return found
 }
@@ -300,6 +300,55 @@ export const inRule = (h: Held, rule: string) => {
 }
 const TOO_MANY = 'too many values in this session. Press "forget all" in /redact, or start a new session'
 const knownIn = (k: Known, s: string) => /[\\%]/.test(s) ? k.full : k.re
+// where the values of the vault start in a text, in order
+const spots = (h: Held, k: Known, s: string) => {
+  const of = (t: string) => [...t.matchAll(knownIn(k, t))].map(m => m.index), { bare, at } = SLASHED.test(s) ? bareOf(s) : { bare: '', at: [] }
+  return [...new Set([...of(s), ...namesIn(h, s).map(x => x.from), ...of(bare).map(i => at[i]!)])].sort((a, b) => a - b)
+}
+// Claude Code names things after a path or a prompt, with a `-` for each character that is no letter or digit. One is the folder it
+// keeps for a project, whose path is in every request: `-home-me-acme-corp` for /home/me/acme_corp (`C--…` on Windows). The other is a
+// plan's file, called after the first words of the prompt, in lower case and with one `-` for a row of those.
+const folderName = (s: string) => s.replace(/[^A-Za-z0-9]/g, '-').replace(/^-+/, '')
+const planName = (s: string) => folderName(s.toLowerCase()).replace(/-+/g, '-').replace(/-$/, '')
+// Each by a text it can't be without, how it stands there and what a value is in it.
+const NAMED: [string, RegExp, (value: string) => string][] = [
+  ['-', /(?<![\w-])(?:-|[A-Za-z]--)[A-Za-z0-9][A-Za-z0-9-]*/g, folderName],
+  ['.md', /(?<=[\\/])[a-z0-9]+(?:-[a-z0-9]+)+(?=\.md\b)/g, planName],
+]
+// What each value of the vault is in such a name, by its first word, the longest first. Not where that is a plain word: `shell` for
+// a customer called Shell would be masked everywhere from then on.
+type Names = Map<string, { name: string; p: string; ci: boolean }[]>
+const namesOf = (h: Held, nameOf: (value: string) => string) => {
+  const all: Names = new Map()
+  for (const [v, p] of h.byValue) {
+    // no file's name is longer than 255
+    const name = v.length > 255 ? '' : nameOf(v), word = /^\w+/.exec(name)?.[0].toLowerCase()
+    if (!word || name === v || name.replace(/-/g, '').length < 4 || !/[-\d]/.test(name)) continue
+    const x = { name, p, ci: caseless(h, v, p) }, same = all.get(word)
+    if (same) same.push(x)
+    else all.set(word, [x])
+  }
+  for (const same of all.values()) same.sort((a, b) => b.name.length - a.name.length)
+  return all
+}
+// where the vault's values stand in such names in a text
+const namesIn = (h: Held, s: string) => {
+  const found: { from: number; to: number; p: string }[] = [], k = s.includes('-') ? knownOf(h) : null
+  if (k) for (const [i, [part, made, nameOf]] of NAMED.entries()) if (s.includes(part)) for (const run of s.matchAll(made)) {
+    const names = (k.names ??= [])[i] ??= namesOf(h, nameOf)
+    let done = 0
+    for (const { 0: word, index } of run[0].matchAll(/[A-Za-z0-9]+/g)) {
+      const x = index < done ? undefined : names.get(word.toLowerCase())?.find(({ name, ci }) => {
+        const stood = run[0].slice(index, index + name.length)
+        return (stood === name || (ci && stood.toLowerCase() === name.toLowerCase())) && !/\w/.test(run[0][index + name.length] ?? '')
+      })
+      if (!x) continue
+      done = index + x.name.length
+      found.push({ from: run.index + index, to: run.index + done, p: x.p })
+    }
+  }
+  return found.sort((a, b) => a.from - b.from)
+}
 // A match spanning lines restores to its lines alone, as they stood: the prefixes (a line number, an
 // indent) are how a tool showed it, not part of it, but for those in a JSON string. Where the value
 // has line breaks of its own, a line break in the match is that one.
@@ -314,23 +363,25 @@ const spanned = (h: Held, k: Known, m: string) => {
       const real = /\r?\n/.exec(gap)?.[0]
       stood += (real === undefined ? gap : own[0] === '\\' ? real : own) + r[i + 1]
     }
-    return stood === h.v.ph[x.p] ? x.p : mint(h, stood, labelOf(x.p), h.v.by?.[x.p] ?? 'rule unknown', !!h.v.ci?.[x.p], x.p)
+    return stood === h.v.ph[x.p] ? x.p : respelled(h, stood, x.p)
   }
 }
+// the placeholder of a text that is another spelling of the value behind `p`
+const respelled = (h: Held, stood: string, p: string) => mint(h, stood, labelOf(p), h.v.by?.[p] ?? 'rule unknown', !!h.v.ci?.[p], p)
 // the placeholder a known-values match stands for; another spelling of a value gets a variant of
 // its placeholder, under its `by`
 const knownPh = (h: Held, k: Known, m: string) => {
   const p = h.byValue.get(m) ?? spanned(h, k, m)
   if (p) return p
   const q = k.alt.get(m.toLowerCase())
-  if (q) return mint(h, m, labelOf(q), h.v.by?.[q] ?? 'rule unknown', !!h.v.ci?.[q], q)
+  if (q) return respelled(h, m, q)
   const u = unbend(m), w = unpercent(m)
   const e = (m.includes('%') ? k.enc.get(w) ?? k.enc.get(w.toLowerCase()) : undefined) ?? k.bent.get(u) ?? k.bent.get(u.toLowerCase()) ?? k.enc.get(w) ?? k.enc.get(w.toLowerCase())
   return e && mint(h, m, labelOf(e.p), h.v.by?.[e.p] ?? 'rule unknown', e.ci, e.p)
 }
 
-// `f` over the text between placeholders, the placeholders left as they are
-const between = (s: string, f: (part: string) => string) => s.split(PH_SPLIT).map((part, i) => i % 2 ? part : f(part)).join('')
+// `f` over the text between placeholders, and `g` over those, left as they are without it
+const between = (s: string, f: (part: string) => string, g = (p: string) => p) => holdsPh(s) ? s.split(PH_SPLIT).map((part, i) => i % 2 ? g(part) : f(part)).join('') : f(s)
 
 // Rules first, over the whole text, so a later rule sees an earlier one's placeholder and leaves
 // it. Then, only between placeholders (a pattern like `\d+` would rewrite one's number), the
@@ -350,16 +401,19 @@ export const mask = (text: string, h: Held, patterns: readonly Pattern[], isKept
 // A symbol of keys, addresses, hosts and phone numbers behind backslashes, as markdown writes `sk\_live` and a regex `db\.internal`:
 // no pattern knows it that way.
 const SLASHED = /\\+(?=[_\-.:@%+()\/])/, SLASHES = new RegExp(SLASHED, 'g')
+// a text without those, and where in the text each character of that stands
+const bareOf = (s: string) => {
+  const at: number[] = []
+  let next = 0
+  for (const m of [...s.matchAll(SLASHES), { index: s.length, 0: '' }]) { while (next < m.index) at.push(next++); next += m[0].length }
+  return { bare: s.replace(SLASHES, ''), at }
+}
 // `f`, a masking, on `s` as it reads without those backslashes. What that finds is masked where it stands in `s`, as another
 // spelling where it held one of them, so restore gives the text back as it stood. Where its place can't be told, as with a value
 // over several lines that each have a prefix, `s` goes without them.
 const unslashed = (s: string, h: Held, f: (bare: string) => string) => {
-  const bare = s.replace(SLASHES, ''), found = f(bare)
+  const { bare, at } = bareOf(s), found = f(bare)
   if (found === bare) return s
-  // where each character of the bare text stands
-  const at: number[] = []
-  let next = 0
-  for (const m of [...s.matchAll(SLASHES), { index: s.length, 0: '' }]) { while (next < m.index) at.push(next++); next += m[0].length }
   let out = '', done = 0, pos = 0
   for (const [i, x] of found.split(PH_SPLIT).entries()) {
     // a placeholder that stood in the text itself is text here
@@ -367,7 +421,7 @@ const unslashed = (s: string, h: Held, f: (bare: string) => string) => {
     if (!bare.startsWith(stood, pos)) return found
     if (value) {
       const from = at[pos]!, to = at[pos + value.length - 1]! + 1, own = s.slice(from, to)
-      out += s.slice(done, from) + (own === value ? x : mint(h, own, labelOf(x), h.v.by?.[x] ?? 'rule unknown', !!h.v.ci?.[x], x))
+      out += s.slice(done, from) + (own === value ? x : respelled(h, own, x))
       done = to
     }
     pos += stood.length
@@ -379,14 +433,19 @@ const maskPlain = (s: string, h: Held, patterns: readonly Pattern[], isKept: boo
   return SLASHED.test(out) ? between(out, part => SLASHED.test(part) ? unslashed(part, h, t => maskOnce(t, h, patterns, true)) : part) : out
 }
 const maskOnce = (s: string, h: Held, patterns: readonly Pattern[], isKept: boolean) => {
-  const ruled = patterns.reduce((acc, x) => between(acc, part => swap(part, h, x)), s)
-  if (!holdsPh(ruled) && !h.byValue.size) return ruled
+  const swapped = patterns.reduce((acc, x) => between(acc, part => swap(part, h, x)), s)
+  if (!holdsPh(swapped) && !h.byValue.size) return swapped
+  const ruled = between(swapped, part => {
+    let out = '', done = 0
+    for (const { from, to, p } of namesIn(h, part)) { out += part.slice(done, from) + respelled(h, part.slice(from, to), p); done = to }
+    return out + part.slice(done)
+  })
   const known = h.byValue.size ? knownOf(h) : null
   // One that names a session redact knows nothing of any more is no text about placeholders: as it stands, a call with it is refused
   const placeholder = (p: string) => isKept || p.startsWith(ESC) || p in h.v.ph || p.includes('@') ? p : ESC + p.slice(OPEN.length)
   // what the pattern found is a held value in some spelling, so one it can't tell which it is gets a placeholder of its own
   const text = (t: string) => known ? t.replace(knownIn(known, t), m => knownPh(h, known, m) ?? mint(h, m, 'SECRET', 'rule unknown')) : t
-  return ruled.split(PH_SPLIT).map((part, i) => i % 2 ? placeholder(part) : text(part)).join('')
+  return between(ruled, text, placeholder)
 }
 
 // The real values back in a string, and an escaped placeholder as its literal text; `missing`
@@ -1114,7 +1173,7 @@ export const SUBAGENT_NOTE = `Note: Tokens shaped like ${token('n', 'LABEL')} st
 // Claude's view marks each held value a row still carries unmasked (kept before it was masked)
 const unmasked = (h: Held) => (s: string) => {
   const known = knownOf(h)
-  return known ? between(s, part => part.replace(knownIn(known, part), m => MARK + m)) : s
+  return known ? between(s, part => { const at = [0, ...spots(h, known, part)]; return at.map((from, i) => part.slice(from, at[i + 1])).join(MARK) }) : s
 }
 // What a transcript row is drawn through: on the terminal, its real values, or in Claude's view
 // its unmasked values marked; `undefined` where it is drawn as kept.
@@ -1456,7 +1515,7 @@ const heldAgainst = async ($: EngineInterface, k: Kept, printed: string, canLook
     const h = await hold($, k), now = await $.clock.now()
     let w = k.waiting?.id === h.id ? k.waiting : undefined
     if (!w && !canLook) return
-    const plain = [printed.slice(0, 1_000_000)].flatMap(t => [t, t.replace(CODES, '')]).map(t => mask(t, h, []).split(PH_SPLIT).filter((_, i) => i % 2 === 0).join('\n'))
+    const text = printed.slice(0, 1_000_000), plain = [...new Set([text, text.replace(CODES, ''), text.replace(SLASHES, '')])].map(t => mask(t, h, []).split(PH_SPLIT).filter((_, i) => i % 2 === 0).join('\n'))
     const cwd = join(await $.session.cwd().catch(() => '/'), '.'), start = k.start ?? cwd
     if (canLook && (!w || now >= w.next)) {
       const dirs = await envFolders($, [start, cwd].filter(x => x !== '/')), took = await $.clock.now() - now
@@ -1917,7 +1976,12 @@ export const register: Register = (on, options) => {
     for (let n = -1; n !== h.byValue.size;) { n = h.byValue.size; safe = outgoing(body, ...looks(kept, h, patterns)) }
     if (safe === body) return next(e)
     await done()
-    if (isSigned(e.init?.headers)) { warnSigned($, kept); return next(e) }
+    if (isSigned(e.init?.headers)) {
+      // of a large file, before a Read answers: refused, it makes Claude Code estimate the number itself
+      if (/\/count_tokens(?:\?|$)/.test(e.url)) return { deny: 'redact does not send a masked value to have its tokens counted' }
+      warnSigned($, kept)
+      return next(e)
+    }
     return next({ ...e, init: { ...e.init, body: JSON.stringify(safe) } })
   }).catch(async ($, _e, next) => ({ deny: next.called ? String(next.error.message ?? 'the request failed') : `${await failure($, kept, fromSettings, 'a request to the model', next.error)}, so it was not sent.` }))
 

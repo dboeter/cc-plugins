@@ -46,15 +46,16 @@ const framed = event => {
 // for itself, such as one for a title, auto mode's check of a call or WebFetch's reading of a page. It is Amazon Bedrock and
 // Claude Platform on AWS too, which refuse a request that was changed after it was signed.
 const standIn = (steps, sub, answerOwn = () => 'ok') => new Promise(ready => {
-  const requests = [], ids = new Map(), first = {}
+  const requests = [], others = [], ids = new Map(), first = {}
   const server = http.createServer(async (req, res) => {
     req.setEncoding('utf8')
     let text = ''
     for await (const d of req) text += d
     const json = o => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)) }
     const [, model, how] = /^\/model\/([^/]+)\/(invoke.*)$/.exec(req.url) ?? [], sum = req.headers['x-amz-content-sha256']
-    if (!model && !req.url.startsWith('/v1/messages')) return json({})
-    if (req.url.includes('count_tokens')) return json({ input_tokens: 1000 })
+    // not of the conversation, such as one that has a large file's tokens counted: kept, as a value can stand in it too
+    const isCount = req.url.includes('count_tokens')
+    if (isCount || (!model && !req.url.startsWith('/v1/messages'))) { others.push({ url: req.url.split('?')[0], text }); return json(isCount ? { input_tokens: 1000 } : {}) }
     if (sum && sum !== createHash('sha256').update(text).digest('hex')) { res.writeHead(403); return res.end('{"message":"The request signature does not match"}') }
     const b = JSON.parse(text)
     requests.push(b)
@@ -87,8 +88,9 @@ const standIn = (steps, sub, answerOwn = () => 'ok') => new Promise(ready => {
   }).listen(0, '127.0.0.1', () => ready({
     url: `http://127.0.0.1:${server.address().port}`,
     requests,
+    others,
     // where in the requests a value stands: [] when it never left
-    sent: value => [...new Set(requests.flatMap((b, i) => [...strings(b)].filter(([, s]) => s.includes(value)).map(([at]) => `request ${i + 1}${at}`)))],
+    sent: value => [...new Set([...requests.flatMap((b, i) => [...strings(b)].filter(([, s]) => s.includes(value)).map(([at]) => `request ${i + 1}${at}`)), ...others.filter(o => [value, JSON.stringify(value).slice(1, -1)].some(v => o.text.includes(v))).map(o => o.url)])],
     // what a step's tool gave back, as Claude reads it; throws when that never came, so a check on it can't pass on nothing
     result(name) {
       const id = ids.get(name)

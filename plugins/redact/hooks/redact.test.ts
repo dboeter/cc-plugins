@@ -181,6 +181,27 @@ test('beside a value over several lines, one with backslashes is masked too, and
   expect(mask(text, h, [])).toBe(`1\t${ph('PEM')}\n4\tmatch: /\\.ya?ml$/\n5\ttoken: ${ph('TOKEN', '2b')}\n6\tsee a\\_b`)
 })
 
+test('a value in the names that Claude Code makes of a path and of a prompt is masked, and restore gives the name back', () => {
+  const at = (v: string, text: string, ignoreCase = false) => {
+    const h = fresh()
+    mask(v, h, [{ re: new RegExp(v.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&'), ignoreCase ? 'dgi' : 'dg'), label: 'X' }])
+    const masked = mask(text, h, [])
+    expect([v, restore(masked, h), mask(masked, h, [])]).toEqual([v, text, masked])
+    return masked.replaceAll(ph('X', '1b'), '#').replaceAll(ph('X', '1c'), '#').replaceAll(ph('X'), 'X')
+  }
+  // the folder it keeps for a project, one of those in it, on Windows, and with letters beyond ASCII
+  expect(at('acme_corp', 'in /h/.claude/projects/-h-w-acme-corp/memory/ of /h/w/acme_corp')).toBe('in /h/.claude/projects/-h-w-#/memory/ of /h/w/X')
+  expect(at('Acme Corp', '-h-w-x\n-h-w-Acme-Corp\n-h-w-Acme-Corp-web-2\n-h-w-acme-corp\n-h-w-Acme-Corporate')).toBe('-h-w-x\n-h-w-#\n-h-w-#-web-2\n-h-w-acme-corp\n-h-w-Acme-Corporate')
+  expect(at('Acme Corp', '/tmp/claude-1000/-h-w-acme-corp/s1', true)).toBe('/tmp/claude-1000/-h-w-#/s1')
+  expect(at('acme.corp', 'C:\\Users\\me\\.claude\\projects\\C--Users-me-acme-corp\\memory')).toBe('C:\\Users\\me\\.claude\\projects\\C--Users-me-#\\memory')
+  expect(at('José García', '-h-Jos--Garc-a/x and /h/.claude/plans/for-jos-garc-a-witty-cupcake.md')).toBe('-h-#/x and /h/.claude/plans/for-#-witty-cupcake.md')
+  // a plan's file, whose name is in lower case; not a value that is a plain word there
+  expect(at('Zx9@Qw3Lm7$Kp2', '/h/.claude/plans/rotate-zx9-qw3lm7-kp2-for-good-mossy-quill.md')).toBe('/h/.claude/plans/rotate-#-for-good-mossy-quill.md')
+  expect(at('Shell', 'the shell script in /h/.claude/plans/move-the-shell-site-calm-otter.md for Shell')).toBe('the shell script in /h/.claude/plans/move-the-shell-site-calm-otter.md for X')
+  // no name of those: a word like it stays readable
+  for (const text of ['the my-password-db service', '--my-password=1', 'see docs/my-password.txt']) expect(at('my_password', text)).toBe(text)
+})
+
 test('a text about placeholders in markdown stays as it is', () => {
   const h = fresh()
   mask(TOK, h, [tok])
@@ -944,7 +965,7 @@ test('where an "always allow" would save a masked value, the question is made on
   on('tool.check', () => verdict)
   const check = async (tool: string, input: object) => { const r: any = await $.tool.check({ tool, input, tool_use_id: 't1' } as any); return [r.decision, r.reason] }
   const own = ['ask', 'Not granted yet. redact: "always allow" is left out, as it would write a masked value into your settings.'], left = ['ask', 'Not granted yet.']
-  for (const [tool, input] of [['WebFetch', { url: 'https://K3y9X2.Example.com/a' }], ['WebFetch', { url: 'https://k3y9x3.example.com:8443/' }], ['WebFetch', { url: 'https://northwind.example.net/' }], ['Bash', { command: `mytool --key ${GH}` }], ['Monitor', { command: `mytool --key ${GH}` }], ['Skill', { skill: 'northwind-deploy' }]] as [string, object][]) expect([tool, input, await check(tool, input)]).toEqual([tool, input, own])
+  for (const [tool, input] of [['WebFetch', { url: 'https://K3y9X2.Example.com/a' }], ['WebFetch', { url: 'https://k3y9x3.example.com:8443/' }], ['WebFetch', { url: 'https://northwind.example.net/' }], ['Bash', { command: `mytool --key ${GH}` }], ['Bash', { command: `grep '${GH.replace('_', '\\_')}' a.md` }], ['Monitor', { command: `mytool --key ${GH}` }], ['Skill', { skill: 'northwind-deploy' }]] as [string, object][]) expect([tool, input, await check(tool, input)]).toEqual([tool, input, own])
   // a value that the rule would not hold, and a command that takes it from a variable
   for (const [tool, input] of [['WebFetch', { url: `https://docs.example.com/?k=${GH}` }], ['WebFetch', { url: `https://me:${GH}@docs.example.com/` }], ['WebFetch', { url: 'https://northwindow.example.net/' }], ['Bash', { command: `mytool --key "${ph('API_KEY', 2)}"` }], ['Monitor', { ws: { url: 'wss://northwind.example.net' } }], ['Skill', { skill: 'ship', args: 'northwind' }], ['Read', { file_path: '/x/northwind/a' }]] as [string, object][]) expect([tool, input, await check(tool, input)]).toEqual([tool, input, left])
   // and one that Claude Code allows or refuses by itself
@@ -955,7 +976,7 @@ test('a permission rule is known to hold a masked value, a host in lower case an
   const h = fresh()
   mask(`K3y9X2.Example.com k3y9x3.example.com:8443 northwind ${GH}`, h, [pat('\\S+')])
   const holds = (rules: string[]) => rules.filter(r => inRule(h, r))
-  const those = ['WebFetch(domain:k3y9x2.example.com)', 'SandboxNetworkAccess(domain:k3y9x3.example.com)', 'WebFetch(domain:northwind.example.net)', 'Skill(northwind-deploy)', `Bash(mytool --key ${GH})`]
+  const those = ['WebFetch(domain:k3y9x2.example.com)', 'SandboxNetworkAccess(domain:k3y9x3.example.com)', 'WebFetch(domain:northwind.example.net)', 'Skill(northwind-deploy)', `Bash(mytool --key ${GH})`, "Bash(grep 'K3y9X2\\.Example\\.com' a.log)", 'Bash(ls /h/.claude/projects/-h-K3y9X2-Example-com)']
   expect(holds(those)).toEqual(those)
   expect(holds(['WebFetch(domain:k3y9x2.example.community)', 'WebFetch(domain:northwindow.example.net)', 'WebFetch(domain:example.com)', 'Bash(npm test:*)', 'WebFetch'])).toEqual([])
 })
@@ -1687,21 +1708,22 @@ test('in Claude\'s view a held value a row carries unmasked, sent before it was 
     })
   }
   const m = await mount($)
+  const SLASHED = GH.replace('_', '\\_')
   const rows = async (surface: 'terminal' | 'mobile') => {
     drawn.length = 0
     const at = (component: any, props: object) => $.ui.mount({ plugin: 'redact', surface, component, requestId: `${component}-${surface}-${Math.random()}`, props: props as any })
     await at('AssistantMessage', { text: `old ${GH}, new ${ph('API_KEY')}`, isFirstOfReply: true })
-    await at('UserMessage', { text: `old ${GH}` })
+    await at('UserMessage', { text: `old ${GH}, in markdown ${SLASHED}` })
     await at('ToolUse', { input: { command: `echo ${GH}` } })
     await at('ToolResult', { output: { stdout: GH } })
     return [...drawn]
   }
   const mark = `⚠${GH}`
-  expect(await rows('terminal')).toEqual([`old ${GH}, new ${GH}`, `old ${GH}`, { command: `echo ${GH}` }, { stdout: GH }])
+  expect(await rows('terminal')).toEqual([`old ${GH}, new ${GH}`, `old ${GH}, in markdown ${SLASHED}`, { command: `echo ${GH}` }, { stdout: GH }])
   await m.press({ key: 'raw' })
-  expect(await rows('terminal')).toEqual([`old ${mark}, new ${ph('API_KEY')}`, `old ${mark}`, { command: `echo ${mark}` }, { stdout: mark }])
+  expect(await rows('terminal')).toEqual([`old ${mark}, new ${ph('API_KEY')}`, `old ${mark}, in markdown ⚠${SLASHED}`, { command: `echo ${mark}` }, { stdout: mark }])
   // every other surface draws the rows as the engine keeps them, unmarked
-  expect(await rows('mobile')).toEqual([`old ${GH}, new ${ph('API_KEY')}`, `old ${GH}`, { command: `echo ${GH}` }, { stdout: GH }])
+  expect(await rows('mobile')).toEqual([`old ${GH}, new ${ph('API_KEY')}`, `old ${GH}, in markdown ${SLASHED}`, { command: `echo ${GH}` }, { stdout: GH }])
 })
 
 test('a long pattern on a narrow pane keeps its remove button in the tree', async ($, on) => {
@@ -2240,6 +2262,11 @@ test('a prompt with a file or a selection has redact look through no folder, wha
   expect([await got(read), lists.filter(l => l !== '/p')]).toEqual([read, []])
   expect(await got(`The user selected the lines 1 to 2 from /p/apps/web/.env:\nWEB_SECRET=${GH}\nGIT_SHA=${sha}`)).toBe(`The user selected the lines 1 to 2 from /p/apps/web/.env:\nWEB_SECRET=${WEB}\nGIT_SHA=${sha}`)
   expect(lists.filter(l => l !== '/p/apps/web')).toEqual([])
+})
+
+test("what a call prints is held against the project's env files: a value as markdown writes it", async ($, on) => {
+  const { run } = await monorepo($, on, { '/p/apps/api/.env': `API_SECRET=${ANT}` })
+  expect(await run({ tool: 'Bash', command: 'npm run docs' }, `the token is ${GH.replace('_', '\\_')} today`)).toBe(`the token is ${ph('WEB_SECRET', '2b')} today`)
 })
 
 test('a word that an env file elsewhere has for a password is one behind its key alone; a password in a URL and one of several kinds are ones anywhere', async ($, on) => {
