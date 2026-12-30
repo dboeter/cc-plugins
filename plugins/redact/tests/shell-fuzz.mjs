@@ -12,13 +12,13 @@ registerHooks({ resolve: (name, context, next) => next(/^\.\/[\w-]+$/.test(name)
 
 const PH = '${' + 'REDACT_7:?KEY}', ESC = '${!' + 'REDACT_7:?KEY}'
 // values that mean something to bash, or run on into what stands before them
-const VALUES = ['W0rd-9x', "it's-4Secret", 'Pa$$w0rd9x', 'ab$HOME-12cd', 'ab"cd-12ef', 'ab\\\\cd-12ef', 'x$(echo RAN)9a', 'a`echo RAN`b', `it's"$x`, 'a b  c', '*', '[a-z]*', 'x;y&z|a>b<c(d)', '#x y', '{a,b}', '~', 'E', 'a\nE\necho RAN\nb', 'x\\', '-x\t1', '!!']
+const VALUES = ['W0rd-9x', "it's-4Secret", 'Pa$$w0rd9x', 'ab$HOME-12cd', 'ab"cd-12ef', 'ab\\\\cd-12ef', 'x$(echo RAN)9a', 'a`echo RAN`b', `it's"$x`, 'a b  c', '*', '[a-z]*', 'x;y&z|a>b<c(d)', '#x y', '{a,b}', '~', 'E', 'a\nE\necho RAN\nb', 'X\necho RAN', 'echo RAN\nE', 'E) ; echo RAN; (true', 'X) ; echo RAN; (true', 'x\\', '-x\t1', '!!']
 // The word in a value's place, a dot in front so bash reads none of it as part of the `$x`, `$$` or `~` before it. Behind a
 // backslash it has a `$` in front, as the placeholder has: outside single quotes the backslash goes with it.
 const WORD = '.WORD.', BEHIND = '$.BEHIND.'
 const typed = (cmd, p) => cmd.split(p).reduce((a, b) => a + (/\\*$/.exec(a)[0].length % 2 ? BEHIND : WORD) + b)
 const swapped = (out, v) => out.replaceAll(BEHIND, () => v).replaceAll(WORD, () => v)
-const WORDS = ['a', 'b1', '-x', '=', 'k:', '#', 'a#b', '', ' ', '\\ ', '\\$', '\\\\', '\\"', "\\'", '\\\n', '$', '$$', '$x', '${x}', '${x:-"d e"}', "${x:-'d'}", '${x:-${HOME}}', '${HOME//\\//_}', "${x:-it's}", '$((1+2))', '$((1 << 4))', '\\', '{a,b}', '~', '%s', '\t', '!']
+const WORDS = ['a', 'b1', '-x', '=', 'k:', '#', 'a#b', '', ' ', '\\ ', '\\$', '\\\\', '\\"', "\\'", '\\\n', '$', '$$', '$x', '${x}', '${x:-"d e"}', "${x:-'d'}", '${x:-${HOME}}', '${HOME//\\//_}', "${x:-it's}", '$((1+2))', '$((1 << 4))', '\\', '{a,b}', '~', '%s', '\t', '!', 'E', 'X']
 
 // a linear congruential generator, so a seed gives the same commands every time
 const maker = seed => {
@@ -43,7 +43,11 @@ const maker = seed => {
       () => `$'${some(p, 3).replaceAll("'", '')}'`,
       () => `; (echo ${part(p, depth + 1)}); echo `,
       () => ` <<< ${part(p, depth + 1)}`,
-      () => { const end = pick(["'E'", '"E"', '\\E', 'E', 'E']), dash = pick(['', '-']); return `; cat <<${dash}${end}\n${pick(['', '\t'])}${upTo(3) ? some(p, 3) : `a $(echo ${part(p, 3)}) b`}\n${dash && upTo(2) ? '\t' : ''}E\necho ` },
+      // its delimiter may be made of a value and the text beside it
+      () => {
+        const end = pick(['E', 'EX']), dash = pick(['', '-']), word = pick([`'${end}'`, `"${end}"`, `\\${end}`, end, end])
+        return `; cat <<${dash}${word}\n${pick(['', '\t', 'E'])}${upTo(3) ? some(p, 3) : `a $(echo ${part(p, 3)}) b`}${pick(['', '', 'X'])}\n${dash && upTo(2) ? '\t' : ''}${end}\necho `
+      },
       () => ` ${word()} `,
       () => whole ? `"\`echo ${part(p, 3)}\`"` : `\`echo ${part(p, 3)}\``,
       // as the word of another expansion, which bash uses or leaves out

@@ -1,6 +1,6 @@
 import type { AgentInfo, EngineInterface, Register, ToolCallResult } from 'claude-code'
 import { basesOf, envPathsIn, envPathsPrinted, filesPrinted, fitsGlob, folderOf, isEnvPath, isPlain, isSurelyEnv, join, looksThrough, mayBeEnv, openAt, parent, pathsIn, placed, printedBy, printedValues, quotedPaths, reachOf, readings, removes, savedIds, savesOutput, type Reach, type Values } from './calls'
-import { COMPOSE, ENV_FILE, TEMPLATE, composeEnvFiles, envValues, isEnvSecret, partsOf } from './env'
+import { COMPOSE, ENV_FILE, TEMPLATE, composeEnvFiles, envValues, isEnvSecret, partsOf, type EnvValue } from './env'
 import { THEIRS, finder, holdsEntry, spellings, withhold, type Finder, type Judge } from './others'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, STAMPED, baseOf, holdsPh, labelOf, numberOf, stampOf, token } from './placeholder'
 import { canMiss } from './repeats'
@@ -684,8 +684,9 @@ const take = (k: Kept, t: string) => {
     return text !== undefined && text === x.text && typeof x?.label === 'string' && LABEL.test(x.label) ? [{ text, label: x.label, ci: x.ignoreCase === true, at }] : []
   })
   k.compiled = compile(rules, YOURS)
-  k.loose = rules.flatMap((r: any, i) => isOn(r) && !fault(r) && canMiss(r.pattern) ? [i] : [])
+  k.loose = rules.flatMap((r: any, i) => isOn(r) && !fault(r) && mayMiss(r) ? [i] : [])
 }
+const mayMiss = (r: Rule) => canMiss(r.pattern, r.ignoreCase)
 // Tells the person once of each rule that can miss a match: a miss is silent, so a value then goes to
 // Claude and nothing says so. `how` names the rule, by its place, as no text of a rule belongs in a toast.
 const MISSES = 'can miss a match in long text and give no error: a group in it repeats, with a repeat inside'
@@ -743,7 +744,7 @@ const addRule = async ($: EngineInterface, k: Kept, rule: Rule) => {
   await sync($, k)
   const at = k.rules.findIndex((r: any) => r?.pattern === rule.pattern && (r?.replacement ?? 'SECRET') === rule.replacement)
   if (at >= 0) return `already there, as rule ${at + 1}`
-  const isLoose = canMiss(rule.pattern)
+  const isLoose = mayMiss(rule)
   if (isLoose) k.warned.add(rule.pattern) // the reply says it
   return await save($, k, rules => [...rules, rule]) ?? `added as rule ${k.rules.length}${isLoose ? `. It ${MISSES}` : ''}`
 }
@@ -1132,13 +1133,16 @@ const otherVaults = async ($: EngineInterface, k: Kept): Promise<Others> => {
   const isTheirs = (value: string, isCut: boolean) => { held ??= new Set(values.flatMap(x => spellings(x).map(bare))); const v = bare(value); return held.has(v) || (isCut && v.length >= 4 && [...held].some(x => x.startsWith(v))) }
   return k.others = { sig, near: late(() => finder(all.filter(standsOut))), named: late(() => finder(all)), labels, isTheirs }
 }
+// The top of the repository a folder is in, or the folder itself where it is in none.
+const repositoryOf = async ($: EngineInterface, folder: string) => {
+  for (let at = folder, was = ''; at !== was; was = at, at = parent(at)) if (await $.fs.exists(join(at, '.git')).catch(() => false)) return at
+  return folder
+}
 // A command as it stands to the folder it runs in: `$(pwd)` and the repository's top written out, and every path it names.
 const commandAt = async ($: EngineInterface, k: Kept, command: string) => {
-  const cwd = join(await $.session.cwd().catch(() => '/'), '.')
-  let root = cwd
-  if (command.includes('--show-toplevel')) while (root !== '/' && !await $.fs.exists(join(root, '.git')).catch(() => false)) root = parent(root)
-  const text = placed(command, cwd, root === '/' ? cwd : root), found = pathsIn(text, new Map([...(await homes($, k)).vars, ['PWD', [cwd]]]))
-  return { cwd, root: root === '/' ? cwd : root, text, ...found, bases: basesOf(cwd, found.moves) }
+  const cwd = join(await $.session.cwd().catch(() => '/'), '.'), root = command.includes('--show-toplevel') ? await repositoryOf($, cwd) : cwd
+  const text = placed(command, cwd, root), found = pathsIn(text, new Map([...(await homes($, k)).vars, ['PWD', [cwd]]]))
+  return { cwd, root, text, ...found, bases: basesOf(cwd, found.moves) }
 }
 // How near what a call or a row shows came to the store.
 const reached = async ($: EngineInterface, k: Kept, s: Source, printed: string): Promise<Reach> => {
@@ -1243,7 +1247,7 @@ const cause = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], err
 const wouldMask = (h: Held, patterns: readonly Pattern[], v: unknown) => {
   const trial = trialOf(h)
   let found = false
-  deep(v, s => { found ||= mask(s, trial, patterns).split(PH_SPLIT).some((p, i) => i % 2 === 1 && baseOf(p) in h.v.ph && !s.includes(p)); return s })
+  deep(v, s => { found ||= mask(s, trial, patterns).split(PH_SPLIT).some((p, i) => i % 2 === 1 && baseOf(p) in h.v.ph && !s.includes(p)); return s }, true)
   return found
 }
 const thrown = (err: unknown) => ({ kind: 'throw', message: String((err as Error)?.message ?? err) })
@@ -1372,8 +1376,8 @@ const seed = async ($: EngineInterface, k: Kept, h: Held, dir: string, seen: See
 // a folder as the pane names its env files, from the one the session started in, whatever folder it works in by now
 const relativeTo = (start: string, d: string) => d === start ? '' : `${d.startsWith(`${start}/`) ? d.slice(start.length + 1) : d}/`
 // One env value in the vault, and the parts of it that come back alone; whether it was new.
-const put = (h: Held, { key, value }: { key: string; value: string }, file: string, skip: readonly string[]) => {
-  if (skip.includes(key) || !isEnvSecret(key, value)) return false
+const put = (h: Held, { key, value, isLiteral }: EnvValue, file: string, skip: readonly string[]) => {
+  if (skip.includes(key) || !isEnvSecret(key, value, isLiteral)) return false
   const upper = key.toUpperCase().replace(/[.-]/g, '_'), label = LABEL.test(upper) ? upper : 'ENV', by = `${file}: ${key}`
   const isNew = !h.byValue.has(value)
   for (const { text, suffix } of [{ text: value, suffix: '' }, ...partsOf(value).filter(x => isEnvSecret(key + x.suffix, x.text))]) {
@@ -1488,7 +1492,7 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
       // the project is where the session started, wherever the shell stands by now
       for (const d of isAll || how === 'picks' || !named.length ? [...named, ...bases, cwd, start, root] : named) roots.add(d)
     }
-    roots.delete('/')
+    for (const d of roots) if (isTop(d)) roots.delete(d)
     let added = 0
     const files = new Set<string>()
     // the ones that are there first, as a text can name any number that are not
@@ -1511,7 +1515,7 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
         // Where the line can be from another file, one that a named file has is, and any other counts by the shape of its value
         // alone: `STATE_KEY=prod/terraform.tfstate` is no secret for its key. What stands behind the heading of a file that is
         // here was read there.
-        if (line && (others.some(t => t.includes(line)) || (isHead ? await isHere(file) || !isEnvSecret('X', x.value) : !isSure && !isEnvSecret('X', x.value)))) continue
+        if (line && (others.some(t => t.includes(line)) || (isHead ? await isHere(file) || !isEnvSecret('X', x.value, x.isLiteral) : !isSure && !isEnvSecret('X', x.value, x.isLiteral)))) continue
         if (put(h, x, file, k.envSkip)) { added++; files.add(file) }
       }
     }
@@ -1546,7 +1550,7 @@ const heldAgainst = async ($: EngineInterface, k: Kept, printed: string, canLook
     const text = printed.slice(0, 1_000_000), plain = [...new Set([text, text.replace(CODES, ''), ...WRITTEN.map(([, marks]) => bareOf(text, marks).bare)])].map(t => mask(t, h, []).split(PH_SPLIT).filter((_, i) => i % 2 === 0).join('\n'))
     const cwd = join(await $.session.cwd().catch(() => '/'), '.'), start = k.start ?? cwd
     if (canLook && (!w || now >= w.next)) {
-      const dirs = await envFolders($, [start, cwd].filter(x => x !== '/')), took = await $.clock.now() - now
+      const dirs = await envFolders($, [start, cwd].filter(x => !isTop(x))), took = await $.clock.now() - now
       w = k.waiting = { id: h.id, next: took < 25 ? 0 : now + Math.min(30_000, 100 * took), seen: k.waiting?.seen ?? new Map(), dirs }
     }
     const got: string[] = []
@@ -1568,7 +1572,7 @@ const valuesAt = async ($: EngineInterface, k: Kept, dir: string, seen: Seen) =>
   for (const f of await $.fs.list(dir).catch(() => [])) {
     if (f.kind === 'dir' || !isEnvPath(f.name)) continue
     const { got } = await reread($, k, seen, join(dir, f.name), envValues, false)
-    for (const { key, value } of got) if (!k.envSkip.includes(key) && isEnvSecret(key, value)) {
+    for (const { key, value, isLiteral } of got) if (!k.envSkip.includes(key) && isEnvSecret(key, value, isLiteral)) {
       for (const v of [value, ...partsOf(value).map(x => x.text)]) if (standsOut(v) || VENDOR.test(v) || (v.length >= 8 && /[0-9]/.test(v) && (/[^\w./:-]/.test(v) || (/[a-z]/.test(v) && /[A-Z]/.test(v))))) for (const t of [...spellings(v), encodeURIComponent(v), ...v.includes('-----BEGIN ') ? v.split(BREAK).filter(standsOut) : []]) all.add(t)
       for (const t of ['=', '="', "='", ': ', ': "', '":"', '": "', '\\":\\"', '\\": \\"']) all.add(key + t + value)
     }
@@ -1600,6 +1604,8 @@ const isPlaced = async ($: EngineInterface, printed: string, bases: readonly str
   for (const f of files) if (!(await Promise.all(bases.map(b => $.fs.exists(join(b, f)).catch(() => false)))).some(Boolean)) return false
   return true
 }
+// what holds a whole disk, which nothing looks through
+const isTop = (folder: string) => parent(folder) === folder
 // The folders under these that hold an env file, a linked one too: of 3,000 at most, those of the deepest root first. None that
 // a tool alone fills, and one that a build or a package manager can fill comes last, as an app can be called `vendor` too.
 const FILLED = /^(?:node_modules|\.git|\.hg|\.svn|\.next|\.nuxt|\.venv|venv|__pycache__|\.cache)$/
@@ -1848,7 +1854,7 @@ export const register: Register = (on, options) => {
     try { await $.command.register({ name: 'redact', description: 'See what redact hides from Claude and manage its rules.', argumentHint: USAGE, immediate: true }) }
     catch (err) { $.ui.log(`redact: /redact not registered: ${(err as Error)?.message ?? err}`, { to: 'debug' }) } // throws on hot reload (no session bound yet)
     try { await prune($) } catch (err) { $.ui.log(`redact: old vaults not pruned: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
-    warn($, kept, settings.flatMap((line, i) => lineFault(line) || !canMiss(read(line).pattern) ? [] : [{ how: `pattern #${i + 1} from settings`, pattern: line }]))
+    warn($, kept, settings.flatMap((line, i) => lineFault(line) || !mayMiss(read(line)) ? [] : [{ how: `pattern #${i + 1} from settings`, pattern: line }]))
     try { await sync($, kept); badge($, kept, await hold($, kept)) } // a --resume starts with a vault
     catch (err) { $.ui.log(`redact: vault not loaded: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
     try { await touch($, kept) } catch (err) { $.ui.log(`redact: vault time not refreshed: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
@@ -2087,7 +2093,7 @@ export const register: Register = (on, options) => {
     // No placeholder, nothing to restore: the vault is not read, so a store that can't be read
     // refuses only the calls that carry a placeholder. The guard below still runs.
     let open = false
-    deep(e, s => { open ||= s.includes('REDACT_'); return s })
+    deep(e, s => { open ||= s.includes('REDACT_'); return s }, true)
     const h = open ? await hold($, kept) : undefined
     const missing = new Set<string>()
     const path: unknown = (e as any).file_path, at = h && typeof path === 'string' ? restore(path, h) : path as string, texts = h && WRITES[e.tool] && await isPlan($, kept, at) ? WRITES[e.tool]! : []
@@ -2096,12 +2102,16 @@ export const register: Register = (on, options) => {
     // a question is only shown, so its values come back where the terminal alone shows it
     const isShown = !!h && e.tool === 'AskUserQuestion' && !await isTerminalOnly($)
     let isFilled = false
+    const fill = (s: string) => { isFilled ||= [...s.matchAll(PH_OR_ESC)].some(m => !m[1]); return restore(s, h!, missing) }
     const field = (k: string, x: unknown) => {
       if (isShown || KEPT_FIELDS[e.tool]?.includes(k)) return x
       if (k === 'old_string' && typeof x === 'string' && (texts.length || isStamped)) { const old = keptIn(file, adopt(x, h!), h!); if (old !== undefined) return old }
-      return texts.includes(k) && typeof x === 'string' ? stamp(adopt(x, h!), h!) : deep(x, s => { isFilled ||= [...s.matchAll(PH_OR_ESC)].some(m => !m[1]); return restore(s, h!, missing) })
+      return texts.includes(k) && typeof x === 'string' ? stamp(adopt(x, h!), h!) : deep(x, fill, true)
     }
-    const input = !h ? e : Object.fromEntries(Object.entries(e).map(([k, x]) => [k, field(k, x)])) as typeof e
+    // an MCP tool can take a field of any name, such as an address, and Claude has a placeholder for that; none takes the place
+    // of another field, `tool` say
+    const named = (k: string) => { const name = fill(k); return name in e ? k : name }
+    const input = !h ? e : Object.fromEntries(Object.entries(e).map(([k, x]) => [named(k), field(k, x)])) as typeof e
     if (missing.size) {
       const names = [...missing].join(', ')
       const isNo = missing.size > 1 ? 'are no placeholders' : 'is no placeholder'
@@ -2206,7 +2216,8 @@ export const register: Register = (on, options) => {
   })
   on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
     const f = await draw($, kept, e.surface, e.props.input)
-    return next(f ? { ...e, props: { ...e.props, input: deep(e.props.input, f) } } : e)
+    // Claude Code draws a tool of its own by the names of its fields
+    return next(f ? { ...e, props: { ...e.props, input: deep(e.props.input, f, /^mcp__/.test(e.props.tool)) } } : e)
   })
   on('ui.render', { component: 'ToolResult' }, async ($, e, next) => {
     const f = await draw($, kept, e.surface, e.props.output)
@@ -2664,7 +2675,7 @@ export const register: Register = (on, options) => {
       let r: Rule | undefined, no = ''
       try { r = d.pattern.trim() ? fromDraft(d) : undefined } catch (err) { no = why(err) }
       const as = r?.replacement ?? (d.name.trim() ? toLabel(d.name) : 'SECRET')
-      if (r && canMiss(r.pattern)) no = MISSES
+      if (r && mayMiss(r)) no = MISSES
       if (no || !r || !sample) return { as, why: no, found: '' }
       // masked as the Test section masks, so min, mixed only, skip prose and a v group count
       const tried = fresh()
@@ -2820,7 +2831,7 @@ export const register: Register = (on, options) => {
             {settings.map((src, i) => (
               <Box key={`set-${i}`} flexDirection="column">
                 <Box>{pattern(`${desk ? '' : '  '}${src}`)}{lineFault(src) ? null : label(read(src))}{skip(lineFault(src))}</Box>
-                {misses(!lineFault(src) && canMiss(read(src).pattern))}
+                {misses(!lineFault(src) && mayMiss(read(src)))}
               </Box>
             ))}
           </Box>}

@@ -20,9 +20,11 @@ const classOf = (c: string): Chars | undefined => CLASSES[c] ?? (CLASSES[c.toLow
 // a piece of a pattern: characters or a group's alternatives, how often it repeats, a \b, or what a lookaround looks for
 type Piece = { set?: Chars; ways?: Piece[][]; min: number; max: number; edge?: true; look?: Piece[][]; isBehind?: boolean }
 
-const parse = (src: string): Piece[][] => {
+const parse = (src: string, isCaseless: boolean): Piece[][] => {
   let i = 0
-  const one = (c: string) => chars(x => x === c || x.toLowerCase() === c.toLowerCase(), c.charCodeAt(0) > 127)
+  // the cases a character counts in, by the rule or by the `(?i:` it stands in
+  const cases = (x: string) => isCaseless ? [x, x.toLowerCase(), x.toUpperCase()] : [x]
+  const one = (c: string) => chars(x => cases(x).includes(c), c.charCodeAt(0) > 127)
   // what stands after a backslash: a class, or one character
   const escaped = (): Chars => {
     const c = src[i++] ?? '\\'
@@ -42,7 +44,7 @@ const parse = (src: string): Piece[][] => {
       if (c === '-' && from !== undefined && src[i] !== ']' && src[i] !== undefined) {
         const a = from, b = src[i] === '\\' ? src[i += 1]! : src[i]!
         i++
-        set = both(set, chars(x => (x >= a && x <= b) || (x.toLowerCase() >= a && x.toLowerCase() <= b), b.charCodeAt(0) > 127))
+        set = both(set, chars(x => cases(x).some(y => y >= a && y <= b), b.charCodeAt(0) > 127))
         from = undefined
         continue
       }
@@ -63,14 +65,18 @@ const parse = (src: string): Piece[][] => {
         // a lookaround takes no text; `(?i:` is a group with flags of its own
         const head = /^\?(?:[a-z-]*:|<[A-Za-z_$][\w$]*>|<?[=!])/.exec(src.slice(i))?.[0] ?? ''
         i += head.length
+        const was = isCaseless, [, on, off] = /^\?([a-z]*)-?([a-z]*):$/.exec(head) ?? []
+        isCaseless = !off?.includes('i') && (was || !!on?.includes('i'))
         const inner = alternatives()
+        isCaseless = was
         i++
         if (/[=!]$/.test(head)) { way.push({ min: 0, max: 1, look: inner, isBehind: head === '?<=' }); continue }
         piece.ways = inner
       } else if (c === '\\') {
         if (src[i] === 'b' || src[i] === 'B') { i++; way.push({ min: 1, max: 1, edge: true }); continue }
-        if (/[1-9]/.test(src[i] ?? '')) { i++; piece.set = NONE; piece.min = 0 } // a backreference, of any text
-        else if (src[i] === 'k') { i = src.indexOf('>', i) + 1; piece.set = NONE; piece.min = 0 }
+        // a backreference, of any text; `\k` is one where the pattern has a group of that name, and else the letter
+        const back = /^(?:[1-9]|k<([^>]*)>)/.exec(src.slice(i))
+        if (back && (back[1] === undefined || src.includes(`(?<${back[1]}>`))) { i += back[0].length; piece.set = NONE; piece.min = 0 }
         else piece.set = escaped()
       } else if (c === '[') piece.set = bracket()
       else piece.set = c === '.' ? not(both(one('\n'), one('\r'))) : one(c)
@@ -122,8 +128,8 @@ const BEFORE = ['the quick brown fox jumps over the lazy dog again and again and
 const groups = (ways: Piece[][]): Piece[] => ways.flat().flatMap(p => [...p.ways && p.max > 1 ? [p] : [], ...groups(p.ways ?? p.look ?? [])])
 // Whether the pattern does not find a match of its own any more once other text stands before it. One that needs what stands
 // before it, as `^KEY=`, does not find it behind a short text either, and tells nothing.
-const loses = (src: string, ways: Piece[][]): boolean => {
-  const re = new RegExp(src, 'gd'), repeated = groups(ways)
+const loses = (src: string, ways: Piece[][], isCaseless: boolean): boolean => {
+  const re = new RegExp(src, isCaseless ? 'gdi' : 'gd'), repeated = groups(ways)
   if (!repeated.length) return false
   const ends = (text: string, end: number) => { re.lastIndex = 0; for (let m, left = 50; left-- && (m = re.exec(text));) { if (m.index + m[0].length >= end) return true; if (!m[0]) re.lastIndex++ } return false }
   const own = repeated.slice(0, 6).flatMap(p => [0, 1, 2].flatMap(nth => [2, 4].map(times => { const one = sample(p.ways!, times, nth); return one ? one.repeat(Math.ceil(160 / one.length)) : '' }))).filter(Boolean)
@@ -137,12 +143,12 @@ const loses = (src: string, ways: Piece[][]): boolean => {
 
 // Whether a rule with this pattern can miss a match and nobody would know. Kept for each, as the pane asks at every draw.
 const told = new Map<string, boolean>()
-export const canMiss = (src: string): boolean => {
-  const was = told.get(src)
+export const canMiss = (src: string, isCaseless = false): boolean => {
+  const id = `${isCaseless} ${src}`, was = told.get(id)
   if (was !== undefined) return was
   let is = false
-  try { const ways = parse(src); is = search(ways) || loses(src, ways) } catch {}
+  try { const ways = parse(src, isCaseless); is = search(ways) || loses(src, ways, isCaseless) } catch {}
   if (told.size > 500) told.clear()
-  told.set(src, is)
+  told.set(id, is)
   return is
 }

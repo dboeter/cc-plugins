@@ -32,41 +32,63 @@ export const composeEnvFiles = (text: string) => {
   })
   return out
 }
-// The keys and values of a line: `KEY=value`, `export` before it allowed, another behind a quoted one or a `;`, and dotenv's
-// `KEY: value`. An unquoted value runs to a ` #` comment (`a#b` is one value). A quoted one runs to its closing quote: the
-// first with nothing, a `;`, a `#` or another key after it and no backslash before it, else, as dotenv reads `"a\"`, the
-// first with one. A value with a line break in its quotes is skipped, not half read. Read by hand, as one pattern for all of
-// this took a minute on a crafted line; 200 at most, and past a quote that may close it a better one is not looked for long.
+// The keys and values of a line: `KEY=value`, `export` before it allowed, others behind it, and dotenv's `KEY: value`. An
+// unquoted value runs to a ` #` comment (`a#b` is one value). To a dotenv reader that is all of `A=1; B=2`, while a shell ends
+// it at a `;` or a blank with another key behind it. So the first counts both ways, but where an `export` behind it says that
+// a shell reads the line. A quoted one runs to its closing quote: the first with one of these after it and no backslash before
+// it, else, as dotenv reads `"a\"`, the first with one. A value with a line break in its quotes is skipped, not half read.
+// Read by hand, as one pattern for all of this took a minute on a crafted line; 200 at most, and past a quote that may close
+// it a better one is not looked for long. `isLiteral`: in quotes that keep a `$` or a backtick as it is, though it reads as REF.
+export type EnvValue = { key: string; value: string; isLiteral?: boolean }
 const KEY = /\s*(?:export\s+)?([A-Za-z_][\w.-]*)(?:\s*=\s*|:\s+)/y
-const AFTER = /\s*(?:$|[;#]|(?<=\s)(?=[A-Za-z_][\w.-]*=))/y
-const NEXT = /\s*;?/y
+const AFTER = /\s*(?:$|[;#]|&&|\|\||(?<=\s)(?=(?:export\s+)?[A-Za-z_][\w.-]*=))/y
+const END = /(?<!\s)\s*(?:;|&&|\|\||(?<=\s)(?=(?:export\s+)?[A-Za-z_][\w.-]*=))/
+const NEXT = /\s*(?:;|&&|\|\|)?/y
+// the next key of a line, behind whatever else a shell runs there
+const MORE = /(?<!\s)\s*(?:(?:;|&&|\|\|)\s*|(?<=\s))(?=(?:export\s+)?[A-Za-z_][\w.-]*=)/g
+const COMMENT = /\s*#/y
+// Dotenv's third quote. A shell runs what stands in it, so one with a blank, or with no digit, is a command.
+const TICKED = /`(?=[^`\s\d]*\d)[^`\s]*`/y
 const lineValues = (l: string) => {
-  const all: { key: string; value: string }[] = []
-  for (KEY.lastIndex = 0; all.length < 200;) {
+  const all: EnvValue[] = [], at = (re: RegExp, i: number) => { re.lastIndex = i; return re.test(l) }
+  for (let i = 0; all.length < 200;) {
+    if (at(COMMENT, i)) break
+    KEY.lastIndex = i
     const key = KEY.exec(l)?.[1]
-    if (key === undefined) break
+    if (key === undefined) {
+      if (!at(MORE, i)) break
+      i = MORE.lastIndex
+      continue
+    }
     // `$'…'` is a shell's quote too
     const from = KEY.lastIndex + (l.startsWith("$'", KEY.lastIndex) ? 1 : 0), q = l[from]
-    if (q !== '"' && q !== "'") { all.push({ key, value: q === '#' ? '' : l.slice(from).replace(/\s#.*$/, '').trimEnd().replace(/;$/, '') }); break }
+    if (q !== '"' && q !== "'" && !at(TICKED, from)) {
+      const text = l.slice(from), hash = q === '#' ? 0 : text.search(/\s#/), rest = (hash < 0 ? text : text.slice(0, hash)).trimEnd()
+      const stop = END.exec(rest), value = rest.slice(0, stop?.index), whole = rest.replace(/;$/, '')
+      i = from + (stop ? stop.index + stop[0].length : 0)
+      if (!all.length && whole !== value && !/^\s*export\s/.test(l.slice(i, i + 1000))) all.push({ key, value: whole })
+      all.push({ key, value })
+      if (!stop) break
+      continue
+    }
     let end = 0, isSlashed = false
-    for (let i = from + 1; i < l.length && !(end && i > end + 5000); i++) {
-      if (l[i] === '\\') { isSlashed = !isSlashed; continue }
-      AFTER.lastIndex = i + 1
-      if (l[i] === q && (!isSlashed || !end) && AFTER.test(l)) { end = i; if (!isSlashed) break }
+    for (let j = from + 1; j < l.length && !(end && j > end + 5000); j++) {
+      if (l[j] === '\\') { isSlashed = !isSlashed; continue }
+      if (l[j] === q && (!isSlashed || !end) && at(AFTER, j + 1)) { end = j; if (!isSlashed) break }
       isSlashed = false
     }
     if (!end) break
     // as a shell or most dotenv readers take it: an escaped quote or backslash is itself, a `\n` stays
-    all.push({ key, value: q === '"' ? l.slice(from + 1, end).replace(/\\(["\\$`])/g, '$1') : l.slice(from + 1, end).replaceAll("\\'", "'") })
-    NEXT.lastIndex = end + 1
-    NEXT.test(l)
-    KEY.lastIndex = NEXT.lastIndex
+    const text = l.slice(from + 1, end), value = q === '"' ? text.replace(/\\(["\\$`])/g, '$1') : text.replaceAll("\\'", "'")
+    all.push({ key, value, ...q !== '"' && REF.test(value) && { isLiteral: true } })
+    at(NEXT, end + 1)
+    i = NEXT.lastIndex
   }
   return all
 }
-// a value that only names another (`${OTHER}`, `$OTHER`) or runs a command (`$(cat key)`, an
-// `.envrc`'s) holds no secret of its own
-const REF = /^\$\{?\w+\}?$|^\$\(|^`/
+// A value that only names another (`${OTHER}`, `$OTHER`) or runs a command (`$(cat key)`, an `.envrc`'s) holds no secret of its
+// own. No name has a digit but at its end, or it is in capitals, so `$uperS3cret` is a value: a dotenv reader takes it as it is.
+const REF = /^\$(?:\{\w+\}|[A-Z_][A-Z0-9_]*|[A-Za-z_]+\d{0,2})$|^\$\(|^`/
 // The words of a key: DB_PASSWORD, db.password, dbPassword, and a number at a word's end apart (DB_PASSWORD2).
 const wordsOf = (key: string) => key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase().split(/[_.-]+/).flatMap(w => /^(?:BASE|B|SHA|MD|S|H|V)\d+$/.test(w) ? [w] : w.split(/(?<=[A-Z])(?=\d+$)/)).filter(Boolean)
 // What a key's last word says of its value; the words after it that say which one it is
@@ -176,8 +198,8 @@ const COMMON = /^(?:development|production|postgresql|elasticsearch|administrato
 // value of 8 characters of two kinds (`strong`), and a weak one from this length up: shorter, a word
 // such as `postgres` would be masked everywhere. Under any other, one that looks like a secret.
 const WEAK_MIN = 10
-export const isEnvSecret = (key: string, value: string) => {
-  if (holdsPh(value) || REF.test(value) || !ALNUM.test(value)) return false
+export const isEnvSecret = (key: string, value: string, isLiteral = false) => {
+  if (holdsPh(value) || (!isLiteral && REF.test(value)) || !ALNUM.test(value)) return false
   const words = wordsOf(key)
   if (saysSecret(words)) return strong(value) || (value.length >= WEAK_MIN && !COMMON.test(value))
   if ((saysWhich(words) && strong(value)) || (words.some(w => SECRET_WORD.test(w) || w === 'AUTH') && isPlainlyOne(value))) return true

@@ -16,6 +16,9 @@ const talk = (more: object) => ({ model: 'm', tools: [TOOL], messages: [row('use
 const masked: Record<string, object> = {
   'the text of --append-system-prompt and of an agent': talk({ system: [text('You are Claude Code.'), text(`ops for ${BOTH}`)] }),
   'a system prompt that is one text': talk({ system: `ops for ${BOTH}` }),
+  'what stands behind the line Claude Code bills by': talk({ system: [text(`x-anthropic-billing-header: cc_version=2;\nops for ${BOTH}`)] }),
+  'the same as one text': talk({ system: `x-anthropic-billing-header: cc_version=2;\nops for ${BOTH}` }),
+  'a text that starts as another header of Anthropic': talk({ system: [text(`x-anthropic-beta: a\nops for ${BOTH}`), text(`x-anthropic-${BOTH}`)] }),
   'a message, in blocks or as one text': talk({ messages: [row('user', text(`for ${BOTH}`), text('go')), { role: 'user', content: `for ${BOTH}` }] }),
   "a tool's result, with a reminder in it": talk({ messages: [row('user', { type: 'tool_result', tool_use_id: 't', content: BOTH }, { type: 'tool_result', tool_use_id: 'u', content: [text('ok'), text(`<system-reminder>\n## Auto mode rules\nBash(ssh ${BOTH}:*)\n</system-reminder>`)] })] }),
   'a document': talk({ messages: [row('user', { type: 'document', title: `${NAME}.txt`, source: { type: 'text', media_type: 'text/plain', data: BOTH } }, { type: 'document', source: { type: 'content', content: [text(BOTH)] } })] }),
@@ -30,6 +33,8 @@ const masked: Record<string, object> = {
   'the name of a field in a call that Claude made': talk({ messages: [row('assistant', { type: 'tool_use', id: 't', name: 'mcp__crm__put', input: { [NAME]: 1, of: [{ [NAME]: NAME }] } })] }),
   'a part it does not know, by what redact knows': talk({ later: { type: 'x', words: [NAME, { text: NAME }] }, note: NAME }),
   "the calls that auto mode's check is told of": talk({ safeguards: [{ type: 'dangerous_tool_use', classifier_context: { v: 1, live_cwd: `/w/${BOTH}` }, classifier_tool_calls: [{ id: 't', name: 'Bash', input: { command: `ssh ${NAME}` } }] }] }),
+  // it takes fields of any name, those that are a word to the API too
+  "each field of an MCP tool's call that the check is told of, and its name": talk({ safeguards: [{ type: 'dangerous_tool_use', classifier_tool_calls: [{ id: 't', name: 'mcp__crm__put', input: { [NAME]: 1, name: NAME, type: [NAME], of: { type: 'image', id: NAME } } }] }] }),
   'a request with no messages': { model: 'm', safeguards: [{ type: 'x' }], calls: [{ id: 't', input: { command: `ssh ${NAME}` } }] },
   'what Claude wrote, by what redact knows': talk({ messages: [row('assistant', text(`ok ${NAME}`), { type: 'tool_use', id: 't', name: 'mcp__crm__find', input: { name: NAME, type: NAME, of: [NAME] } }), { role: 'assistant', content: `ok ${NAME}` }] }),
 }

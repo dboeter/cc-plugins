@@ -1,4 +1,4 @@
-import { ENV_FILE, TEMPLATE, envValues } from './env'
+import { ENV_FILE, TEMPLATE, envValues, type EnvValue } from './env'
 
 // What a call can have read, told from its text alone: the files and folders a shell command names or looks through, the env
 // files a text names, the lines of one that were printed, and how near it came to redact's store. redact.tsx asks the file
@@ -13,9 +13,10 @@ export const join = (folder: string, path: string) => {
   for (const x of all.slice(drive.length).split(drive ? /[\\/]+/ : /\/+/)) if (x === '..') parts.pop(); else if (x && x !== '.') parts.push(x)
   return `${drive}/${parts.join('/')}`
 }
-export const parent = (path: string) => path.replace(/\/[^/]*$/, '') || '/'
+// The folder a path is in. The top, `/` or a drive's, is in itself.
+export const parent = (path: string) => { const up = path.replace(/\/[^/]*$/, ''); return /^(?:[A-Za-z]:)?$/.test(up) ? `${up}/` : up }
 // whether a path is this folder or in it
-const holds = (folder: string, path: string) => path === folder || path.startsWith(folder === '/' ? '/' : `${folder}/`)
+const holds = (folder: string, path: string) => path === folder || path.startsWith(folder.endsWith('/') ? folder : `${folder}/`)
 // Where a path leaves open what it names: at a glob, braces, a variable or a substitution. -1 when it does not.
 export const openAt = (path: string) => path.search(/[*?[{$`]/)
 // the folder a path is in, as far as it says
@@ -26,15 +27,63 @@ export const folderOf = (path: string) => { const at = openAt(path); return pare
 // an escaped character or joined lines, a quoted text, blanks, what ends a command, redirects, or plain characters
 const PIECE = /\\[\s\S]|\$?'[^']*'|"(?:[^"\\]|\\[\s\S])*"|[ \t\r]+|[\n;&|()`]|[<>]+|[^\s\\'"\n;&|()`<>]+|[\s\S]/y
 const HEREDOC = /<<(?!<)-?[ \t]*(?:\\?([\w.-]+)|'([^'\n]+)'|"([^"\n]+)")/y
+// the end of a heredoc's body that starts at `from`, and of what ends it: its name, on a line of its own or before a `)`
+const docEnd = (text: string, from: number, name: string) => {
+  const stop = new RegExp(`^\\t*${name.replace(/[^\w ]/g, '\\$&')}(?:$|(?=\\)))`, 'gm')
+  stop.lastIndex = from
+  return { end: stop.exec(text)?.index ?? text.length, to: stop.lastIndex || text.length }
+}
+// A text in double quotes, from the first one on: where it ends, and the commands in it. A `$(…)` has quotes and heredocs of
+// its own, and in backticks some characters have a backslash more. Undefined where something in it is left open.
+const SPAN = /`((?:[^`\\]|\\[\s\S])*)`|'[^']*'/y
+const unslashed = (s: string) => s.replace(/\\(?:(["\\$`])|\n)/g, '$1')
+const quotedAt = (text: string, start: number): { to: number; inner: string[] } | undefined => {
+  const open = ['"'], inner: string[] = [], docs: string[] = []
+  let from = 0
+  for (let i = start + 1; i < text.length; i++) {
+    const c = text[i]!, isText = open.at(-1) === '"'
+    HEREDOC.lastIndex = i
+    const doc = c === '<' && !isText ? HEREDOC.exec(text) : null
+    if (doc) { docs.push((doc[1] ?? doc[2] ?? doc[3])!); i = HEREDOC.lastIndex - 1 }
+    else if (c === '\n' && docs.length) { for (const name of docs.splice(0)) i = docEnd(text, i + 1, name).to; i-- }
+    else if (c === '\\') i++
+    else if (c === '`' || (c === "'" && !isText)) {
+      SPAN.lastIndex = i
+      const m = SPAN.exec(text)
+      if (!m) return undefined
+      if (open.length === 1) inner.push(unslashed(m[1]!))
+      i = SPAN.lastIndex - 1
+    } else if (c === (isText ? '"' : ')')) {
+      open.pop()
+      if (!open.length) return { to: i + 1, inner }
+      if (open.length === 1) inner.push(text.slice(from, i))
+    } else if (c === '"') open.push(c)
+    else if (isText ? c === '$' && text[i + 1] === '(' : c === '(') {
+      if (isText) i++
+      if (open.length === 1) from = i + 1
+      open.push('(')
+    }
+  }
+  return undefined
+}
 // The simple commands of a command, each as its words, their quotes and backslashes undone. One in a substitution is one too,
 // and so is each line of a heredoc, which another shell may run. A comment is none.
 export const commandsIn = (text: string, depth = 0): string[][] => {
   const all: string[][] = [], docs: string[] = []
-  let words: string[] = [], word: string | undefined
+  // in a text that is no command, many quotes can have something left open, and each is looked at to the end
+  let words: string[] = [], word: string | undefined, tries = 5
   const endWord = () => { if (word !== undefined) words.push(word); word = undefined }
   const end = () => { endWord(); if (words.length) all.push(words); words = [] }
   for (let i = 0; i < text.length;) {
     if (text[i] === '#' && word === undefined) { const nl = text.indexOf('\n', i); i = nl < 0 ? text.length : nl; continue }
+    const quoted = text[i] === '"' && tries > 0 ? quotedAt(text, i) : undefined
+    if (text[i] === '"' && !quoted) tries--
+    if (quoted) {
+      word = (word ?? '') + unslashed(text.slice(i + 1, quoted.to - 1))
+      if (depth < 3) for (const x of quoted.inner) all.push(...commandsIn(x, depth + 1))
+      i = quoted.to
+      continue
+    }
     HEREDOC.lastIndex = PIECE.lastIndex = i
     const doc = text[i] === '<' ? HEREDOC.exec(text) : null
     if (doc) { endWord(); docs.push((doc[1] ?? doc[2] ?? doc[3])!); i = HEREDOC.lastIndex; continue }
@@ -44,16 +93,15 @@ export const commandsIn = (text: string, depth = 0): string[][] => {
       // each body up to the line that ends it, read on its own, as a quote in it may be an apostrophe
       end()
       for (const name of docs.splice(0)) {
-        const rest = text.slice(i), stop = new RegExp(`^\\t*${name.replace(/[^\w ]/g, '\\$&')}$`, 'm').exec(rest)
-        const body = stop ? rest.slice(0, stop.index) : rest
-        if (depth < 3) all.push(...commandsIn(body, depth + 1))
-        i += stop ? stop.index + stop[0].length : rest.length
+        const { end: stop, to } = docEnd(text, i, name)
+        if (depth < 3) all.push(...commandsIn(text.slice(i, stop), depth + 1))
+        i = to
       }
     } else if (p === '\\\n') continue
     else if (/[ \t\r<>]/.test(c)) endWord()
     else if (/[\n;&|()`]/.test(c)) end()
     else {
-      word = (word ?? '') + (c === '\\' ? p.slice(1) : c === "'" ? p.slice(1, -1) : p.startsWith("$'") ? p.slice(2, -1) : c === '"' ? p.slice(1, -1).replace(/\\(?:(["\\$`])|\n)/g, '$1') : p)
+      word = (word ?? '') + (c === '\\' ? p.slice(1) : c === "'" ? p.slice(1, -1) : p.startsWith("$'") ? p.slice(2, -1) : c === '"' ? unslashed(p.slice(1, -1)) : p)
       if (c === '"' && depth < 3) for (const m of p.matchAll(/\$\(((?:[^()]|\([^()]*\))*)\)|`([^`]*)`/g)) all.push(...commandsIn(m[1] ?? m[2]!, depth + 1))
     }
   }
@@ -279,6 +327,8 @@ const shownLine = (line: string) => line.replace(/\x1b\[[\d;]*[mK]/g, '').replac
 // `git diff --word-diff` has a line as it was and as it is in one, `[-KEY=old-]{+KEY=new+}` or `KEY=[-old-]{+new+}`: both.
 const byWord = (line: string) => /\[-.*?-\]|\{\+.*?\+\}/.test(line) ? [line.replace(/\{\+.*?\+\}/g, '').replace(/\[-(.*?)-\]/g, '$1'), line.replace(/\[-.*?-\]/g, '').replace(/\{\+(.*?)\+\}/g, '$1')] : [line]
 const OWN = /^(?:export\s+)?[A-Za-z_][\w.-]*=/
+// one with other text before it, as `echo "it was $(git show …)"` has the first: a key in capitals, as no sentence has
+const LATER = /(?<=[\s"'`([{<>|,;])(?:export\s+)?[A-Z][A-Z0-9_]*=(?=\S)/
 // what stands in a diff beside its lines
 const DIFF_LINE = /^(?:[-+ @\\]|index |(?:new|deleted|old) (?:file )?mode |similarity |(?:rename|copy) |Binary )/
 const HEADING = /^\s*(?:==> (.+) <==|(?:\+\+\+|---) (?:[ab]\/)?([^\t]+)|diff --git a\/.+ b\/(.+))/
@@ -290,12 +340,12 @@ const PATH_BEFORE = /^(.{1,400}?)([:-])(?:\d+\2)?(?=(?:export\s+)?[A-Za-z_][\w.-
 // that answers in JSON has the text in its strings. `line`: one with neither, which another file may hold, and one behind the
 // heading `head` prints, as the output of the next command has none (`isHead`).
 export const printedValues = (printed: string, whole: string | undefined, stringsIn: (v: unknown) => string[]) => {
-  const found: { key: string; value: string; file: string; line?: string; isHead?: boolean }[] = []
+  const found: (EnvValue & { file: string; line?: string; isHead?: boolean })[] = []
   let texts = [printed]
   if (/^\s*[[{"]/.test(printed)) try { texts = stringsIn(JSON.parse(printed)) } catch {}
   for (const s of texts) {
-    // a line without its number, and without the mark of a diff
-    const bare = (line: string, isDiff: boolean) => { const rest = line.replace(/^\s*\d+[:-]/, ''); return isDiff || !OWN.test(rest.trimStart()) ? rest.replace(/^\s*[+<>-] ?/, '') : rest }
+    // a line without its number, and without the mark of a diff; `@@ -9,7 +9,7 @@` has a line from above the change behind it
+    const bare = (line: string, isDiff: boolean) => { const rest = line.replace(/^\s*\d+[:-]|^@@+ [-+\d, ]+ @@+ /, ''); return isDiff || !OWN.test(rest.trimStart()) ? rest.replace(/^\s*[+<>-] ?/, '') : rest }
     // no line of an env file is longer; one in colour can be a diff's by word
     const lines = s.split(/\r?\n/).filter(l => l.trim() && l.length <= 20_000).flatMap(l => byWord(shownLine(l)).map((line, _, both) => ({ line, isByWord: both.length > 1 || l.includes('\x1b[') })))
     const isFile = whole !== undefined && lines.filter(l => /^#|^(?:export\s+)?[A-Za-z_][\w.-]*=/.test(bare(l.line, false))).length * 2 >= lines.length, hasWords = lines.some(l => l.isByWord)
@@ -311,14 +361,11 @@ export const printedValues = (printed: string, whole: string | undefined, string
         continue
       }
       if (isDiff && !isHead && from !== whole && !hasWords && !DIFF_LINE.test(line)) { from = whole; isDiff = false }
-      const rest = bare(line, isDiff)
-      if (OWN.test(rest.trimStart())) {
-        if (from === undefined || !(from !== whole || isFile || /^(?:export\s+)?[A-Z][A-Z0-9_]*=/.test(rest))) continue
-        found.push(...envValues(rest).map(x => ({ ...x, file: from!, line: from === whole || isHead ? rest.trim() : undefined, isHead: isHead && from !== whole })))
-        continue
-      }
-      const path = PATH_BEFORE.exec(line)
-      if (path && isEnvPath(path[1]!)) found.push(...envValues(line.slice(path[0].length)).map(x => ({ ...x, file: path[1]! })))
+      const rest = bare(line, isDiff), isOwn = OWN.test(rest.trimStart()), path = isOwn ? null : PATH_BEFORE.exec(line)
+      if (path && isEnvPath(path[1]!)) { found.push(...envValues(line.slice(path[0].length)).map(x => ({ ...x, file: path[1]! }))); continue }
+      const at = isOwn ? 0 : /^\s*#/.test(rest) ? -1 : rest.search(LATER), own = rest.slice(at)
+      if (at < 0 || from === undefined || !(from !== whole || isFile || /^(?:export\s+)?[A-Z][A-Z0-9_]*=/.test(own))) continue
+      found.push(...envValues(own).map(x => ({ ...x, file: from!, line: from === whole || isHead ? own.trim() : undefined, isHead: isHead && from !== whole })))
     }
   }
   return found

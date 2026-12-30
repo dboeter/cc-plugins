@@ -10,9 +10,9 @@ import { SPARES, VARS, setSpare, setVar } from './vars'
 // right before it keeps bash from expanding it. `lone`: a `$` right before it, or before that backslash, which bash would
 // pair with the placeholder's own. `tick`: inside backticks, where a backslash means something else. `nest`: within another
 // expansion, `word` where a plain value reads as itself (`${x:-…}`, arithmetic), `part` where it may not (a pattern).
-// `docs`: the heredocs around it.
+// `docs`: the heredocs around it; `sub`: one within `$(…)`.
 type How = 'sh' | 'dq' | 'doc' | 'sq' | 'ansi' | 'raw' | 'rem'
-type Doc = { word: [from: number, to: number]; from: number; to: number; end: string; tabs: boolean; quoted: boolean }
+type Doc = { word: [from: number, to: number]; from: number; to: number; end: string; tabs: boolean; quoted: boolean; sub: boolean }
 type Spot = { at: number; to: number; esc: boolean; how: How; slash: boolean; lone: boolean; tick: boolean; nest: '' | 'word' | 'part'; docs: Doc[] }
 
 // a line that ends in a backslash of its own, not in an escaped one: bash joins it with the next
@@ -27,6 +27,13 @@ const ANSI = /\$'(?:[^'"`\\{}$]|\\[^'"`{}$\n])*'/y
 // expands within single quotes, takes a # into a word, or reads on past an error, so no quotes around text hold.
 const ODD = /(?<=\((?:\\\n)*|[=?*+@!])\(|(?<=[\w$[])\[/y
 
+// Whether a line ends a heredoc: `end` where it is the delimiter. Within `$(…)`, bash 5.2 and later end it too where a line
+// only starts with the delimiter and has a `)` further on, and run the rest of that line: `cut`.
+const ending = (line: string, d: Doc): '' | 'end' | 'cut' => {
+  const l = d.tabs ? line.replace(/^\t+/, '') : line
+  return l === d.end ? 'end' : d.sub && l.startsWith(d.end) && l.includes(')', d.end.length) ? 'cut' : ''
+}
+
 // How bash reads the placeholders of a command, live and escaped ones, in order. Undefined where it can't tell: this is no
 // bash parser, and a backslash within backticks, single quotes within ${ } around more than plain characters, a quote or
 // heredoc left open, and operators within an array are past it. So is ODD in a command that holds an escaped one, whose
@@ -35,7 +42,7 @@ const CANNOT = new Error('the command is past what redact reads')
 const unsure = (): never => { throw CANNOT }
 const spots = (cmd: string): Spot[] | undefined => {
   const out: Spot[] = [], isText = cmd.includes(ESC)
-  let tick = false, nest: Spot['nest'] = ''
+  let tick = false, nest: Spot['nest'] = '', sub = false
   const at = (re: RegExp, i: number) => { re.lastIndex = i; return re.test(cmd) }
   // the length of the placeholder at i, 0 when none is there
   const phAt = (i: number) => cmd[i] === '$' ? PH_START.exec(cmd.slice(i))?.[0].length ?? 0 : 0
@@ -136,7 +143,9 @@ const spots = (cmd: string): Spot[] | undefined => {
     for (let from = i; from <= end;) {
       let to = lineEnd(from), part = cmd.slice(from, to), line = part
       while (!d.quoted && to < end && JOINED.test(part)) { const next = lineEnd(to + 1); part = cmd.slice(to + 1, next); line = line.slice(0, -1) + part; to = next }
-      if ((d.tabs ? line.replace(/^\t+/, '') : line) === d.end) {
+      const how = ending(line, d)
+      if (how === 'cut') unsure()
+      if (how) {
         d.to = from
         if (d.quoted) plain(i, from, 'raw')
         else for (let j = i; j < from; j++) {
@@ -154,8 +163,9 @@ const spots = (cmd: string): Spot[] | undefined => {
   }
   // Commands, up to `close` or the end. `isList`: an array's words, among which an operator is an error bash reads on past.
   const code = (start: number, end: number, close?: ')', isList = false): number => {
-    const was = nest
+    const was = nest, wasSub = sub
     nest = ''
+    sub = !!close && (sub || /[$<>]/.test(cmd[start - 2] ?? ''))
     // where the last escaped character stands: an escaped blank or `;` ends no word
     let lit = -1
     // whether a word would start at i; only bash's own blanks count, not a \r
@@ -195,7 +205,7 @@ const spots = (cmd: string): Spot[] | undefined => {
       } else if (c === ')') {
         if (open?.waits === ')') { open.waits = ';;'; continue }
         if (!close || docs.length || open) unsure()
-        nest = was
+        nest = was; sub = wasSub
         return i
       } else if (c === ';' && open?.waits === ';;' && /[;&]/.test(cmd[i + 1] ?? '')) {
         i += cmd.startsWith(';;&', i) ? 2 : 1
@@ -216,7 +226,7 @@ const spots = (cmd: string): Spot[] | undefined => {
       } else if (cmd.startsWith('<<<', i)) i += 2
       else if (cmd.startsWith('<<', i)) {
         const m = /^(<<(-?)[ \t]*)(?:'([^'\n]+)'|"([^"\\\n]+)"|(\\?)([\w.-]+))(?=[ \t\n;&|)<>]|$)/.exec(cmd.slice(i, end)) ?? unsure()
-        docs.push({ word: [i + m[1]!.length, i + m[0].length], from: 0, to: 0, end: (m[3] ?? m[4] ?? m[6])!, tabs: !!m[2], quoted: !m[6] || !!m[5] })
+        docs.push({ word: [i + m[1]!.length, i + m[0].length], from: 0, to: 0, end: (m[3] ?? m[4] ?? m[6])!, tabs: !!m[2], quoted: !m[6] || !!m[5], sub })
         i += m[0].length - 1
       } else if (c === '\n' && docs.length) {
         // that line end is read again, as a plain one
@@ -225,7 +235,7 @@ const spots = (cmd: string): Spot[] | undefined => {
       }
     }
     if (close || docs.length || cases.length) unsure()
-    nest = was
+    nest = was; sub = wasSub
     return i
   }
   try { code(0, cmd.length) } catch (e) { if (e === CANNOT) return undefined; throw e }
@@ -236,8 +246,6 @@ const spots = (cmd: string): Spot[] | undefined => {
 const LIVE = /[$`"\\]/
 // a value bash reads as itself wherever it stands
 const INERT = /^[\w./:@%+-][\w./:@%+=-]*$/
-// whether a value typed into a heredoc could end it, or lose a tab to its `<<-`
-const ends = (v: string, d: Doc) => v.split('\n').some(l => l.replace(/^\t+/, '') === d.end) || (d.tabs && v.includes('\t'))
 // the variable whose name bash would read on into a word typed right after it, as `$x` in `a$x`
 const nameBefore = (s: string) => /(?<![\\$])(?:\\\\)*(?:\$\$)*\$([A-Za-z_]\w*)$/.exec(s)?.[1]
 // a text with each line that ends in a backslash joined with the next
@@ -251,6 +259,12 @@ const splice = (cmd: string, edits: Edit[]) => {
   let out = '', at = 0
   for (const e of edits.sort((a, b) => a.from - b.from)) { out += cmd.slice(at, e.from) + e.text; at = e.to }
   return out + cmd.slice(at)
+}
+// Whether a heredoc ends sooner with these in it: at a line that does it once the text beside a value, or another value,
+// stands on it too. What follows would run as commands.
+const endsSooner = (cmd: string, edits: readonly Edit[], d: Doc) => {
+  const body = splice(cmd.slice(0, d.to), edits.filter(e => e.from >= d.from && e.to <= d.to)).slice(d.from)
+  return (d.quoted ? body : joined(body)).split('\n').some(l => ending(l, d))
 }
 type Live = (s: Spot, p: string, before: string) => { text: string; from?: number; to?: number } | undefined
 const render = (cmd: string, all: Spot[], live: Live): string | undefined => {
@@ -271,7 +285,7 @@ const render = (cmd: string, all: Spot[], live: Live): string | undefined => {
     if (s.tick && put !== p && /[\\`]/.test(put)) return undefined
     edits.push({ from, to, text: put })
   }
-  return splice(cmd, edits)
+  return [...new Set(all.flatMap(s => s.docs))].some(d => endsSooner(cmd, edits, d)) ? undefined : splice(cmd, edits)
 }
 
 // A command whose values bash takes from its environment, `name` giving the variable of each: undefined where that can't
@@ -307,7 +321,8 @@ export const filledIn = (cmd: string, held: (p: string) => string | undefined): 
   const all = spots(cmd)
   return all && render(cmd, all, (s, p, before) => {
     const v = held(p)
-    if (v === undefined || s.docs.some(d => ends(v, d))) return undefined
+    // a tab at a line's start would be lost to `<<-`
+    if (v === undefined || s.docs.some(d => d.tabs && v.includes('\t'))) return undefined
     if (s.how === 'raw') return { text: v }
     if (s.how === 'sq') return { text: v.replaceAll("'", "'\\''") }
     if (s.how === 'ansi') return { text: v.replace(/[\\']/g, '\\$&') }
@@ -324,7 +339,10 @@ export const filledIn = (cmd: string, held: (p: string) => string | undefined): 
   })
 }
 // A command redact can't read, its values typed in as they are: only where each reads as itself in any place. In a brace
-// expansion (`{a,b}`) it may not, nor in a ${ } but as its word.
+// expansion (`{a,b}`) it may not, nor in a ${ } but as its word, nor on a line that then ends a heredoc.
+const DELIMITER = /<<-?[ \t]*((?:\\.|'[^'\n]*'|"[^"\n]*"|[^\s;&|()<>'"\\])+)/g
+// the lines that may end one, whether bash joins those that end in a backslash or not
+const stops = (text: string, ends: readonly string[]) => [text, joined(text)].flatMap(t => t.split('\n')).filter(l => { const t = l.replace(/^\t+/, ''); return ends.some(e => t.startsWith(e) && /^$|[)}]/.test(t.slice(e.length))) }).length
 export const typedIn = (cmd: string, held: (p: string) => string | undefined): string | undefined => {
   if (spots(cmd) || cmd.includes(ESC)) return undefined
   let isInert = true
@@ -333,7 +351,8 @@ export const typedIn = (cmd: string, held: (p: string) => string | undefined): s
     isInert &&= INERT.test(v) && !/[$~\\]$|\$\w+$|(?<!\$)\{\S*$|\$\{(?!\w+:?[-=+?])[^}]*$/.test(near)
     return v
   })
-  return isInert ? out : undefined
+  const ends = [...new Set([...cmd.matchAll(DELIMITER)].map(m => m[1]!.replace(/\\(.)|['"]/g, '$1')))]
+  return isInert && ends.length < 100 && stops(out, ends) === stops(cmd, ends) ? out : undefined
 }
 // Whether bash expands every placeholder in a command by itself.
 export const expands = (cmd: string) => !cmd.includes(ESC) && withVars(cmd, () => 'x', p => `REDACT_${numberOf(p)}`) === cmd

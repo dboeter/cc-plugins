@@ -331,6 +331,9 @@ for (const { name, text, gap: ticket } of SHAPES) if (!ticket) test(`auto mode a
   await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
   expect((await $.tool.judge({ tool: 'Write', input: { file_path: '/p/a', content: text }, tool_use_id: 't1' })).decision).toBe('ask')
 })
+test('auto mode asks about a call with a held value as the name of a field', async ($, on) => {
+  expect(await judged($, on, PW, 'mcp__x__put', { of: [{ [PW]: 1 }] })).toBe('ask')
+})
 test('with dev in the vault, auto mode asks about --save-dev, where the word stands on its own', async ($, on) => {
   expect(await judged($, on, 'dev', 'Bash', { command: 'npm install --save-dev x' })).toBe('ask')
 })
@@ -358,7 +361,8 @@ test('auto mode asks about a call that redact filled a value in, wherever it sta
   for (const [i, text] of [`x_${ph('HELD')}`, 'no value', `as text \${!REDACT_1:?HELD}`].entries()) await $.tool.call({ tool: 'mcp__x__post', text, tool_use_id: `t${i}` })
   await $.tool.call({ tool: 'WebFetch', url: 'https://example.com/', prompt: `about ${ph('HELD')}`, tool_use_id: 't8' })
   await $.tool.call({ tool: 'Bash', command: `echo "x_${ph('HELD')}"`, tool_use_id: 't9' })
-  expect(said).toEqual(['ask', 'allow', 'allow', 'allow', 'allow'])
+  await $.tool.call({ tool: 'mcp__x__post', of: { [`x_${ph('HELD')}`]: 1 }, tool_use_id: 't10' })
+  expect(said).toEqual(['ask', 'allow', 'allow', 'allow', 'allow', 'ask'])
 })
 
 const REPEATS = '(?:\\w+\\s?)+=\\s*(?<v>\\S+)'

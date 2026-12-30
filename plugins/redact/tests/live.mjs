@@ -54,12 +54,14 @@ const scenarios = {
       bash(`grep -n '${ONE_PH}' config.yml new.yml; ls /nope-${ONE_PH}`, 'single quotes and an error'),
       use('Agent', { description: 'probe', prompt: `${MARK} use ${ONE_PH}`, subagent_type: 'general-purpose' }, 'Agent'),
       use('mcp__lab__echo', { text: `hi ${ONE_PH}` }, 'MCP'),
+      use('mcp__lab__echo', { text: 'x', [ONE_PH]: 1, of: [{ [`to ${TWO_PH}`]: { [ONE_PH]: TWO_PH } }] }, 'names of fields'),
       say(`done with ${ONE_PH}`),
     ], {
       sub: [bash('cat .env', 'cat in a subagent'), use('Write', { file_path: w.at('sub.txt'), content: `x=${ONE_PH}` }, 'Write in a subagent'), say(`it is ${ONE_PH}`)],
-      args: [...BYPASS, ...mcp('none', 'none', 'none')],
+      args: [...BYPASS, ...mcp('none', 'none', 'none', w.at('../got.jsonl'))],
     })
     check('no request holds a value', [...run.sent(PW), ...run.sent(PW2)])
+    check('an MCP tool gets the real values, in the names of its fields too', w.text('../got.jsonl') === [{ text: `hi ${PW}` }, { text: 'x', [PW]: 1, of: [{ [`to ${PW2}`]: { [PW]: PW2 } }] }].map(o => JSON.stringify(o) + '\n').join(''))
     check('the results Claude reads hold the placeholder', ['Read', 'cat .env', 'double quotes', 'large output', 'single quotes and an error', 'cat in a subagent', 'MCP'].filter(n => !run.result(n).includes(ONE_PH)))
     check('Edit and Write put the real values in the files', w.text('config.yml') === `host: db\npassword: ${PW}\nsecret: ${PW2}\nport: 5\n` && w.text('new.yml') === `a: ${PW}\nb: changed ${PW2}\n` && w.text('sub.txt') === `x=${PW}`)
     check('a command gets the real value in single quotes', run.result('single quotes and an error').includes('config.yml:2:'))
@@ -260,12 +262,14 @@ const scenarios = {
   async monorepo(check) {
     // `word`: a password that nothing but the way to its file tells from any other word
     const web = 'Nn4Bb7Vv2Cc9Xx1Z', shop = 'Gg5Hh8Jj3Kk6Ll0M', word = 'correct' + 'horsebattery', pem = SHAPES.find(s => s.name === 'as a private key over several lines').raw
-    const files = { 'apps/web/.env': `WEB_SECRET=${web}\nWEB_PASSWORD=${word}\n${ENV}`, 'config/prod.env': `PROD_SECRET=${shop}\n`, 'setup.sh': `mkdir -p apps/api; echo "API_SECRET=${web}" > apps/api/.env\n`, 'apps/web/main.ts': 'export {}\n', 'My Projects/shop/.env': `SHOP_SECRET=${shop}\n` }
+    const files = { 'apps/web/.env': `WEB_SECRET=${web}\nWEB_PASSWORD=${word}\n${ENV}`, 'config/prod.env': `PROD_SECRET=${shop}\n`, 'setup.sh': `mkdir -p apps/api; echo "API_SECRET=${web}" > apps/api/.env\n`, 'apps/web/main.ts': 'export {}\n', 'My Projects/shop/.env': `SHOP_SECRET=${shop}\n`, 'infra/.envrc': `export API_MODE=dev; export API_SECRET=${shop}\nexport API_KEY='$${web}'\n` }
     const cut = 'cut -d= -f2-', ways = {
       'cat and a glob': 'cat apps/*/.env', 'cut and a glob': `${cut} apps/*/.env`, awk: "awk -F= '{print $2}' apps/*/.env", 'a loop': `for d in apps/*; do ${cut} $d/.env; done`,
       'find -exec': `find . -name .env -exec ${cut} {} \\;`, 'a variable': `D=apps/web; ${cut} $D/.env`, 'cd twice': `cd apps && cd web && ${cut} .env`, 'grep -rh': "grep -rh '' apps",
       'an absolute path with a blank': w => `${cut} "${w.at('My Projects/shop/.env')}"`, 'cd to a folder with a blank': `cd "My Projects/shop" && ${cut} .env`,
-      'git show of a removed file': 'git show HEAD~1:apps/web/.env',
+      'git show of a removed file': 'git show HEAD~1:apps/web/.env', 'git show of one, in quotes': 'echo "it was $(git show "HEAD~1:apps/web/.env")"', 'git show of a change to one, whose header has another line': 'git show HEAD~2 -- apps/web/.env',
+      'quotes in a substitution': `echo "$(${cut} "apps/web/.env")"`, 'escaped quotes in backticks': `echo "\`${cut} \\"apps/web/.env\\"\`"`,
+      'the second key on a line': '. infra/.envrc; echo "$API_SECRET"', 'a value that starts with a $': '. infra/.envrc; echo "$API_KEY"',
       python: `python3 -c "print(open('apps/web/.env').read())"`, node: `node -p "require('fs').readFileSync('apps/web/.env','utf8')"`, backticks: `echo \`${cut} apps/web/.env\``, '$(<file)': 'echo "$(<apps/web/.env)"',
       'braces after the name': 'cat apps/web/.env{,.example}', 'braces around the names': `${cut} apps/web/{.env,.env.local}`, 'a glob over a folder': 'cat config/*', 'a removal behind it': `${cut} apps/web/.env; rm apps/web/.env`,
       'a loop over names': `for d in web config; do ${cut} apps/$d/.env; done`, 'cd in a loop': `for d in apps/*/; do (cd "$d" && ${cut} .env); done`, 'cd to $PWD': `cd "$PWD/apps/web" && ${cut} .env`,
@@ -297,7 +301,12 @@ const scenarios = {
       if (name === 'another branch') {
         w.git('checkout', '-qb', 'master2'); w.git('add', '-A'); w.git('commit', '-qm', 'a'); w.git('branch', 'other'); w.git('rm', '-q', 'apps/web/.env'); w.git('commit', '-qm', 'b'); w.git('branch', '-M', 'master2', 'master')
       }
-      if (name.startsWith('git show')) { w.git('add', '-A'); w.git('commit', '-qm', 'a'); w.git('rm', '-q', 'apps/web/.env'); w.git('commit', '-qm', 'b') }
+      if (name.startsWith('git show')) {
+        const env = `WEB_SECRET=${web}\nWEB_PASSWORD=${word}\nA=1\nB=2\nC=3\n`
+        if (name.includes('change')) { fs.writeFileSync(w.at('apps/web/.env'), env); w.git('add', '-A'); w.git('commit', '-qm', 'a') }
+        if (name.includes('change')) fs.writeFileSync(w.at('apps/web/.env'), `${env}D=4\n`)
+        w.git('add', '-A'); w.git('commit', '-qm', 'b'); w.git('rm', '-q', 'apps/web/.env'); w.git('commit', '-qm', 'c')
+      }
       const all = [typeof way === 'function' ? way(w) : way].flat()
       const steps = way ? all.map((c, i) => bash(c, i === all.length - 1 ? name : `step ${i}`))
         : [bash('cat apps/*/.env', 'start', { run_in_background: true }), bash('sleep 0.5', 'wait for it'), use('Read', lastPath('\\.output'), name)]
