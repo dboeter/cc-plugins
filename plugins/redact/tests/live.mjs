@@ -499,6 +499,9 @@ const scenarios = {
       const reads = run.requests.filter(b => JSON.stringify(b.messages).includes('Web page content'))
       check('Claude gets the answer about the page masked', run.result('WebFetch').includes(`password is ${ONE_PH}`))
       check('the model that reads the page gets the prompt with the placeholder', reads.length > 0 && reads.every(b => JSON.stringify(b.messages).includes(`find ${ONE_PH}`)))
+      const limited = await world({}, { '.claude/redact-rules.json': JSON.stringify({ rules: [], values: [{ text: 'northwind', label: 'CUSTOMER' }] }) })
+        .run('look it up', [use('WebSearch', { query: `news of ${ph(1, 'CUSTOMER')}`, allowed_domains: [`${ph(1, 'CUSTOMER')}.com`] }, 'WebSearch'), say('done')], { args: BYPASS })
+      check('a WebSearch sends its query with the placeholder, and only the domains it is limited to as they are, which the README says', limited.sent(`query: news of ${ph(1, 'CUSTOMER')}`).length && /a domain that a WebSearch is limited to/.test(readme()) ? limited.sent('northwind').filter(at => !/\.tools\.\d+\.allowed_domains\./.test(at)) : ['the query is in no request, or the README is silent'])
       check('that model gets the page with the placeholder too, and no request holds the value', [...run.sent(PW), ...reads.some(b => JSON.stringify(b.messages).includes(`password is ${ONE_PH}`)) ? [] : ['no request has the page that way']])
     } finally { site.close() }
   },
