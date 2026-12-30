@@ -200,18 +200,18 @@ const scenarios = {
       } finally { t.close() }
     }
     // "clear context": a new session, whose first prompt is the plan
-    const ruled = 'acme_Tt5Uu6Vv7Ww8', mine = 'acme_Xx9Yy8Zz7Aa6', isNew = t => t.includes('Implement the following plan')
+    const ruled = 'acme_Tt5Uu6Vv7Ww8', mine = 'acme_Xx9Yy8Zz7Aa6', asked = 'acme_Kk2Ll3Mm4Nn5', isNew = t => t.includes('Implement the following plan')
     const cleared = async () => {
       const w = world({ ...folder, 'a.txt': `key: ${ruled}\n`, 'b.txt': `key: ${mine}\n` }, { '.claude/settings.json': JSON.stringify({ showClearContextOnPlanAccept: true }), ...rules(['acme_\\w+', 'ACME']) })
       const t = await w.terminal([
         use('Read', all => ({ file_path: w.at(isNew(all) ? 'b.txt' : 'a.txt') }), 'Read'),
         use('Read', all => ({ file_path: w.at(isNew(all) ? 'a.txt' : 'apps/web/.env') }), 'Read a second'),
-        use('Write', all => isNew(all) ? { file_path: w.at('out.txt'), content: `${/set it to (\$\{[^}]+\})/.exec(all)?.[1]} ${/key: (\$\{[^}]+\})/.exec(all)?.[1]}` } : { file_path: planned(all), content: `# Plan\nset it to ${ph(1, 'ACME')}\n` }, 'Write'),
-        use('ExitPlanMode', {}, 'Exit'), say('done'),
+        use('Write', all => isNew(all) ? { file_path: w.at('out.txt'), content: `${/set it to (\$\{[^}]+\})/.exec(all)?.[1]} ${/key: (\$\{[^}]+\})/.exec(all)?.[1]}` } : { file_path: planned(all), content: `# Plan\nset it to ${ph(3, 'ACME')}\n` }, 'Write'),
+        use('ExitPlanMode', {}, 'Exit'), say('all set'), say('looked again'),
       ], { mode: 'plan', editor })
       try {
         await t.until('plan mode')
-        await t.type('make a plan')
+        await t.type(`rotate ${asked} now`)
         await t.until('clear context')
         await t.press('C-g')
         await t.until(`use ${web}`)
@@ -220,6 +220,11 @@ const scenarios = {
         await t.until('Do you want to create out.txt?')
         await t.press('1')
         for (let i = 0; i < 75 && !w.text('out.txt'); i++) await new Promise(r => setTimeout(r, 200))
+        // the new session goes on with the plan's file, and names it once plan mode is on again
+        await t.until('all set')
+        for (let i = 0; i < 6 && !/plan mode on/.test(await t.until('')); i++) { await t.press('BTab'); await new Promise(r => setTimeout(r, 300)) }
+        await t.type('look at it again')
+        await t.until('looked again')
         return { t, file: planOf(w), out: w.text('out.txt') }
       } finally { t.close() }
     }
@@ -227,6 +232,7 @@ const scenarios = {
     check('a value typed into the plan from the dialog that asks to approve it goes out in no request of the session', e.t.sent('do it').length > 2 ? inTurn(e.t) : ['the plan is in no request'])
     check('nor, with "clear context", in one of the session that carries it out', c.t.sent('Implement the following plan').length ? inTurn(c.t) : ['no session began with the plan'])
     check('nor does the request by which Claude Code names the session', naming(e.t) + naming(c.t) ? ['it holds the value'] : [e.t, c.t].some(t => t.requests.some(b => !b.tools?.length && JSON.stringify(b).includes(':?WEB_SECRET}'))) ? [] : ['no such request had the plan'])
+    check("nor the name of the plan's file, which that session goes on with, a value of the prompt before", c.t.requests.some(b => ['Implement the following plan', '/plans/${REDACT_'].every(x => JSON.stringify(b).includes(x))) ? c.t.sent(asked.toLowerCase().replace('_', '-')) : ['no request of that session names the plan'])
     check('the file holds its placeholder after that', [e.file, c.file].filter(x => x.includes(web) || !x.includes(':?WEB_SECRET}')))
     check('a plan accepted with "clear context" gives the new session its values', c.out === `${ruled} ${mine}` ? [...c.t.sent(ruled), ...c.t.sent(mine)] : [`${c.out}`])
   },
@@ -548,8 +554,8 @@ const scenarios = {
   async aws(check) {
     const go = login => {
       // a file so large that Claude Code has its tokens counted before a Read of it answers
-      const w = world({ ...TWO, 'big.log': `${'a line of a log that says something else each time\n'.repeat(1500)}pw=${PW}\n`, 'check.sh': 'cat .env; exit 3\n' }, { '.claude/settings.json': JSON.stringify({ permissions: { allow: ['Bash(sh check.sh)'] }, hooks: { PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'agent', prompt: `${MARK} look at $ARGUMENTS` }] }] } }) })
-      return w.run(`log in with ${PW}`, [bash('cat .env'), use('Read', { file_path: w.at('big.log') }, 'large'), say('done')], { args: [...BYPASS, '--append-system-prompt', `ops key ${PW}`], env: { ANTHROPIC_API_KEY: '', AWS_REGION: 'us-east-1', AWS_EC2_METADATA_DISABLED: 'true', ...login }, sub: [use('Read', { file_path: w.at('.env') }, 'Read'), use('Read', { file_path: w.at('big.log') }, 'large in the agent'), bash('sh check.sh', 'a failing command'), use('StructuredOutput', { ok: true }, 'verdict'), say('done')] })
+      const w = world({ ...TWO, 'big.log': `${'a line of a log that says something else each time\n'.repeat(1500)}pw=${PW}\n`, 'check.sh': 'cat .env; exit 3\n' }, { '.claude/settings.json': JSON.stringify({ permissions: { allow: ['Bash(sh check.sh)'], deny: ['Bash(curl:*)'] }, hooks: { PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'agent', prompt: `${MARK} look at $ARGUMENTS` }] }] } }) })
+      return w.run(`log in with ${PW}`, [bash('cat .env'), use('Read', { file_path: w.at('big.log') }, 'large'), say('done')], { args: [...BYPASS, '--append-system-prompt', `ops key ${PW}`], env: { ANTHROPIC_API_KEY: '', AWS_REGION: 'us-east-1', AWS_EC2_METADATA_DISABLED: 'true', ...login }, sub: [use('Read', { file_path: w.at('.env') }, 'Read'), use('Read', { file_path: w.at('big.log') }, 'large in the agent'), bash('sh check.sh', 'a failing command'), use('Edit', { file_path: w.at('.env'), old_string: `password: ${ONE_PH}`, new_string: 'x' }, 'an Edit that finds nothing'), bash(`curl "http://127.0.0.1:1/?k=${ONE_PH}"`, 'a command that a rule denies'), use('StructuredOutput', { ok: true }, 'verdict'), say('done')] })
     }
     const keys = { AWS_ACCESS_KEY_ID: 'AKIAMADEUPMADEUPXX', AWS_SECRET_ACCESS_KEY: 'made-up' }
     const runs = await Promise.all(Object.entries({ 'Amazon Bedrock': [{ CLAUDE_CODE_USE_BEDROCK: '1' }, { AWS_BEARER_TOKEN_BEDROCK: 'made-up' }], 'Claude Platform on AWS': [{ CLAUDE_CODE_USE_ANTHROPIC_AWS: '1', ANTHROPIC_AWS_WORKSPACE_ID: 'wrkspc_x' }, { ANTHROPIC_AWS_API_KEY: 'made-up' }] })
@@ -557,10 +563,12 @@ const scenarios = {
     const told = run => run.out.filter(d => d.subtype === 'ui_toast' && /signs your requests for AWS/.test(d.text)).length, not = ok => runs.filter(r => !ok(r)).map(r => r.on)
     check('it takes the signed requests, as redact leaves them as they were signed', not(r => r.signed.result('cat .env').includes(ONE_PH)))
     const isRead = run => ['Read', 'a failing command'].every(n => run.result(n).includes(TWO_PH)) && ['large', 'large in the agent'].every(n => run.result(n).includes(`pw=${ONE_PH}`))
-    check("a signed one holds a value only in what Claude Code adds by itself, not in what a hook's agent reads or runs", runs.flatMap(({ on, signed }) => isRead(signed) ? [...signed.sent(PW), ...signed.sent(PW2)].filter(at => !/\.system\./.test(at)).map(at => `${on}: ${at}`) : [`on ${on} a file was not read, no command failed, or it was not masked`]))
+    // a call that Claude Code refuses before it runs: the refusal quotes it
+    const isRefused = run => run.result('an Edit that finds nothing').includes(`password: ${ONE_PH}`) && /has been denied/.test(run.result('a command that a rule denies')) && run.result('a command that a rule denies').includes(ONE_PH)
+    check("a signed one holds a value only in what Claude Code adds by itself, not in what a hook's agent reads or runs", runs.flatMap(({ on, signed }) => isRead(signed) && isRefused(signed) ? [...signed.sent(PW), ...signed.sent(PW2)].filter(at => !/\.system\./.test(at)).map(at => `${on}: ${at}`) : [`on ${on} a file was not read, no call failed, or it was not masked`]))
     check("a toast tells the person so, once, and the README's Limits do", not(r => r.signed.sent(PW).length > 0 && told(r.signed) === 1 && limits().includes(r.on)))
     check('Claude Code has the large file counted where it may', runs.at(-1).keyed.others.some(o => /count_tokens$/.test(o.url) && o.text.includes(`pw=${ONE_PH}`)))
-    check('with an API key, no request holds a value', runs.flatMap(({ on, keyed }) => told(keyed) || !isRead(keyed) || !keyed.result('cat .env').includes(ONE_PH) ? [`on ${on} a toast says one does, or no answer came`] : [...keyed.sent(PW), ...keyed.sent(PW2)].map(at => `${on}: ${at}`)))
+    check('with an API key, no request holds a value', runs.flatMap(({ on, keyed }) => told(keyed) || !isRead(keyed) || !isRefused(keyed) || !keyed.result('cat .env').includes(ONE_PH) ? [`on ${on} a toast says one does, or no answer came`] : [...keyed.sent(PW), ...keyed.sent(PW2)].map(at => `${on}: ${at}`)))
   },
 
   // the other places Claude Code takes text for a request from, a value of its own in each
@@ -589,9 +597,15 @@ const scenarios = {
     const reached = name => run.sent(of(name)).length || run.sent(`:?${v[name].key}}`).length
     check('Claude Code put all of them in a request', Object.keys(v).filter(n => !reached(n)))
     check('a value is masked in each', Object.keys(v).filter(n => run.sent(of(n)).length))
-    // Claude Code names a session after its folder
-    const c = world({ 'Acme_Corp/a.txt': 'x\n' }, { '.claude/redact-rules.json': JSON.stringify({ rules: [], values: [{ text: 'Acme_Corp', label: 'CUSTOMER' }] }) }), listed = await c.run('go', [use('ListAgents', {}, 'list'), say('done')], { args: BYPASS, cwd: c.at('Acme_Corp'), env: { ENABLE_TOOL_SEARCH: 'false' } })
-    check('one in the name of the session is too', listed.result('list').includes(`This session is ${ph(2, 'SESSION')} [`) ? listed.sent('acme-corp') : [listed.result('list').slice(0, 200)])
+    // Claude Code names a folder it keeps after the repository, and the session after the folder it works in
+    const inFolders = await Promise.all(['Acme_Corp', 'Ørsted', '@northwind'].map(async folder => {
+      const c = world({ [`${folder}/a.txt`]: 'x\n' }, { '.claude/redact-rules.json': JSON.stringify({ rules: [], values: [{ text: folder, label: 'CUSTOMER' }] }) })
+      c.git('-C', c.at(folder), 'init', '-q')
+      const run = await c.run('go', [use('ListAgents', {}, 'list'), say('done')], { args: BYPASS, cwd: c.at(folder), env: { ENABLE_TOOL_SEARCH: 'false' } })
+      const all = JSON.stringify(run.requests), low = folder.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-/, '')
+      return [...all.toLowerCase().includes(low) ? [`${folder} as ${low}`] : [], ...run.result('list').includes(':?SESSION} [') && /projects\/-[^/]*\$\{REDACT_1b:\?CUSTOMER\}/.test(all) ? [] : [`${folder}: no folder or no session is named after it`]]
+    }))
+    check('one in the name of the folder that Claude Code keeps and in that of the session is too', inFolders.flat())
     // the API takes a tool's name as it is
     const named = await world({}, { '.claude/redact-rules.json': JSON.stringify({ rules: [], values: [{ text: 'northwind', label: 'CUSTOMER' }] }) }).run('go', [say('done')], { env: { ENABLE_TOOL_SEARCH: 'false' }, args: ['--mcp-config', JSON.stringify({ mcpServers: { northwind: { command: process.execPath, args: [path.join(import.meta.dirname, 'mcp.mjs'), 'none', 'none', 'none'], alwaysLoad: true } } })] })
     check("the name of an MCP server is the one place left, and the README's Limits name it", [...new Set(named.sent('northwind').map(at => at.replace(/\d+/g, 'N')))].filter(at => at !== 'request N.tools.N.name').concat(/name of an MCP server/.test(limits()) ? [] : ['the README is silent']))

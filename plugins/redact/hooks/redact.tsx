@@ -310,29 +310,31 @@ const spots = (h: Held, k: Known, s: string) => {
 // for a project, whose path is in every request, is `-home-me-acme-corp` for /home/me/acme_corp, `C--…` on Windows. A plan's file has
 // the start of the prompt, 40 characters of it, and two words more, and a session has the name of its folder and two hex digits. Those
 // are in lower case, with one `-` for a row of such characters.
-const folderName = (s: string) => s.replace(/[^A-Za-z0-9]/g, '-').replace(/^-+/, '')
-const lowName = (s: string) => folderName(s.toLowerCase()).replace(/-+/g, '-').replace(/-$/, '')
+const folderName = (s: string) => s.replace(/[^A-Za-z0-9]/g, '-')
+const lowName = (s: string) => folderName(s.toLowerCase()).replace(/-+/g, '-').replace(/^-|-$/g, '')
 // what is long enough to be told from any other word
 const isLong = (name: string) => name.replace(/-/g, '').length >= 4
 // With more than one `-` first, as for /__w, it is a command's option too, so at the start of a line a value counts from the second word on.
-const FOLDER = /((?<![\w-])-|(?<=[\\/])-{2,}|^-{2,}[A-Za-z0-9]+-|(?<![\w-])[A-Za-z]--)([A-Za-z0-9][A-Za-z0-9-]*)/gm
+const FOLDER = /((?<![\w-])-|(?<=[\\/])-{2,}|^-{2,}[A-Za-z0-9]+-+|(?<![\w-])[A-Za-z]-{2,})([A-Za-z0-9][A-Za-z0-9-]*)/gm
 // The other two are masked whole, under a label of their own: how each stands in a text, and what in it is no part of the prompt or folder.
 const PLAN = 'PLAN', AFTER = /(?:-[a-z0-9]+){2}$/, MADE_BY = 'names Claude Code makes'
 const WHOLE: [string, RegExp, RegExp][] = [
   [PLAN, /(?<=[\\/]plans[\\/]+)[a-z0-9]+(?:-[a-z0-9]+)+(?=\.md\b)/g, AFTER],
   ['SESSION', /(?<=\bfrom(?:-name)?=")(?:[a-z0-9]+-)+[0-9a-f]{2}(?=")|(?<![\w-])(?:[a-z0-9]+-)+[0-9a-f]{2}(?= \[[0-9a-f]{6}\])/g, /-[0-9a-f]{2}$/],
 ]
-// What each value of the vault is in such names: in a folder's by its first word, the longest first, and in lower case.
-type Names = { folder: Map<string, { name: string; p: string; ci: boolean }[]>; low: { name: string; isOut: boolean }[] }
+// What each value of the vault is in such names: in a folder's by its first word, the longest first, with how many `-` stand before
+// that, and in lower case.
+type Names = { folder: Map<string, { name: string; first: number; p: string; ci: boolean }[]>; low: { name: string; isOut: boolean }[] }
 const namesOf = (h: Held, k: Known): Names => {
   if (k.names) return k.names
   const folder: Names['folder'] = new Map(), low: Names['low'] = []
   // no file's name is longer than 255
   for (const [v, p] of h.byValue) if (v.length <= 255) {
-    const name = folderName(v), word = /^\w+/.exec(name)?.[0].toLowerCase(), all = lowName(v)
-    if (isLong(all)) low.push({ name: all, isOut: standsOut(v) })
-    if (!word || name === v || !isLong(name) || !name.includes('-')) continue
-    const x = { name, p, ci: caseless(h, v, p) }, same = folder.get(word)
+    const name = folderName(v), first = name.search(/\w/), all = lowName(v)
+    if (!isLong(all)) continue
+    low.push({ name: all, isOut: standsOut(v) })
+    if (name === v || !name.includes('-')) continue
+    const word = /\w+/.exec(name)![0].toLowerCase(), x = { name, first, p, ci: caseless(h, v, p) }, same = folder.get(word)
     if (same) same.push(x)
     else folder.set(word, [x])
   }
@@ -353,17 +355,19 @@ const namesValue = (names: Names, made: string) => names.low.some(({ name, isOut
 const namesIn = (h: Held, s: string) => {
   const found: { from: number; to: number; as: (stood: string) => string }[] = [], k = s.includes('-') ? knownOf(h) : null
   if (!k) return found
-  for (const run of s.matchAll(FOLDER)) {
-    const made = run[2]!, start = run.index + run[1]!.length
+  for (const { 0: run, 1: lead, 2: made, index: start } of s.matchAll(FOLDER)) {
     let done = 0
-    for (const { 0: word, index } of made.matchAll(/[A-Za-z0-9]+/g)) {
-      const x = index < done ? undefined : namesOf(h, k).folder.get(word.toLowerCase())?.find(({ name, ci }) => {
-        const stood = made.slice(index, index + name.length)
-        return (stood === name || (ci && stood.toLowerCase() === name.toLowerCase())) && !/\w/.test(made[index + name.length] ?? '')
+    for (const word of made!.matchAll(/[A-Za-z0-9]+/g)) {
+      const at = lead!.length + word.index
+      const x = at < done ? undefined : namesOf(h, k).folder.get(word[0].toLowerCase())?.find(({ name, first, ci }) => {
+        const from = at - first, stood = run.slice(from, from + name.length)
+        // one that starts with a symbol has the `-` of the folder before it too
+        return from >= done && (!first || run[from - 1] === '-') && (stood === name || (ci && stood.toLowerCase() === name.toLowerCase())) && !/\w/.test(run[from + name.length] ?? '')
       })
       if (!x) continue
-      done = index + x.name.length
-      found.push({ from: start + index, to: start + done, as: stood => respelled(h, stood, x.p) })
+      const from = at - x.first
+      done = from + x.name.length
+      found.push({ from: start + from, to: start + done, as: stood => respelled(h, stood, x.p) })
     }
   }
   if (/[\\/]plans[\\/]| \[[0-9a-f]{6}\]|\bfrom(?:-name)?="/.test(s)) for (const [label, made, own] of WHOLE) for (const m of s.matchAll(made))
@@ -872,6 +876,8 @@ const inherit = async ($: EngineInterface, k: Kept, s: string) => {
   if (!before) return
   const trial = trialOf(before)
   for (const p of mask(s, trial, []).match(PLAIN_PH) ?? []) { const value = s.includes(p) ? undefined : trial.v.ph[p]; if (value !== undefined) mint(h, value, labelOf(p), 'another session') }
+  // it goes on with the plan's file, whose name can hold a value that the text does not
+  for (const [p, value] of Object.entries(before.v.ph)) if (labelOf(p) === PLAN && before.v.by?.[p] === MADE_BY) mint(h, value, PLAN, MADE_BY)
 }
 // whether the terminal of this machine is all that draws the session
 const isTerminalOnly = async ($: EngineInterface) => { const s = await $.session.surfaces().catch(() => []); return s.length === 1 && s[0] === 'terminal' }
@@ -1708,7 +1714,7 @@ const inRecord = (v: any, f: (s: string) => string): unknown => {
 // An errored answer holds no record, and one of redact's own would drop what these tools send beside
 // theirs; a Read's is left out of the transcript by Claude Code where its row was masked. But an agent
 // can have no rows that a plugin gets, as one of a settings hook, so there a Read counts as any other
-// tool, and an error's text is masked here. Failing, a call that carried no placeholder keeps its answer as it is.
+// tool. Failing, a call that carried no placeholder keeps its answer as it is.
 const BESIDE = /^(?:Skill|ToolSearch)$/
 // the tools that answer with what an agent wrote
 const BY_AGENT = /^(?:Agent|Task|SendMessage)$/
@@ -1716,16 +1722,29 @@ const BY_AGENT = /^(?:Agent|Task|SendMessage)$/
 // which an answer of redact's own loses. A row that says it differently would cost the terminal the record, and so the diff.
 export const REREAD = 'This file holds a masked value, so the note that you have its current state may be wrong. Read a part of it that you have not read before you rely on it.'
 const recorded = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], e: { tool: string; tool_use_id?: string; agentId?: string }, r: ToolCallResult, isCarrying: boolean, reach: Reach): Promise<ToolCallResult> => {
-  if (r.deny !== undefined || r.result === undefined || (r.isError ? !e.agentId : BESIDE.test(e.tool) || (e.tool === 'Read' && !e.agentId))) return r
+  if (r.deny !== undefined || r.isError || r.result === undefined || BESIDE.test(e.tool) || (e.tool === 'Read' && !e.agentId)) return r
   try {
-    const text = r.isError ? r.text ?? textsIn(r.result).join('\n') : textsIn(r.result).join('\n'), { h, m, done } = await masker($, k, fixed, text)
-    if (r.isError) { const safe = (await covering($, k, h, m, reach, true, text))(text); await done(); return safe === text ? r : { deny: safe } }
+    const text = textsIn(r.result).join('\n'), { h, m, done } = await masker($, k, fixed, text)
     const result = inRecord(r.result, BY_AGENT.test(e.tool) ? m : await covering($, k, h, m, reach, true, text))
     await done()
     if (result === r.result) return r
     // the row is made from this record, so it holds this session's placeholders by now
     if (e.tool_use_id) k.recorded.add(e.tool_use_id)
     return { result, context: e.tool === 'Edit' ? [...r.context ?? [], REREAD] : r.context } as ToolCallResult
+  } catch (err) {
+    if (isCarrying) throw err
+    return r
+  }
+}
+// What such an agent reads of a call that failed, or that Claude Code or another plugin refused: a refusal quotes the call, with the
+// values that redact filled in.
+const unanswered = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], agentId: string | undefined, r: ToolCallResult, isCarrying: boolean, reach?: Reach): Promise<ToolCallResult> => {
+  const text = r.deny ?? (r.isError ? r.text ?? textsIn(r.result).join('\n') : undefined)
+  if (!agentId || text === undefined) return r
+  try {
+    const { h, m, done } = await masker($, k, fixed, text), safe = (await covering($, k, h, m, reach, true, text))(text)
+    await done()
+    return safe === text ? r : { deny: safe }
   } catch (err) {
     if (isCarrying) throw err
     return r
@@ -2095,13 +2114,14 @@ export const register: Register = (on, options) => {
       return { deny: `this call would reach the redact plugin's own config (its rules file, its store of vaults, or its entries in a settings file), which decides what gets masked. Ask the user to make that change: they edit the file themselves, or use /redact show.` }
     }
     const asked: unknown = (e as any).command, written = h && typeof asked === 'string' ? adopt(asked, h) : asked
-    const { tool, tool_use_id: id = '', agentId: _agent, ...given } = input as any, source = sourceOf(kept, tool, given)
+    const { tool, tool_use_id: id = '', agentId, ...given } = input as any, source = sourceOf(kept, tool, given)
     // the command can remove what it prints
     if (source) await envTouched($, kept, source)
     kept.calls.set(id, { source, isCarrying: !!h, isFilled, at: await $.clock.now().catch(() => 0) })
     let lent: string[] = []
     try {
-      if (!h || !SHELLS.includes(tool) || typeof written !== 'string') return await next(input)
+      // one that is refused before it runs gets to no tool.run
+      if (!h || !SHELLS.includes(tool) || typeof written !== 'string') return await unanswered($, kept, fromSettings, agentId, await next(input), !!h)
       const run = await lend($, kept.vars, h.v, written, command => $.tool.check({ tool, input: { ...given, command } } as any).catch(() => undefined))
       lent = run.lent
       if (run.deny !== undefined) return { deny: run.deny }
@@ -2109,7 +2129,7 @@ export const register: Register = (on, options) => {
       if (run.isHeld) kept.asked.add(id)
       // Claude Code names a command that runs in the background by its text where it has no description, to other apps too
       const name = run.isTyped && !given.description ? { description: written } : {}
-      return await next(run.command === asked ? e : { ...input, command: run.command, ...name } as typeof e)
+      return await unanswered($, kept, fromSettings, agentId, await next(run.command === asked ? e : { ...input, command: run.command, ...name } as typeof e), true)
     } finally {
       for (const all of [kept.calls, kept.rewritten, kept.asked]) all.delete(id)
       for (const name of await giveBack($, kept.vars, lent)) told($, `redact could not unset REDACT_${name}: commands started from now on can read its value`)
@@ -2134,7 +2154,8 @@ export const register: Register = (on, options) => {
       if (source.command) for (const x of [(r.result as any)?.taskId, (r.result as any)?.backgroundTaskId, ...savedIds(printed)]) if (typeof x === 'string') note(kept.tasks, x, source.command)
       if (reach && id) note(kept.reach, id, reach)
     }
-    return recorded($, kept, fromSettings, { tool, tool_use_id: id, agentId }, r, !!call?.isCarrying, reach)
+    const answer = await recorded($, kept, fromSettings, { tool, tool_use_id: id, agentId }, r, !!call?.isCarrying, reach)
+    return unanswered($, kept, fromSettings, agentId, answer, !!call?.isCarrying, reach)
   }).catch(async ($, e, next) => ({ deny: await failed($, kept, fromSettings, next.error, why => `${e.tool} ran, but its output is withheld: the redact plugin failed after it (${why}).`) }))
 
   // A rule that asks about a command as its values make it still asks, though the command itself

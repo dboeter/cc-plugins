@@ -224,6 +224,11 @@ test('a value in the name of the folder that Claude Code keeps for a project is 
   expect(named('José García', '-h-Jos--Garc-a/x')).toBe('-h-#/x')
   // where the first folder of the path starts with a symbol, as /__w does, and on a network path
   for (const top of ['---w-', '--work-', '--wsl-localhost-Ubuntu-home-me-']) expect(named('acme_corp', `/h/.claude/projects/${top}acme-corp/memory and\n${top}acme-corp`)).toBe(`/h/.claude/projects/${top}#/memory and\n${top}#`)
+  // a value that starts with a symbol has a - for that too, and without it is another folder's
+  for (const [v, made] of [['Ørsted', '-rsted'], ['@northwind', '-northwind'], ['_acme_corp', '-acme-corp']] as const) {
+    expect(named(v, `/h/.claude/projects/-h-w-${made}/memory, /h/.claude/projects/-${made}/x, C--w-${made}-web and C--${made}`)).toBe('/h/.claude/projects/-h-w-#/memory, /h/.claude/projects/-#/x, C--w-#-web and C--#')
+    expect(named(v, `/h/.claude/projects/-h-w${made}/memory and ${made.slice(1)}`)).toBe(`/h/.claude/projects/-h-w${made}/memory and ${made.slice(1)}`)
+  }
   // no name of those: a word like it stays readable
   for (const text of ['the my-password-db service', '--my-password=1', 'x --db-my-password', 'see docs/my-password.txt']) expect(named('my_password', text)).toBe(text)
 })
@@ -1251,6 +1256,17 @@ test('the session that a plan opens has the values in it that only the session b
   expect(await row(rows[1]!)).toBe(`use ${ph('API_KEY', 2)}`)
 })
 
+test("a session that a plan opens goes on with the plan's file, whose name can hold a value that only the session before knew", async ($, on) => {
+  const at = `/h/.claude/plans/rotate-${GH.toLowerCase().replace(/_/g, '-')}-tidy-quill.md`, masked = `The plan is at /h/.claude/plans/${ph('PLAN', 2)}.md`
+  on('prompt.attachment', () => ({ text: `The plan is at ${at}` }))
+  const { session, store } = planning($, on)
+  expect((await says($, at)).text).toBe(masked)
+  session.id = PLAN_B
+  await $.session.append({ door: 'prompt', origin: { kind: 'auto-continuation' }, uuid: 'u2', message: { type: 'user', role: 'user', content: [{ type: 'text', text: 'Implement the following plan:\n\nrotate it' }] } } as any)
+  expect((await says($, at)).text).toBe(masked)
+  expect(Object.values((store.get(`vault:${PLAN_B}`) as any).ph)).not.toContain(GH)
+})
+
 test('a plan named from the home folder is one too', async ($, on) => {
   const { files, call } = planning($, on)
   await call({ tool: 'Write', file_path: '~/.claude/plans/x.md', content: ph('API_KEY') })
@@ -1290,6 +1306,20 @@ test('an errored answer, an image, a skill and a record with no value stay the v
 })
 
 // no hook gets the rows of a settings hook's agent
+test("what an agent reads of a call that is refused before it runs is masked too, as the refusal quotes the values filled in", async ($, on) => {
+  world(on, HOLDS_GH)
+  const refusals: Record<string, any> = { Edit: { isError: true, result: 'x', text: `String to replace not found: ${GH}`, ref: 7 }, Bash: { deny: `Permission to use Bash with command curl ${GH} has been denied` } }
+  // Claude Code answers in the place of tool.run
+  on('tool.call', async (_$: any, e: any) => refusals[e.tool])
+  on('tool.check', () => ({ decision: 'allow' }) as any)
+  on('env.set', () => ({ value: {} }) as any)
+  const said = async (input: any, agentId?: string) => { const r: any = await $.tool.call({ tool_use_id: 't1', ...input, ...agentId && { agentId } } as any); return r.deny ?? r.text }
+  for (const input of [{ tool: 'Edit', file_path: '/a', old_string: ph('API_KEY'), new_string: 'x' }, { tool: 'Bash', command: `curl "${ph('API_KEY')}"` }]) {
+    const raw = refusals[input.tool].deny ?? refusals[input.tool].text
+    expect([await said(input, 'hook-agent-1'), await said(input)]).toEqual([raw.replace(GH, ph('API_KEY')), raw])
+  }
+})
+
 test("what an agent's failing call says is masked in the call's own answer, and one with no value stays the very answer the tool gave", async ($, on) => {
   world(on, HOLDS_GH)
   const masked = `Exit code 1\nno login with ${ph('API_KEY')}`
