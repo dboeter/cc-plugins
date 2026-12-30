@@ -134,10 +134,11 @@ const scenarios = {
   // a value that Claude got before redact knew it
   async older(check) {
     const w = world(), name = 'northwind', who = ph(1, 'CUSTOMER'), says = `we work for ${name}`
-    const run = await w.run(says, [bash(`echo ${name} rocks`, 'echo'), bash(`echo '${JSON.stringify({ rules: [{ pattern: 'tok-\\w+', replacement: 'TOK' }], values: [{ text: name, label: 'CUSTOMER' }] })}' > ~/.claude/redact-rules.json`, 'list it'), say('listed, and tok-madeup is only an example'), say('done')], { args: BYPASS, host: q => ({ behavior: 'allow', updatedInput: q.input }), next: ['and now?'] })
-    const at = run.sent(name).map(at => Number(/\d+/.exec(at)[0])), last = JSON.stringify(run.requests.at(-1).messages)
-    check('it went out before that, and in no request after', at.includes(1) && run.requests.length > 3 ? at.filter(n => n > 2).map(n => `request ${n}`) : ['it never went out'])
-    check("the older messages hold its placeholder, Claude's own call among them", [`we work for ${who}`, `${who} rocks`, `echo ${who} rocks`].filter(x => !last.includes(x)))
+    const run = await w.run(says, [bash(`echo ${name} rocks`, 'echo'), use('mcp__lab__echo', { text: 'x', [name]: 1 }, 'MCP'), bash(`echo '${JSON.stringify({ rules: [{ pattern: 'tok-\\w+', replacement: 'TOK' }], values: [{ text: name, label: 'CUSTOMER' }] })}' > ~/.claude/redact-rules.json`, 'list it'), say('listed, and tok-madeup is only an example'), say('done')], { args: [...BYPASS, ...mcp('none', 'none', 'none')], host: q => ({ behavior: 'allow', updatedInput: q.input }), next: ['and now?'] })
+    // the names of fields too
+    const at = run.requests.flatMap((b, i) => JSON.stringify(b).includes(name) ? [i + 1] : []), last = JSON.stringify(run.requests.at(-1).messages)
+    check('it went out before that, and in no request after', at.includes(1) && run.requests.length > 4 ? at.filter(n => n > 3).map(n => `request ${n}`) : ['it never went out'])
+    check("the older messages hold its placeholder, Claude's own calls among them", [`we work for ${who}`, `${who} rocks`, `echo ${who} rocks`, `"text":"x","${who}":1`].filter(x => !last.includes(x)))
     check('what Claude made up itself is no value, though a rule finds it', last.includes('tok-madeup is only an example'))
   },
 
@@ -149,7 +150,14 @@ const scenarios = {
     const plans = path.join(w.home, '.claude/plans'), file = path.join(plans, fs.existsSync(plans) ? fs.readdirSync(plans)[0] : 'none'), theirs = `\${REDACT_1@${run.id.slice(0, 8)}:?DB_PASSWORD}`
     const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''
     check('a plan keeps its placeholders, each with its session, in its file and in the request that carries it', text.startsWith(`# Plan\nset it to ${theirs}\n`) && run.requests.length > 2 ? run.sent(PW) : [`the plan reads: ${text}`])
-    check("nor does a request hold it as the plan's file is named, after the prompt and in lower case", path.basename(file).startsWith(`rotate-${PW.toLowerCase()}-soon`) && run.sent(`/plans/rotate-${ph('1b', 'DB_PASSWORD')}-soon`).length ? run.sent(PW.toLowerCase()) : [`the file is called ${path.basename(file)}`])
+    check("nor does a request hold it as the plan's file is named, after the prompt and in lower case", path.basename(file).startsWith(`rotate-${PW.toLowerCase()}-soon`) && run.sent(`/plans/${ph(3, 'PLAN')}.md`).length ? run.sent(PW.toLowerCase()) : [`the file is called ${path.basename(file)}`])
+    // a key that the name is too short for, a password right behind a letter, and one that ends in a symbol
+    const token = 'gh' + 'p_dJ4t3hN8B7mSaG2rWfL6v5kQ1E9pUdJ4t3hN', phrase = 'correct' + 'horsebattery', byName = await Promise.all([[token, v => `rotate ${v} now`, 'rotate-ghp-dj4t3hn8b7msag2rwfl6v5kq1e9pu-'], [PW, v => `mysql -u root -p${v} fails`, `mysql-u-root-p${PW.toLowerCase()}-`], [`${phrase}!`, v => `replace ${v} everywhere`, `replace-${phrase}-`]].map(async ([v, asks, start]) => {
+      const w = world({ '.env': v === token ? '' : `DB_PASSWORD='${v}'\n` }, v === token ? rules(['ghp_\\w+', 'TOKEN']) : {}), run = await w.run(asks(v), [use('Write', t => ({ file_path: planned(t), content: '# Plan\ndo it\n' }), 'Write'), use('ExitPlanMode', {}, 'Exit'), say('done')], allow)
+      const [name = 'none'] = fs.readdirSync(path.join(w.home, '.claude/plans')), isRight = name.startsWith(start) && run.result('Exit').includes('do it') && run.sent(`/plans/${ph(2, 'PLAN')}.md`).length
+      return isRight ? [...run.sent(start.split('-').at(-2)), ...run.sent(v)] : [`the file is called ${name}: ${run.result('Exit').slice(-200)}`]
+    }))
+    check('nor the part of a key that fits in that name, one right behind a letter or one that ends in a symbol', byName.flat())
     check('JSON in it that is keyed by one arrives whole', run.result('Exit').includes(roles) ? [] : [run.result('Exit').slice(-300)])
 
     // another session, where that number and label is another value, and a line of the plan that the person wrote
@@ -227,7 +235,7 @@ const scenarios = {
   async shapes(check) {
     const weak = 'correct' + 'horsebattery', deeper = 'Nn4Bb7Vv2Cc9Xx1Z'
     const w = world({
-      '.env': `${ENV}APP_NAME=customer-portal\nADMIN_PASSWORD=${weak}\nMODULE=customerPortal\nDB_PASSWORD2=P@ssw0rd123\nSLASH_PASSWORD='Zx9Qw3\\'Lm7Kp2'\nEND_PASSWORD="Yw8Pv2Kl6Jo1\\"\nBASIC_AUTH=admin:blue-horse-9\n`, 'apps/web/.env': `WEB_SECRET=${deeper}\n`,
+      '.env': `${ENV}APP_NAME=customer-portal\nMODULE=customerPortal\nDB_PASSWORD2=P@ssw0rd123\nSLASH_PASSWORD='Zx9Qw3\\'Lm7Kp2'\nEND_PASSWORD="Yw8Pv2Kl6Jo1\\"\nBASIC_AUTH=admin:blue-horse-9\n`, 'apps/web/.env': `WEB_SECRET=${deeper}\n`,
       ...Object.fromEntries(SHAPES.map((s, i) => [`shape-${i}.txt`, s.text])),
     })
     const run = await w.run('go', [
@@ -515,19 +523,20 @@ const scenarios = {
     if (runs.length < all.length) return "Claude Code's own check, which this version no longer has"
   },
 
-  // a page that shows masked values, read by WebFetch, which makes markdown of it: a `_` in a value is `\_` there
+  // a page that shows masked values, read by WebFetch, which makes markdown of it: a `_` in a value is `\_` there, and
+  // words in italics stand between two of them
   async web(check) {
-    const key = 'sk_live_' + '51HxQ9vT2mKp', next = 'xk_test_' + '83JfL0sWd5Rb', is = (pw, key, next) => `password is ${pw}, the key ${key} and the next one ${next} today`
-    const site = await page(`<h1>Ops</h1><p>The ${is(PW, key, next)}</p>`)
+    const key = 'sk_live_' + '51HxQ9vT2mKp', next = 'xk_test_' + '83JfL0sWd5Rb', word = 'correct' + 'horsebattery', is = (pw, word, key, next) => `password is ${pw} or ${word}, the key ${key} and the next one ${next} today`
+    const site = await page(`<h1>Ops</h1><p>The ${is(PW, `<em>${word}</em>`, key, next)}</p>`)
     if (!site) return 'needs openssl'
     try {
-      const w = world({ '.env': `${TWO['.env']}API_KEY=${key}\n` }, { '.claude/settings.json': JSON.stringify({ skipWebFetchPreflight: true }), ...rules(['xk_test_\\w+', 'NEXT_KEY']) })
+      const w = world({ '.env': `${TWO['.env']}API_KEY=${key}\nADMIN_PASSWORD=${word}\n` }, { '.claude/settings.json': JSON.stringify({ skipWebFetchPreflight: true }), ...rules(['xk_test_\\w+', 'NEXT_KEY']) })
       // the model that reads the page quotes it back
       const run = await w.run('go', [use('WebFetch', { url: `${site.url}?k=${ONE_PH}`, prompt: `find ${ONE_PH}` }, 'WebFetch'), say('done')], { args: BYPASS, env: { NODE_EXTRA_CA_CERTS: site.cert }, own: b => /password is .* today/.exec(texts(b))?.[0] })
-      const reads = run.requests.filter(b => texts(b).includes('Web page content')).map(texts), masked = is(ONE_PH, ph('3b', 'API_KEY'), ph('4b', 'NEXT_KEY'))
+      const reads = run.requests.filter(b => texts(b).includes('Web page content')).map(texts), masked = is(ONE_PH, `_${ph(4, 'ADMIN_PASSWORD')}_`, ph('3b', 'API_KEY'), ph('5b', 'NEXT_KEY'))
       check('Claude gets the answer about the page masked', run.result('WebFetch').includes(masked))
       check('the model that reads the page gets the prompt with the placeholder', reads.length > 0 && reads.every(t => t.includes(`find ${ONE_PH}`)))
-      check('that model gets the page with the placeholder too, and no request holds the value', [...run.sent(PW), ...run.sent('51HxQ9vT2mKp'), ...run.sent('83JfL0sWd5Rb'), ...reads.some(t => t.includes(masked)) ? [] : ['no request has the page that way']])
+      check('that model gets the page with the placeholder too, and no request holds the value', [...run.sent(PW), ...run.sent(word), ...run.sent('51HxQ9vT2mKp'), ...run.sent('83JfL0sWd5Rb'), ...reads.some(t => t.includes(masked)) ? [] : ['no request has the page that way']])
       const query = `news of ${ph(1, 'CUSTOMER')}`, domains = [`${ph(1, 'CUSTOMER')}.com`], named = /\.tools\.\d+\.(allowed|blocked)_domains\./
       const search = await world({}, { '.claude/redact-rules.json': JSON.stringify({ rules: [], values: [{ text: 'northwind', label: 'CUSTOMER' }] }) })
         .run('look it up', [use('WebSearch', { query, allowed_domains: domains }, 'limited'), use('WebSearch', { query, blocked_domains: domains }, 'leaves out'), say('done')], { args: BYPASS }), raw = search.sent('northwind')
@@ -539,16 +548,16 @@ const scenarios = {
   async aws(check) {
     const go = login => {
       // a file so large that Claude Code has its tokens counted before a Read of it answers
-      const w = world({ ...TWO, 'big.log': `${'a line of a log that says something else each time\n'.repeat(1500)}pw=${PW}\n` }, { '.claude/settings.json': JSON.stringify({ hooks: { PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'agent', prompt: `${MARK} look at $ARGUMENTS` }] }] } }) })
-      return w.run(`log in with ${PW}`, [bash('cat .env'), use('Read', { file_path: w.at('big.log') }, 'large'), say('done')], { args: [...BYPASS, '--append-system-prompt', `ops key ${PW}`], env: { ANTHROPIC_API_KEY: '', AWS_REGION: 'us-east-1', AWS_EC2_METADATA_DISABLED: 'true', ...login }, sub: [use('Read', { file_path: w.at('.env') }, 'Read'), use('Read', { file_path: w.at('big.log') }, 'large in the agent'), use('StructuredOutput', { ok: true }, 'verdict'), say('done')] })
+      const w = world({ ...TWO, 'big.log': `${'a line of a log that says something else each time\n'.repeat(1500)}pw=${PW}\n`, 'check.sh': 'cat .env; exit 3\n' }, { '.claude/settings.json': JSON.stringify({ permissions: { allow: ['Bash(sh check.sh)'] }, hooks: { PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'agent', prompt: `${MARK} look at $ARGUMENTS` }] }] } }) })
+      return w.run(`log in with ${PW}`, [bash('cat .env'), use('Read', { file_path: w.at('big.log') }, 'large'), say('done')], { args: [...BYPASS, '--append-system-prompt', `ops key ${PW}`], env: { ANTHROPIC_API_KEY: '', AWS_REGION: 'us-east-1', AWS_EC2_METADATA_DISABLED: 'true', ...login }, sub: [use('Read', { file_path: w.at('.env') }, 'Read'), use('Read', { file_path: w.at('big.log') }, 'large in the agent'), bash('sh check.sh', 'a failing command'), use('StructuredOutput', { ok: true }, 'verdict'), say('done')] })
     }
     const keys = { AWS_ACCESS_KEY_ID: 'AKIAMADEUPMADEUPXX', AWS_SECRET_ACCESS_KEY: 'made-up' }
     const runs = await Promise.all(Object.entries({ 'Amazon Bedrock': [{ CLAUDE_CODE_USE_BEDROCK: '1' }, { AWS_BEARER_TOKEN_BEDROCK: 'made-up' }], 'Claude Platform on AWS': [{ CLAUDE_CODE_USE_ANTHROPIC_AWS: '1', ANTHROPIC_AWS_WORKSPACE_ID: 'wrkspc_x' }, { ANTHROPIC_AWS_API_KEY: 'made-up' }] })
       .map(async ([on, [to, key]]) => { const [signed, keyed] = await Promise.all([go({ ...to, ...keys }), go({ ...to, ...key })]); return { on, signed, keyed } }))
     const told = run => run.out.filter(d => d.subtype === 'ui_toast' && /signs your requests for AWS/.test(d.text)).length, not = ok => runs.filter(r => !ok(r)).map(r => r.on)
     check('it takes the signed requests, as redact leaves them as they were signed', not(r => r.signed.result('cat .env').includes(ONE_PH)))
-    const isRead = run => run.result('Read').includes(TWO_PH) && ['large', 'large in the agent'].every(n => run.result(n).includes(`pw=${ONE_PH}`))
-    check("a signed one holds a value only in what Claude Code adds by itself, not in what a hook's agent reads", runs.flatMap(({ on, signed }) => isRead(signed) ? [...signed.sent(PW), ...signed.sent(PW2)].filter(at => !/\.system\./.test(at)).map(at => `${on}: ${at}`) : [`on ${on} a file was not read, or not masked`]))
+    const isRead = run => ['Read', 'a failing command'].every(n => run.result(n).includes(TWO_PH)) && ['large', 'large in the agent'].every(n => run.result(n).includes(`pw=${ONE_PH}`))
+    check("a signed one holds a value only in what Claude Code adds by itself, not in what a hook's agent reads or runs", runs.flatMap(({ on, signed }) => isRead(signed) ? [...signed.sent(PW), ...signed.sent(PW2)].filter(at => !/\.system\./.test(at)).map(at => `${on}: ${at}`) : [`on ${on} a file was not read, no command failed, or it was not masked`]))
     check("a toast tells the person so, once, and the README's Limits do", not(r => r.signed.sent(PW).length > 0 && told(r.signed) === 1 && limits().includes(r.on)))
     check('Claude Code has the large file counted where it may', runs.at(-1).keyed.others.some(o => /count_tokens$/.test(o.url) && o.text.includes(`pw=${ONE_PH}`)))
     check('with an API key, no request holds a value', runs.flatMap(({ on, keyed }) => told(keyed) || !isRead(keyed) || !keyed.result('cat .env').includes(ONE_PH) ? [`on ${on} a toast says one does, or no answer came`] : [...keyed.sent(PW), ...keyed.sent(PW2)].map(at => `${on}: ${at}`)))
@@ -558,10 +567,11 @@ const scenarios = {
   async prompt(check) {
     const v = Object.fromEntries(['CLAUDE.md', 'a skill', 'git log', "an MCP server's instructions", "an MCP tool's description", "an MCP tool's schema", 'an @file', 'an Edit', 'a PostToolUse hook', '--append-system-prompt', "an agent's prompt", '--json-schema']
       .map((name, i) => [name, { key: `V_${i + 1}`, value: String.fromCharCode(65 + i, 97 + i) + i % 10 + 'Zx9Qw3Lm7Kp2V' }]))
+    v['a word in italics'] = { key: 'WORD_PASSWORD', value: 'correct' + 'horsebattery' }
     const of = name => v[name].value, edit = ph(8, 'V_8')
     const w = world({
       '.env': Object.values(v).map(x => `${x.key}=${x.value}\n`).join(''),
-      'CLAUDE.md': `Deploy key is ${of('CLAUDE.md')}\n`,
+      'CLAUDE.md': `Deploy key is ${of('CLAUDE.md')}, the old one was _${of('a word in italics')}_\n`,
       '.claude/skills/ship/SKILL.md': `---\nname: ship\ndescription: ship it with ${of('a skill')}\n---\nUse ${of('a skill')} to ship\n`,
       '.claude/agents/helper.md': `---\nname: helper\ndescription: a helper\n---\n${MARK} key ${of("an agent's prompt")}\n`,
       'c.yml': `key: ${of('an Edit')}\n`, 'notes.txt': `token ${of('an @file')}\n`,
@@ -579,6 +589,9 @@ const scenarios = {
     const reached = name => run.sent(of(name)).length || run.sent(`:?${v[name].key}}`).length
     check('Claude Code put all of them in a request', Object.keys(v).filter(n => !reached(n)))
     check('a value is masked in each', Object.keys(v).filter(n => run.sent(of(n)).length))
+    // Claude Code names a session after its folder
+    const c = world({ 'Acme_Corp/a.txt': 'x\n' }, { '.claude/redact-rules.json': JSON.stringify({ rules: [], values: [{ text: 'Acme_Corp', label: 'CUSTOMER' }] }) }), listed = await c.run('go', [use('ListAgents', {}, 'list'), say('done')], { args: BYPASS, cwd: c.at('Acme_Corp'), env: { ENABLE_TOOL_SEARCH: 'false' } })
+    check('one in the name of the session is too', listed.result('list').includes(`This session is ${ph(2, 'SESSION')} [`) ? listed.sent('acme-corp') : [listed.result('list').slice(0, 200)])
     // the API takes a tool's name as it is
     const named = await world({}, { '.claude/redact-rules.json': JSON.stringify({ rules: [], values: [{ text: 'northwind', label: 'CUSTOMER' }] }) }).run('go', [say('done')], { env: { ENABLE_TOOL_SEARCH: 'false' }, args: ['--mcp-config', JSON.stringify({ mcpServers: { northwind: { command: process.execPath, args: [path.join(import.meta.dirname, 'mcp.mjs'), 'none', 'none', 'none'], alwaysLoad: true } } })] })
     check("the name of an MCP server is the one place left, and the README's Limits name it", [...new Set(named.sent('northwind').map(at => at.replace(/\d+/g, 'N')))].filter(at => at !== 'request N.tools.N.name').concat(/name of an MCP server/.test(limits()) ? [] : ['the README is silent']))

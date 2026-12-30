@@ -12,6 +12,8 @@ const PERCENT = 'Rf6/Ty3Gh8Bn1%'
 const PHRASE = 'my long secret 9x'
 const TOKEN = 'tk_live.7Gd-Rs4Np8Wc1'
 
+const WORD = 'correct' + 'horsebattery'
+
 export const ENV = `DB_PASSWORD=${PW}
 DATABASE_URL=${DB_URL}
 SIGNING_KEY="${PEM.join('\\n')}\\n"
@@ -21,6 +23,7 @@ QUEUE_URL=${QUEUE_URL}
 PERCENT_PASSWORD='${PERCENT}'
 PHRASE_PASSWORD='${PHRASE}'
 API_TOKEN=${TOKEN}
+ADMIN_PASSWORD=${WORD}
 `
 
 // `raw` must not reach Claude. Where it still does, `gap` names what describes that: a Roadbook ticket or a file here.
@@ -56,6 +59,10 @@ export const SHAPES: Shape[] = [
   { name: 'as a private key in JSON that PHP writes', raw: BODY[1]!, text: JSON.stringify({ key: PEM.join('\n') + '\n' }).replaceAll('/', '\\/') },
   { name: 'with _ as \\_, as markdown writes it', raw: 'Rs4Np8Wc1', text: `| token | ${TOKEN.replaceAll('_', '\\_')} | see db\\_docs |` },
   { name: 'with its symbols behind backslashes, as in a regex', raw: 'Rs4Np8Wc1', text: `grep -E '^token=${TOKEN.replace(/\W/g, '\\$&')}$' a\\.log` },
+  { name: 'that is a word, after \\n in JSON', raw: WORD, text: JSON.stringify({ log: `logging in with\n${WORD}\nok` }) },
+  { name: 'that is a word, after %3D', raw: WORD, text: `GET /login?next=x%26password%3D${WORD}%26y%3D1` },
+  { name: 'that is a word, in italics', raw: WORD, text: `The password is _${WORD}_, **_not ${WORD}_** and \\_${WORD}\\_` },
+  { name: 'that is a word, in italics in JSON', raw: WORD, text: JSON.stringify({ md: `It is now\n_${WORD}_\n` }) },
   { name: 'as the password of its URL alone', raw: URL_PW, text: `FATAL: password authentication failed, tried "${URL_PW}"` },
   { name: 'in the URL without its query', raw: URL_PW, text: `connecting to ${DB_URL.split('?')[0]}` },
   // app:PW in base64

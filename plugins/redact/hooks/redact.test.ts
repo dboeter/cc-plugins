@@ -127,8 +127,34 @@ test('a short value, or one of letters or digits alone, matches as a whole word 
     const h = fresh()
     mask(`PASS=${v}`, h, [pat('(?<=PASS=)\\S+')])
     expect(mask(`a ${v}, (${v}) -${v}`, h, [])).toBe(`a ${ph('SECRET')}, (${ph('SECRET')}) -${ph('SECRET')}`)
-    for (const s of [`tok_${v}`, `x${v}`, `${v}x`, `-p${v}`, `%3D${v}`]) expect(mask(s, h, [])).toBe(s)
+    for (const s of [`tok_${v}`, `x${v}`, `${v}x`, `-p${v}`]) expect(mask(s, h, [])).toBe(s)
+    // what an escape ends with is no part of the word
+    for (const before of ['%3D', '%253D', '"a\\n', '\\\\t', '\\u00e9']) expect(mask(`${before}${v}`, h, [])).toBe(`${before}${ph('SECRET')}`)
   }
+})
+
+test('a value in italics is masked, as WebFetch writes a page and a person types it; one within a name stays', () => {
+  const h = fresh(), x = ph('X')
+  mask('northwind', h, [pat('northwind', 'X')])
+  for (const [before, after] of [['_', '_'], ['is _the ', ' team_ so'], ['**_', '_**'], ['__', '__'], ['\\_', '\\_'], ['"a\\n_', '_\\nb"'], ['a_b _', ' = c__d'], ['', '_']]) {
+    const text = `${before}northwind${after}`, masked = mask(text, h, [])
+    expect(masked).toBe(`${before}${x}${after}`)
+    expect([restore(masked, h), mask(masked, h, [])]).toEqual([text, masked])
+  }
+  for (const text of ['my_northwind', 'northwind_api', 'a__northwind__b', 'a\\_northwind']) expect(mask(text, h, [])).toBe(text)
+  // a value with a _ of its own is found with it
+  const own = fresh()
+  mask('_secret', own, [pat('_secret', 'X')])
+  expect(mask('_secret and a secret', own, [])).toBe(`${x} and a secret`)
+})
+
+test('a rule that needs a word of its own finds a new value right behind an escape and in italics, and no two lines of JSON are one to it', () => {
+  const id = pat('\\bACME-\\d+\\b', 'X')
+  for (const [before, after] of [['"a\\n', '\\nb"'], ['\\\\t', ''], ['\\u00e9', ''], ['?id%3D', '&x'], ['%253D', ''], ['is _', '_'], ['"a\\n_', '_"'], ['self._', ' = 1']]) {
+    const text = `${before}ACME-1234${after}`, h = fresh(), masked = mask(text, h, [id])
+    expect([masked, restore(masked, h)]).toEqual([`${before}${ph('X')}${after}`, text])
+  }
+  for (const text of ['"020\\n1234567"', '020%201234567']) expect(mask(text, fresh(), [pat('\\d{3} \\d{7}')])).toBe(text)
 })
 
 test('a value matched inside a word is not split by a shorter one it starts with', () => {
@@ -181,25 +207,46 @@ test('beside a value over several lines, one with backslashes is masked too, and
   expect(mask(text, h, [])).toBe(`1\t${ph('PEM')}\n4\tmatch: /\\.ya?ml$/\n5\ttoken: ${ph('TOKEN', '2b')}\n6\tsee a\\_b`)
 })
 
-test('a value in the names that Claude Code makes of a path and of a prompt is masked, and restore gives the name back', () => {
-  const at = (v: string, text: string, ignoreCase = false) => {
-    const h = fresh()
-    mask(v, h, [{ re: new RegExp(v.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&'), ignoreCase ? 'dgi' : 'dg'), label: 'X' }])
-    const masked = mask(text, h, [])
-    expect([v, restore(masked, h), mask(masked, h, [])]).toEqual([v, text, masked])
-    return masked.replaceAll(ph('X', '1b'), '#').replaceAll(ph('X', '1c'), '#').replaceAll(ph('X'), 'X')
-  }
-  // the folder it keeps for a project, one of those in it, on Windows, and with letters beyond ASCII
-  expect(at('acme_corp', 'in /h/.claude/projects/-h-w-acme-corp/memory/ of /h/w/acme_corp')).toBe('in /h/.claude/projects/-h-w-#/memory/ of /h/w/X')
-  expect(at('Acme Corp', '-h-w-x\n-h-w-Acme-Corp\n-h-w-Acme-Corp-web-2\n-h-w-acme-corp\n-h-w-Acme-Corporate')).toBe('-h-w-x\n-h-w-#\n-h-w-#-web-2\n-h-w-acme-corp\n-h-w-Acme-Corporate')
-  expect(at('Acme Corp', '/tmp/claude-1000/-h-w-acme-corp/s1', true)).toBe('/tmp/claude-1000/-h-w-#/s1')
-  expect(at('acme.corp', 'C:\\Users\\me\\.claude\\projects\\C--Users-me-acme-corp\\memory')).toBe('C:\\Users\\me\\.claude\\projects\\C--Users-me-#\\memory')
-  expect(at('José García', '-h-Jos--Garc-a/x and /h/.claude/plans/for-jos-garc-a-witty-cupcake.md')).toBe('-h-#/x and /h/.claude/plans/for-#-witty-cupcake.md')
-  // a plan's file, whose name is in lower case; not a value that is a plain word there
-  expect(at('Zx9@Qw3Lm7$Kp2', '/h/.claude/plans/rotate-zx9-qw3lm7-kp2-for-good-mossy-quill.md')).toBe('/h/.claude/plans/rotate-#-for-good-mossy-quill.md')
-  expect(at('Shell', 'the shell script in /h/.claude/plans/move-the-shell-site-calm-otter.md for Shell')).toBe('the shell script in /h/.claude/plans/move-the-shell-site-calm-otter.md for X')
+// what a text becomes with one value in the vault: X for it, # for it in another spelling, <PLAN> or <SESSION> for a whole name
+const named = (v: string, text: string, ignoreCase = false) => {
+  const h = fresh()
+  mask(v, h, [{ re: new RegExp(v.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&'), ignoreCase ? 'dgi' : 'dg'), label: 'X' }])
+  const masked = mask(text, h, [])
+  expect([v, restore(masked, h), mask(masked, h, [])]).toEqual([v, text, masked])
+  return masked.replaceAll(ph('X', '1b'), '#').replaceAll(ph('X', '1c'), '#').replaceAll(ph('X'), 'X').replace(/\$\{REDACT_\d+:\?(PLAN|SESSION)\}/g, '<$1>')
+}
+test('a value in the name of the folder that Claude Code keeps for a project is masked, and restore gives the name back', () => {
+  // the folder, one of those in it, on Windows, and with letters beyond ASCII
+  expect(named('acme_corp', 'in /h/.claude/projects/-h-w-acme-corp/memory/ of /h/w/acme_corp')).toBe('in /h/.claude/projects/-h-w-#/memory/ of /h/w/X')
+  expect(named('Acme Corp', '-h-w-x\n-h-w-Acme-Corp\n-h-w-Acme-Corp-web-2\n-h-w-acme-corp\n-h-w-Acme-Corporate')).toBe('-h-w-x\n-h-w-#\n-h-w-#-web-2\n-h-w-acme-corp\n-h-w-Acme-Corporate')
+  expect(named('Acme Corp', '/tmp/claude-1000/-h-w-acme-corp/s1', true)).toBe('/tmp/claude-1000/-h-w-#/s1')
+  expect(named('acme.corp', 'C:\\Users\\me\\.claude\\projects\\C--Users-me-acme-corp\\memory')).toBe('C:\\Users\\me\\.claude\\projects\\C--Users-me-#\\memory')
+  expect(named('José García', '-h-Jos--Garc-a/x')).toBe('-h-#/x')
+  // where the first folder of the path starts with a symbol, as /__w does, and on a network path
+  for (const top of ['---w-', '--work-', '--wsl-localhost-Ubuntu-home-me-']) expect(named('acme_corp', `/h/.claude/projects/${top}acme-corp/memory and\n${top}acme-corp`)).toBe(`/h/.claude/projects/${top}#/memory and\n${top}#`)
   // no name of those: a word like it stays readable
-  for (const text of ['the my-password-db service', '--my-password=1', 'see docs/my-password.txt']) expect(at('my_password', text)).toBe(text)
+  for (const text of ['the my-password-db service', '--my-password=1', 'x --db-my-password', 'see docs/my-password.txt']) expect(named('my_password', text)).toBe(text)
+})
+
+test("a plan's file whose name holds a value, or the start of one, is masked by its whole name, and restore gives it back", () => {
+  const key = 'gh' + 'p_dJ4t3hN8B7mSaG2rWfL6v5kQ1E9pUdJ4t3hN'
+  for (const [v, name] of [
+    ['Zx9@Qw3Lm7$Kp2', 'rotate-zx9-qw3lm7-kp2-for-good-mossy-quill'], ['José García', 'for-jos-garc-a-witty-cupcake'],
+    // cut at 40 characters, right behind a letter, and with a symbol at its end
+    [key, 'rotate-ghp-dj4t3hn8b7msag2rwfl6v5kq1e9pu-partitioned-biscuit'], ['Zx9Qw3Lm7Kp2Vb5N', 'mysql-u-root-pzx9qw3lm7kp2vb5n-wiggly-nova'], ['correct' + 'horsebattery!', 'replace-correcthorsebattery-everywhere-crispy-cat'],
+    // a plain word, and one that is all of the prompt
+    ['Shell', 'move-the-shell-site-calm-otter'], ['Northwind', 'northwind-calm-otter'],
+  ] as const) for (const at of ['/h/.claude/plans/', 'C:\\\\Users\\\\me\\\\.claude\\\\plans\\\\']) expect(named(v, `is ${at}${name}.md there`)).toBe(`is ${at}<PLAN>.md there`)
+  // part of another word, only the first letters of one, the two words that Claude Code adds, no plan, and the word itself
+  for (const text of ['/h/.claude/plans/move-the-shells-calm-otter.md', '/h/.claude/plans/move-the-she-calm-otter.md', '/h/.claude/plans/move-it-calm-shell.md', 'docs/move-the-shell-site-calm-otter.md', 'the shell script']) expect(named('Shell', text)).toBe(text)
+})
+
+test("a session's name that holds a value of its folder is masked whole, where Claude reads of sessions", () => {
+  expect(named('Acme_Corp', 'This session is acme-corp-5b [607f7e] — x\n  other-one-17 [310aa6]  ·  interactive\n  acme-corp-web-c0 [310aa7]')).toBe('This session is <SESSION> [607f7e] — x\n  other-one-17 [310aa6]  ·  interactive\n  <SESSION> [310aa7]')
+  expect(named('Northwind', '<cross-session-message from="northwind-83" from-session="s2" from-name="northwind-83">hi</cross-session-message>')).toBe('<cross-session-message from="<SESSION>" from-session="s2" from-name="<SESSION>">hi</cross-session-message>')
+  for (const text of ['see northwind-83 and build [607f7e]', 'northwinds-83 [607f7e]', 'x="northwind-83"']) expect(named('Northwind', text)).toBe(text)
+  // one that reads as a folder's name too comes back whole
+  expect(named('acme_corp', '-h-acme-corp-5b [607f7e] c--h-acme-corp-5b [607f7e]')).toBe('-h-#-5b [607f7e] c--h-#-5b [607f7e]')
 })
 
 test('a text about placeholders in markdown stays as it is', () => {
@@ -1156,6 +1203,17 @@ for (const type of ['plan_mode', 'plan_mode_exit', 'plan_mode_reentry']) test(`t
   expect([files.get(at), files.get('/p/My Docs/setup.md'), files.get('/p/packages/api/My Docs/setup.md')]).toEqual([stamped('API_KEY'), GH, GH])
 })
 
+test('a plan whose name holds a value is written, read and edited by its placeholder, wherever the settings keep plans', async ($, on) => {
+  const name = `rotate-${GH.toLowerCase().replace(/_/g, '-')}-tidy-quill`, at = `/p/My Docs/${name}.md`, file_path = `/p/My Docs/${ph('PLAN', 2)}.md`
+  on('prompt.attachment', () => ({ text: `Your plan goes in ${at}` }))
+  const { files, call } = planning($, on)
+  expect((await says($, at)).text).toBe(`Your plan goes in ${file_path}`)
+  await call({ tool: 'Write', file_path, content: `a: ${ph('API_KEY')}\nb: x` })
+  expect(files.get(at)).toBe(`a: ${stamped('API_KEY')}\nb: x`)
+  await call({ tool: 'Edit', file_path, old_string: `a: ${ph('API_KEY')}`, new_string: `c: ${ph('API_KEY')}` })
+  expect(files.get(at)).toBe(`c: ${stamped('API_KEY')}\nb: x`)
+})
+
 test('a value that a shell command or the person puts in the plan stands there as its placeholder before the next request', async ($, on) => {
   on('prompt.attachment', () => ({ text: 'x' }))
   const toasts = toasted(on), { files, row, call } = planning($, on, { [PLAN]: `a: ${GH}\n` })
@@ -1229,6 +1287,19 @@ test('an errored answer, an image, a skill and a record with no value stay the v
   const answers: Record<string, any> = { Edit: { isError: true, result: `Error: ${GH}`, text: `Error: ${GH}`, ref: 7 }, mcp__x__shot: { result: [image], ref: 8 }, Skill: { result: { commandName: GH }, ref: 9 }, Glob: { result: { filenames: ['a', 'b'] }, ref: 10 } }
   on('tool.call', async (_$: any, e: any) => answers[e.tool])
   for (const tool of Object.keys(answers)) expect([tool, ((await $.tool.call({ tool, a: 'x' } as any)) as any).result]).toEqual([tool, answers[tool].result])
+})
+
+// no hook gets the rows of a settings hook's agent
+test("what an agent's failing call says is masked in the call's own answer, and one with no value stays the very answer the tool gave", async ($, on) => {
+  world(on, HOLDS_GH)
+  const masked = `Exit code 1\nno login with ${ph('API_KEY')}`
+  let text = masked.replace(ph('API_KEY'), GH)
+  on('tool.call', async () => ({ isError: true, result: `Error: ${text}`, text, ref: 7 }) as any)
+  const call = (agentId?: string): any => $.tool.call({ tool: 'Bash', command: 'npm test', tool_use_id: 't1', ...agentId && { agentId } } as any)
+  expect(await call('hook-agent-1')).toEqual({ isError: true, result: `Error: ${masked}`, text: masked })
+  expect((await call()).text).toBe(text)
+  text = 'Exit code 1\nno such test'
+  expect(await call('hook-agent-1')).toEqual({ isError: true, result: `Error: ${text}`, text, ref: 7 })
 })
 
 test('a placeholder the vault does not hold refuses the call and tells the person; its escape writes the literal', async ($, on) => {

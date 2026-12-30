@@ -4,7 +4,7 @@ import { COMPOSE, ENV_FILE, TEMPLATE, composeEnvFiles, envValues, isEnvSecret, p
 import { THEIRS, finder, holdsEntry, spellings, withhold, type Finder, type Judge } from './others'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, STAMPED, baseOf, holdsPh, labelOf, numberOf, stampOf, token } from './placeholder'
 import { canMiss } from './repeats'
-import { isSigned, outgoing } from './request'
+import { deep, isSigned, outgoing } from './request'
 import { ALNUM, EXAMPLES, standsOut, strong, type Rule } from './rules'
 import { giveBack, lend, type Vars } from './shell'
 
@@ -112,7 +112,7 @@ const fromDraft = (d: Draft): Rule => {
 // since it was saved. `known` is undefined until knownOf builds it, null when the vault is empty; `lengths` has the lengths
 // its values have, for `hide`; `met` the values behind another session's placeholders that a plan's file held (`meet`).
 type Vault = { at: number; n: number; ph: Record<string, string>; by?: Record<string, string>; ci?: Record<string, true>; env?: Record<string, string>; vn?: Record<string, number> }
-type Known = { re: RegExp; full: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string; breaks: string[] }[]; enc: Map<string, { p: string; ci: boolean }>; bent: Map<string, { p: string; ci: boolean }>; names?: Names[] }
+type Known = { re: RegExp; full: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string; breaks: string[] }[]; enc: Map<string, { p: string; ci: boolean }>; bent: Map<string, { p: string; ci: boolean }>; names?: Names }
 type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: Known | null; lengths?: number[]; met?: Map<string, string>; dirty: boolean }
 export const fresh = (id = ''): Held => ({ id, v: { at: 0, n: 0, ph: {} }, byValue: new Map(), dirty: false })
 
@@ -265,8 +265,8 @@ const knownOf = (h: Held) => {
     } else (isOut ? anywhere : words).push({ text: v, src: src(v), full })
     if (ci) alt.set(v.toLowerCase(), p)
     if (isBent) { const u = unbend(v); bent.set(ci ? u.toLowerCase() : u, { p, ci }) }
-    // `unslashed` takes the value's own backslashes out of a text too
-    if (SLASHED.test(v)) { const b = v.replace(SLASHES, ''); (isOut ? anywhere : words).push({ text: b, src: src(b), full: bend(b, src) }) }
+    // `asRead` takes the value's own backslashes out of a text too
+    if (v.search(SLASHES) >= 0) { const b = v.replace(SLASHES, ''); (isOut ? anywhere : words).push({ text: b, src: src(b), full: bend(b, src) }) }
     if (URL_PLAIN.test(v)) {
       const u = unpercent(v)
       ;(isOut ? anywhere : words).push({ text: v, full: percent(v, src) })
@@ -302,52 +302,78 @@ const TOO_MANY = 'too many values in this session. Press "forget all" in /redact
 const knownIn = (k: Known, s: string) => /[\\%]/.test(s) ? k.full : k.re
 // where the values of the vault start in a text, in order
 const spots = (h: Held, k: Known, s: string) => {
-  const of = (t: string) => [...t.matchAll(knownIn(k, t))].map(m => m.index), { bare, at } = SLASHED.test(s) ? bareOf(s) : { bare: '', at: [] }
-  return [...new Set([...of(s), ...namesIn(h, s).map(x => x.from), ...of(bare).map(i => at[i]!)])].sort((a, b) => a - b)
+  const of = (t: string) => [...t.matchAll(knownIn(k, t))].map(m => m.index)
+  const read = WRITTEN.filter(([has]) => has.test(s)).flatMap(([, marks]) => { const { bare, at } = bareOf(s, marks); return of(bare).map(i => at[i]!) })
+  return [...new Set([...of(s), ...namesIn(h, s).map(x => x.from), ...read])].sort((a, b) => a - b)
 }
-// Claude Code names things after a path or a prompt, with a `-` for each character that is no letter or digit. One is the folder it
-// keeps for a project, whose path is in every request: `-home-me-acme-corp` for /home/me/acme_corp (`C--…` on Windows). The other is a
-// plan's file, called after the first words of the prompt, in lower case and with one `-` for a row of those.
+// Claude Code names things after a path or a prompt, with a `-` for each character that is no letter or digit. The folder it keeps
+// for a project, whose path is in every request, is `-home-me-acme-corp` for /home/me/acme_corp, `C--…` on Windows. A plan's file has
+// the start of the prompt, 40 characters of it, and two words more, and a session has the name of its folder and two hex digits. Those
+// are in lower case, with one `-` for a row of such characters.
 const folderName = (s: string) => s.replace(/[^A-Za-z0-9]/g, '-').replace(/^-+/, '')
-const planName = (s: string) => folderName(s.toLowerCase()).replace(/-+/g, '-').replace(/-$/, '')
-// Each by a text it can't be without, how it stands there and what a value is in it.
-const NAMED: [string, RegExp, (value: string) => string][] = [
-  ['-', /(?<![\w-])(?:-|[A-Za-z]--)[A-Za-z0-9][A-Za-z0-9-]*/g, folderName],
-  ['.md', /(?<=[\\/])[a-z0-9]+(?:-[a-z0-9]+)+(?=\.md\b)/g, planName],
+const lowName = (s: string) => folderName(s.toLowerCase()).replace(/-+/g, '-').replace(/-$/, '')
+// what is long enough to be told from any other word
+const isLong = (name: string) => name.replace(/-/g, '').length >= 4
+// With more than one `-` first, as for /__w, it is a command's option too, so at the start of a line a value counts from the second word on.
+const FOLDER = /((?<![\w-])-|(?<=[\\/])-{2,}|^-{2,}[A-Za-z0-9]+-|(?<![\w-])[A-Za-z]--)([A-Za-z0-9][A-Za-z0-9-]*)/gm
+// The other two are masked whole, under a label of their own: how each stands in a text, and what in it is no part of the prompt or folder.
+const PLAN = 'PLAN', AFTER = /(?:-[a-z0-9]+){2}$/, MADE_BY = 'names Claude Code makes'
+const WHOLE: [string, RegExp, RegExp][] = [
+  [PLAN, /(?<=[\\/]plans[\\/]+)[a-z0-9]+(?:-[a-z0-9]+)+(?=\.md\b)/g, AFTER],
+  ['SESSION', /(?<=\bfrom(?:-name)?=")(?:[a-z0-9]+-)+[0-9a-f]{2}(?=")|(?<![\w-])(?:[a-z0-9]+-)+[0-9a-f]{2}(?= \[[0-9a-f]{6}\])/g, /-[0-9a-f]{2}$/],
 ]
-// What each value of the vault is in such a name, by its first word, the longest first. Not where that is a plain word: `shell` for
-// a customer called Shell would be masked everywhere from then on.
-type Names = Map<string, { name: string; p: string; ci: boolean }[]>
-const namesOf = (h: Held, nameOf: (value: string) => string) => {
-  const all: Names = new Map()
-  for (const [v, p] of h.byValue) {
-    // no file's name is longer than 255
-    const name = v.length > 255 ? '' : nameOf(v), word = /^\w+/.exec(name)?.[0].toLowerCase()
-    if (!word || name === v || name.replace(/-/g, '').length < 4 || !/[-\d]/.test(name)) continue
-    const x = { name, p, ci: caseless(h, v, p) }, same = all.get(word)
+// What each value of the vault is in such names: in a folder's by its first word, the longest first, and in lower case.
+type Names = { folder: Map<string, { name: string; p: string; ci: boolean }[]>; low: { name: string; isOut: boolean }[] }
+const namesOf = (h: Held, k: Known): Names => {
+  if (k.names) return k.names
+  const folder: Names['folder'] = new Map(), low: Names['low'] = []
+  // no file's name is longer than 255
+  for (const [v, p] of h.byValue) if (v.length <= 255) {
+    const name = folderName(v), word = /^\w+/.exec(name)?.[0].toLowerCase(), all = lowName(v)
+    if (isLong(all)) low.push({ name: all, isOut: standsOut(v) })
+    if (!word || name === v || !isLong(name) || !name.includes('-')) continue
+    const x = { name, p, ci: caseless(h, v, p) }, same = folder.get(word)
     if (same) same.push(x)
-    else all.set(word, [x])
+    else folder.set(word, [x])
   }
-  for (const same of all.values()) same.sort((a, b) => b.name.length - a.name.length)
-  return all
+  for (const same of folder.values()) same.sort((a, b) => b.name.length - a.name.length)
+  return k.names = { folder, low }
 }
-// where the vault's values stand in such names in a text
+// Whether a name in lower case has a value of the vault in it: as a word of its own, or anywhere where the value stands out, and also
+// where the name ends within one, as it was cut off there.
+const namesValue = (names: Names, made: string) => names.low.some(({ name, isOut }) => {
+  for (let i = made.indexOf(name[0]!); i >= 0; i = made.indexOf(name[0]!, i + 1)) {
+    if (!isOut && i && made[i - 1] !== '-') continue
+    const rest = made.slice(i)
+    if (rest.length > name.length ? rest.startsWith(name) && (isOut || rest[name.length] === '-') : isLong(rest) && name.startsWith(rest)) return true
+  }
+  return false
+})
+// where such names with a value in them stand in a text, or that value in a folder's, and what each becomes
 const namesIn = (h: Held, s: string) => {
-  const found: { from: number; to: number; p: string }[] = [], k = s.includes('-') ? knownOf(h) : null
-  if (k) for (const [i, [part, made, nameOf]] of NAMED.entries()) if (s.includes(part)) for (const run of s.matchAll(made)) {
-    const names = (k.names ??= [])[i] ??= namesOf(h, nameOf)
+  const found: { from: number; to: number; as: (stood: string) => string }[] = [], k = s.includes('-') ? knownOf(h) : null
+  if (!k) return found
+  for (const run of s.matchAll(FOLDER)) {
+    const made = run[2]!, start = run.index + run[1]!.length
     let done = 0
-    for (const { 0: word, index } of run[0].matchAll(/[A-Za-z0-9]+/g)) {
-      const x = index < done ? undefined : names.get(word.toLowerCase())?.find(({ name, ci }) => {
-        const stood = run[0].slice(index, index + name.length)
-        return (stood === name || (ci && stood.toLowerCase() === name.toLowerCase())) && !/\w/.test(run[0][index + name.length] ?? '')
+    for (const { 0: word, index } of made.matchAll(/[A-Za-z0-9]+/g)) {
+      const x = index < done ? undefined : namesOf(h, k).folder.get(word.toLowerCase())?.find(({ name, ci }) => {
+        const stood = made.slice(index, index + name.length)
+        return (stood === name || (ci && stood.toLowerCase() === name.toLowerCase())) && !/\w/.test(made[index + name.length] ?? '')
       })
       if (!x) continue
       done = index + x.name.length
-      found.push({ from: run.index + index, to: run.index + done, p: x.p })
+      found.push({ from: start + index, to: start + done, as: stood => respelled(h, stood, x.p) })
     }
   }
+  if (/[\\/]plans[\\/]| \[[0-9a-f]{6}\]|\bfrom(?:-name)?="/.test(s)) for (const [label, made, own] of WHOLE) for (const m of s.matchAll(made))
+    if (!h.byValue.has(m[0]) && namesValue(namesOf(h, k), m[0].replace(own, ''))) found.push({ from: m.index, to: m.index + m[0].length, as: stood => mint(h, stood, label, MADE_BY) })
   return found.sort((a, b) => a.from - b.from)
+}
+// The name of a plan's file by its path, as the settings can keep plans in any folder.
+const coverPlan = (h: Held, path: string) => {
+  const name = /([^\\/]+)\.md$/.exec(path)?.[1], k = knownOf(h)
+  if (name && k && !h.byValue.has(name) && namesValue(namesOf(h, k), name.replace(AFTER, ''))) mint(h, name, PLAN, MADE_BY)
 }
 // A match spanning lines restores to its lines alone, as they stood: the prefixes (a line number, an
 // indent) are how a tool showed it, not part of it, but for those in a JSON string. Where the value
@@ -398,21 +424,31 @@ export const mask = (text: string, h: Held, patterns: readonly Pattern[], isKept
   const bare = out.replace(CODES, '')
   return maskPlain(bare, h, patterns, isKept) === bare ? out : maskPlain(s.replace(CODES, ''), h, patterns, isKept)
 }
-// A symbol of keys, addresses, hosts and phone numbers behind backslashes, as markdown writes `sk\_live` and a regex `db\.internal`:
-// no pattern knows it that way.
-const SLASHED = /\\+(?=[_\-.:@%+()\/])/, SLASHES = new RegExp(SLASHED, 'g')
-// a text without those, and where in the text each character of that stands
-const bareOf = (s: string) => {
+// What keeps a pattern from knowing a value, as JSON, a URL, markdown or a regex writes the text around it: a backslash before a symbol
+// of keys, addresses, hosts and phone numbers (`sk\_live`, `db\.internal`), an escape that ends right before a word (`\nhunter2`,
+// `%3Dhunter2`), and a `_` on each side of words in italics.
+const SLASHES = /\\+(?=[_\-.:@%+()\/])/g
+const ESCAPE = '(?<!\\\\)\\\\+(?:[bfnrt]|u[\\dA-Fa-f]{4})|%(?:25){0,3}[\\dA-Fa-f]{2}'
+const MARKS = `(${ESCAPE})(?=\\\\*\\w)|(?=[\\\\_])(?:(?<![A-Za-z0-9_\\\\])|(?<=${ESCAPE}))(?:\\\\*_)+|(?<![_\\\\])(?:\\\\*_)+(?!\\\\*_|[A-Za-z0-9])`
+// Whether a text has some, and what they are. The backslashes alone first, as a value can start with a `_` of its own.
+const WRITTEN: [RegExp, RegExp][] = [[new RegExp(SLASHES, ''), SLASHES], [new RegExp(MARKS), new RegExp(`${MARKS}|${SLASHES.source}`, 'g')]]
+// a text without those, an escape as the line break it mostly is, and where in the text each character of that stands
+const bareOf = (s: string, marks: RegExp) => {
   const at: number[] = []
-  let next = 0
-  for (const m of [...s.matchAll(SLASHES), { index: s.length, 0: '' }]) { while (next < m.index) at.push(next++); next += m[0].length }
-  return { bare: s.replace(SLASHES, ''), at }
+  let bare = '', next = 0
+  for (const m of [...s.matchAll(marks), { index: s.length, 0: '', 1: undefined }]) {
+    bare += s.slice(next, m.index)
+    while (next < m.index) at.push(next++)
+    if (m[1]) { bare += '\n'; at.push(next) }
+    next += m[0].length
+  }
+  return { bare, at }
 }
-// `f`, a masking, on `s` as it reads without those backslashes. What that finds is masked where it stands in `s`, as another
+// `f`, a masking, on `s` as it reads without them. What that finds is masked where it stands in `s`, as another
 // spelling where it held one of them, so restore gives the text back as it stood. Where its place can't be told, as with a value
 // over several lines that each have a prefix, `s` goes without them.
-const unslashed = (s: string, h: Held, f: (bare: string) => string) => {
-  const { bare, at } = bareOf(s), found = f(bare)
+const asRead = (s: string, marks: RegExp, h: Held, f: (bare: string) => string) => {
+  const { bare, at } = bareOf(s, marks), found = f(bare)
   if (found === bare) return s
   let out = '', done = 0, pos = 0
   for (const [i, x] of found.split(PH_SPLIT).entries()) {
@@ -428,16 +464,14 @@ const unslashed = (s: string, h: Held, f: (bare: string) => string) => {
   }
   return out + s.slice(done)
 }
-const maskPlain = (s: string, h: Held, patterns: readonly Pattern[], isKept: boolean) => {
-  const out = maskOnce(s, h, patterns, isKept)
-  return SLASHED.test(out) ? between(out, part => SLASHED.test(part) ? unslashed(part, h, t => maskOnce(t, h, patterns, true)) : part) : out
-}
+const maskPlain = (s: string, h: Held, patterns: readonly Pattern[], isKept: boolean) =>
+  WRITTEN.reduce((out, [has, marks]) => has.test(out) ? between(out, part => has.test(part) ? asRead(part, marks, h, t => maskOnce(t, h, patterns, true)) : part) : out, maskOnce(s, h, patterns, isKept))
 const maskOnce = (s: string, h: Held, patterns: readonly Pattern[], isKept: boolean) => {
   const swapped = patterns.reduce((acc, x) => between(acc, part => swap(part, h, x)), s)
   if (!holdsPh(swapped) && !h.byValue.size) return swapped
   const ruled = between(swapped, part => {
     let out = '', done = 0
-    for (const { from, to, p } of namesIn(h, part)) { out += part.slice(done, from) + respelled(h, part.slice(from, to), p); done = to }
+    for (const { from, to, as } of namesIn(h, part)) { out += part.slice(done, from) + as(part.slice(from, to)); done = to }
     return out + part.slice(done)
   })
   const known = h.byValue.size ? knownOf(h) : null
@@ -479,18 +513,6 @@ const SHELLS: readonly string[] = ['Bash', 'Monitor']
 // search provider (WebSearch's query), or that are shown and run nothing (a description): none
 // needs a real value, so restore leaves them masked.
 const KEPT_FIELDS: Record<string, readonly string[]> = { ExitPlanMode: ['plan'], WebFetch: ['prompt'], WebSearch: ['query'], Bash: ['description'], Monitor: ['description'], Agent: ['description'] }
-
-// `f` over every string in a value, and its keys if `inKeys`; the same value back where nothing changed.
-const deep = (v: unknown, f: (s: string) => string, inKeys = false): unknown => {
-  if (typeof v === 'string') return f(v)
-  if (Array.isArray(v)) { const a = v.map(x => deep(x, f, inKeys)); return a.some((x, i) => x !== v[i]) ? a : v }
-  if (v && typeof v === 'object') {
-    const es = Object.entries(v)
-    const out = es.map(([k, x]) => [inKeys ? f(k) : k, deep(x, f, inKeys)] as const)
-    return out.some(([k, x], i) => k !== es[i]![0] || x !== es[i]![1]) ? Object.fromEntries(out) : v
-  }
-  return v
-}
 
 // A row's rewritable text: its text blocks and its tool results' content. Media, thinking and
 // tool_use blocks pass as they are. The same array back where nothing changed.
@@ -1515,7 +1537,7 @@ const heldAgainst = async ($: EngineInterface, k: Kept, printed: string, canLook
     const h = await hold($, k), now = await $.clock.now()
     let w = k.waiting?.id === h.id ? k.waiting : undefined
     if (!w && !canLook) return
-    const text = printed.slice(0, 1_000_000), plain = [...new Set([text, text.replace(CODES, ''), text.replace(SLASHES, '')])].map(t => mask(t, h, []).split(PH_SPLIT).filter((_, i) => i % 2 === 0).join('\n'))
+    const text = printed.slice(0, 1_000_000), plain = [...new Set([text, text.replace(CODES, ''), ...WRITTEN.map(([, marks]) => bareOf(text, marks).bare)])].map(t => mask(t, h, []).split(PH_SPLIT).filter((_, i) => i % 2 === 0).join('\n'))
     const cwd = join(await $.session.cwd().catch(() => '/'), '.'), start = k.start ?? cwd
     if (canLook && (!w || now >= w.next)) {
       const dirs = await envFolders($, [start, cwd].filter(x => x !== '/')), took = await $.clock.now() - now
@@ -1686,7 +1708,7 @@ const inRecord = (v: any, f: (s: string) => string): unknown => {
 // An errored answer holds no record, and one of redact's own would drop what these tools send beside
 // theirs; a Read's is left out of the transcript by Claude Code where its row was masked. But an agent
 // can have no rows that a plugin gets, as one of a settings hook, so there a Read counts as any other
-// tool. Failing, a call that carried no placeholder keeps its answer as it is.
+// tool, and an error's text is masked here. Failing, a call that carried no placeholder keeps its answer as it is.
 const BESIDE = /^(?:Skill|ToolSearch)$/
 // the tools that answer with what an agent wrote
 const BY_AGENT = /^(?:Agent|Task|SendMessage)$/
@@ -1694,9 +1716,10 @@ const BY_AGENT = /^(?:Agent|Task|SendMessage)$/
 // which an answer of redact's own loses. A row that says it differently would cost the terminal the record, and so the diff.
 export const REREAD = 'This file holds a masked value, so the note that you have its current state may be wrong. Read a part of it that you have not read before you rely on it.'
 const recorded = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], e: { tool: string; tool_use_id?: string; agentId?: string }, r: ToolCallResult, isCarrying: boolean, reach: Reach): Promise<ToolCallResult> => {
-  if (r.deny !== undefined || r.isError || r.result === undefined || BESIDE.test(e.tool) || (e.tool === 'Read' && !e.agentId)) return r
+  if (r.deny !== undefined || r.result === undefined || (r.isError ? !e.agentId : BESIDE.test(e.tool) || (e.tool === 'Read' && !e.agentId))) return r
   try {
-    const text = textsIn(r.result).join('\n'), { h, m, done } = await masker($, k, fixed, text)
+    const text = r.isError ? r.text ?? textsIn(r.result).join('\n') : textsIn(r.result).join('\n'), { h, m, done } = await masker($, k, fixed, text)
+    if (r.isError) { const safe = (await covering($, k, h, m, reach, true, text))(text); await done(); return safe === text ? r : { deny: safe } }
     const result = inRecord(r.result, BY_AGENT.test(e.tool) ? m : await covering($, k, h, m, reach, true, text))
     await done()
     if (result === r.result) return r
@@ -1946,6 +1969,7 @@ export const register: Register = (on, options) => {
     if (/^(?:async_)?hook_/.test(e.type)) await envShown($, kept, r.text, true)
     else if (printed !== undefined) await envShown($, kept, printed, !!source.isRun)
     const { h, m, done } = await masker($, kept, fromSettings, r.text)
+    if (plan) coverPlan(h, plan)
     // a prompt that waited or an agent's report was masked before; what a file or a command printed was not
     const isRaw = printed !== undefined, reach = isRaw ? await reached($, kept, source, printed) : undefined
     const text = (await covering($, kept, h, m, reach, isRaw, r.text))(r.text)
@@ -1969,7 +1993,7 @@ export const register: Register = (on, options) => {
     const written = e.init?.body
     let body: any
     try { body = next.origin.plugin === 'engine' && typeof written === 'string' ? JSON.parse(written) : undefined } catch {}
-    if (!Array.isArray(body?.messages)) return next(e)
+    if (!Array.isArray(body?.messages) && !(body && typeof body === 'object' && /\/v1\/messages\//.test(e.url))) return next(e)
     const { h, patterns, done } = await masker($, kept, fromSettings)
     // once more where that found a value, as a text before it can hold it too
     let safe = body
@@ -2047,7 +2071,7 @@ export const register: Register = (on, options) => {
     deep(e, s => { open ||= s.includes('REDACT_'); return s })
     const h = open ? await hold($, kept) : undefined
     const missing = new Set<string>()
-    const at = (e as any).file_path, texts = h && WRITES[e.tool] && await isPlan($, kept, at) ? WRITES[e.tool]! : []
+    const path: unknown = (e as any).file_path, at = h && typeof path === 'string' ? restore(path, h) : path as string, texts = h && WRITES[e.tool] && await isPlan($, kept, at) ? WRITES[e.tool]! : []
     // a file that holds such placeholders, a plan or a copy of one, has what an Edit replaces in one of several forms
     const file = h && e.tool === 'Edit' && holdsPh(e.old_string) ? await $.fs.read(at).then(t => String(t).replaceAll('\r\n', '\n'), () => '') : '', isStamped = file.search(STAMPED) >= 0
     // a question is only shown, so its values come back where the terminal alone shows it

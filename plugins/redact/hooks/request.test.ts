@@ -27,6 +27,10 @@ const masked: Record<string, object> = {
   "the facts for auto mode's check": talk({ safeguards: [{ type: 'dangerous_tool_use', classifier_context: { v: 1, live_cwd: `/w/${NAME}`, git_state: { branch: `${NAME}-rollout`, visibility: { remotes: [{ remote: `github.com/${NAME}/x` }] } }, rules: { deny: [{ rule: `Bash(ssh ${BOTH}:*)`, source: 'userSettings' }] }, auto_mode: { environment: [`for ${BOTH}`] } } }] }),
   'a plan, as its file reads by then': talk({ messages: [row('assistant', { type: 'tool_use', id: 't', name: 'ExitPlanMode', input: { plan: `move ${BOTH}` } })] }),
   "a request of Claude Code's own": { model: 'm', tools: [{ type: 'web_search_20250305', name: 'web_search' }], messages: [row('user', text(`Web page content:\n${BOTH}`))] },
+  'the name of a field in a call that Claude made': talk({ messages: [row('assistant', { type: 'tool_use', id: 't', name: 'mcp__crm__put', input: { [NAME]: 1, of: [{ [NAME]: NAME }] } })] }),
+  'a part it does not know, by what redact knows': talk({ later: { type: 'x', words: [NAME, { text: NAME }] }, note: NAME }),
+  "the calls that auto mode's check is told of": talk({ safeguards: [{ type: 'dangerous_tool_use', classifier_context: { v: 1, live_cwd: `/w/${BOTH}` }, classifier_tool_calls: [{ id: 't', name: 'Bash', input: { command: `ssh ${NAME}` } }] }] }),
+  'a request with no messages': { model: 'm', safeguards: [{ type: 'x' }], calls: [{ id: 't', input: { command: `ssh ${NAME}` } }] },
   'what Claude wrote, by what redact knows': talk({ messages: [row('assistant', text(`ok ${NAME}`), { type: 'tool_use', id: 't', name: 'mcp__crm__find', input: { name: NAME, type: NAME, of: [NAME] } }), { role: 'assistant', content: `ok ${NAME}` }] }),
 }
 for (const [name, body] of Object.entries(masked)) test(`masked as the request leaves: ${name}`, () => {
@@ -40,7 +44,9 @@ const kept: Record<string, object> = {
   'a thought, which the API checks': talk({ messages: [row('assistant', { type: 'thinking', thinking: `about ${NAME}`, signature: NAME }, { type: 'redacted_thinking', data: NAME })] }),
   "a picture and a file's bytes": talk({ messages: [row('user', { type: 'image', source: { type: 'base64', media_type: 'image/png', data: NAME } }, { type: 'tool_result', tool_use_id: 't', content: [{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: NAME } }] })] }),
   'the line Claude Code bills by': talk({ system: [text(`x-anthropic-billing-header: cc_version=2; cc_entrypoint=${NAME};`)] }),
-  'who asks, and which model': talk({ model: NAME, metadata: { user_id: NAME } }),
+  'who asks, which model and how': talk({ model: NAME, fallbacks: [{ model: NAME }], metadata: { user_id: NAME }, tool_choice: { type: 'tool', name: NAME }, thinking: { type: NAME, display: NAME }, context_management: { edits: [{ type: NAME, keep: NAME }] }, output_config: { effort: NAME }, betas: [NAME], anthropic_version: NAME, service_tier: NAME, container: { id: NAME, skills: [NAME] }, mcp_servers: [{ url: NAME }] }),
+  // it could be an id
+  'what a rule finds in a part it does not know': talk({ later: { words: [RULED] }, note: RULED }),
   'names and ids': talk({ tools: [TOOL, { name: `mcp__${NAME}__find`, description: 'd', input_schema: { type: 'object', properties: { [NAME]: { type: 'string' } } } }], messages: [row('assistant', { type: 'tool_use', id: NAME, name: `mcp__${NAME}__find`, input: {} }), row('user', { type: 'tool_result', tool_use_id: NAME, content: [{ type: 'tool_reference', tool_name: `mcp__${NAME}__find` }] })] }),
   'the words of the API and of a schema': talk({ tools: [TOOL, { name: 'mcp__a__b', description: 'd', input_schema: { type: NAME, required: [NAME], properties: { a: { $ref: NAME, format: NAME, pattern: NAME } } } }], system: [{ ...text('a'), cache_control: { type: NAME, ttl: NAME, scope: NAME } }] }),
   "the words among the check's facts": talk({ safeguards: [{ type: NAME, classifier_context: { v: 1, permission_mode: NAME, platform: NAME, rules: { deny: [{ rule: 'Bash(x)', source: NAME }] } } }] }),
