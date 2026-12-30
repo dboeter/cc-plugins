@@ -821,9 +821,21 @@ test('a password with shell characters is quoted for where it stands, or stays o
   const cut = 'EX1) ; rm x; (y'
   for (const cmd of [`a "$(cat <<'EX'\n${p}\nEX\n)"`, `a $(cat <<EX\n${p}\nEX\n)`, `a <(cat <<EX\n${p}\nEX\n)`, `a $( (b <<-EX\n\t${p}\nEX\n) )`, `cat <<A\n$(b <<EX\n${p}\nEX\n)\nA`]) expect([cmd, filledIn(cmd, () => cut), filledIn(cmd, () => 'a)EX')]).toEqual([cmd, undefined, cmd.replace(p, 'a)EX')])
   expect(filledIn(`a "$(cat <<EX\n${p}X (y)\nEX\n)"`, () => 'E')).toBeUndefined()
+  for (const cmd of [`cat <<A\nx\nA\ncat <<'EX'\nE\\\n${p}\nEX`]) expect(filledIn(cmd, () => 'X\nb')).toBe(cmd.replace(p, 'X\nb'))
   for (const cmd of [`cat <<EX\n${p}\nEX`, `(cat <<EX\n${p}\nEX\n)`, `a "$(b)"; cat <<EX\n${p}\nEX`, `a "$(b \`cat <<EX\n${p}\nEX\n\`)"`]) expect(filledIn(cmd, () => cut)).toBe(cmd.replace(p, cut))
   // and what stands behind such a line in the command itself may be quoted otherwise than it looks
   for (const cmd of [`a "$(cat <<EX\nEX1 (y) ${p}\nEX\n)"`, `a "$(cat <<EX\nEX1 (y) "\nEX\n)" ${p}`]) expect([cmd, ...forms(cmd, 'W0rd')]).toEqual([cmd, undefined, undefined])
+  // nor one within another heredoc, where bash joins lines and takes tabs away before it looks, whatever the inner one's quotes
+  for (const [cmd, v] of [[`cat <<A\n$(b <<'E X'\nE \\\n${p}\nE X\n)\nA`, 'X\nrm x'], [`cat <<A\n$(b <<'E X'\n${p}\nE X\n)\nA`, 'a\nE \\\nX\nrm x'], [`cat <<-A\n$(b <<EX\n\t${p}\nEX\n)\nA`, 'EX\nrm x'], [`cat <<-A\n\`b <<EX\n\t${p}\nEX\n\`\nA`, 'EX\nrm x'],
+    // there one backslash more or less, in a value or behind it, would join other lines
+    [`cat <<A\n$(b '${p}\nc')\nA`, 'a\\'], [`cat <<A\n$(b '${p}\\\nc')\nA`, 'a\\'], [`cat <<A\n$(b '${p}')\nA`, 'a\\\nc'],
+    // commands in bash 5.3
+    [`a "\${ cat <<EX\n} ${p}\nEX\n}"`, 'a\nEX\nrm x']] as const) expect([cmd, v, filledIn(cmd, () => v)]).toEqual([cmd, v, undefined])
+  // and a comment goes on behind one, so what is on the next line is none of a command
+  expect(forms(`cat <<A\n$(b # c \\\nd '${p}'\n)\nA`, 'a\nrm x')).toEqual(Array(2).fill(`cat <<A\n$(b # c \\\nd '${p}'\n)\nA`))
+  expect(filledIn(`cat <<A\n$(b <<'E X'\nE \\\n${p}\nE X\n)\nA`, () => 'Y9')).toBe("cat <<A\n$(b <<'E X'\nE \\\nY9\nE X\n)\nA")
+  // the lines bash had joined there stay so where the delimiter loses its quotes
+  expect(withVars(`cat <<A\n$(b <<'EX'\nc \\\nd ${p} \\e\nEX\n)\nA`, () => 'W0rd', () => 'REDACT_1')).toBe(`cat <<A\n$(b <<EX\nc d ${p} \\\\e\nEX\n)\nA`)
   // a line that only looks like it
   for (const [cmd, v, to] of [[`cat <<EX\nE${p}\nEX`, 'Y\nX', 'cat <<EX\nEY\nX\nEX'], [`cat <<EX\n ${p}\nEX`, 'a\n EX', 'cat <<EX\n a\n EX\nEX'], [`cat <<'EX'\nE\\\n${p}\nEX`, 'X1\nb', "cat <<'EX'\nE\\\nX1\nb\nEX"], [`cat <<EX\n\t${p}\nEX`, 'EX\nb', 'cat <<EX\n\tEX\nb\nEX']] as const) expect(filledIn(cmd, () => v)).toBe(to)
   // where redact can't read the command, too
@@ -2331,6 +2343,11 @@ test('a quote in "$(…)", or in a heredoc there, ends no text around it', () =>
   for (const [command, path] of [
     ['echo "$(cat "a b/.env")"', 'a b/.env'], ['echo "x $(cat "$(dirname "$0")/.env" "b/.env") y"', 'b/.env'], ['echo "$(printf ")" "(" ; cat "x/.env")"', 'x/.env'], [`echo "$(printf ')"' ; cat "x/.env")"`, 'x/.env'], ['echo "`cat \\"x/.env\\"`"', 'x/.env'],
     [`git commit -m "$(cat <<'EOF'\nfix: a 5" screen isn't wide (yet\nEOF\n)" && cat "x/.env"`, 'x/.env'],
+    // a comment there may hold any quote or bracket, and the `)` of a `case` ends nothing
+    [`echo "$(\n  # what's set (before\n  cat "x/.env"\n)"`, 'x/.env'], ['echo "$(# 1) 5\" `\ncat "x/.env")"', 'x/.env'], ['echo "$(case "$1" in a|b) cat "x/.env";; (c) d;; esac)"', 'x/.env'], ['echo "$(echo in case; cat "x/.env")"', 'x/.env'], ['echo "$(case $1 in *) echo ")" "$(case b in b) c;; esac)";; esac; cat "x/.env")"', 'x/.env'],
+    ["echo $'it\\'s'; cat 'x/.env'", 'x/.env'], [`echo "$(echo $'it\\'s' 'a'; cat "x/.env")"`, 'x/.env'],
+    // a heredoc starts behind the line, not at a line end in quotes on it
+    [`echo "$(cat <<E - "a\nb"\nit's\nE\ncat "x/.env")"`, 'x/.env'],
     // bash takes this for the heredoc's end as well
     [`x="$(cat <<'EOF'\na 5" b\nEOF)"; cat "x/.env"`, 'x/.env'], [`x=$(cat <<EOF\nit's\nEOF)\ncat 'x/.env'`, 'x/.env'],
     // one that something in it leaves open is read as far as it goes
@@ -2338,7 +2355,19 @@ test('a quote in "$(…)", or in a heredoc there, ends no text around it', () =>
   ] as const) expect([command, paths(command).includes(path)]).toEqual([command, true])
   // the second command is one of its own
   expect(paths(`git commit -m "$(cat <<'EOF'\nfix: a 5" screen isn't wide (yet\nEOF\n)" && cat "x/.env"`).filter(p => p.includes('&&'))).toEqual([])
-  for (const text of ['"$(" '.repeat(60_000), '"$('.repeat(60_000), '"`a'.repeat(80_000), '"$(cat <<A\n'.repeat(20_000), 'print("cost: $(" + x + ")")\n'.repeat(10_000)]) { const t = Date.now(); paths(text); expect([text.slice(0, 12), Date.now() - t < 1500]).toEqual([text.slice(0, 12), true]) }
+})
+for (const text of ['"$(" '.repeat(60_000), '"$('.repeat(60_000), '"`a'.repeat(80_000), '"$(cat <<A\n'.repeat(20_000), 'print("cost: $(" + x + ")")\n'.repeat(10_000), '"$(case '.repeat(20_000) + 'esac', '"$(case x in a) '.repeat(20_000), "$'\\'".repeat(60_000)]) test(`the commands in a long text are found in no time: ${JSON.stringify(text.slice(0, 16))}`, () => {
+  const t = Date.now()
+  pathsIn(text, new Map())
+  expect(Date.now() - t).toBeLessThan(3000)
+})
+
+test('braces in a command are written out, and a long list in JSON takes no time', () => {
+  const paths = (command: string) => pathsIn(command, new Map()).paths
+  expect(paths('cat {a,b}/{c,d}/.env')).toEqual(['cat', 'a/c/.env', 'a/d/.env', 'b/c/.env', 'b/d/.env'])
+  expect(paths('cat {apps/{web,api},config}/.env x{y}{1,2} ${z,,}')).toEqual(['cat', 'apps/web/.env', 'config/.env', 'apps/api/.env', 'x{y}1', 'x{y}2', '${z,,}'])
+  const list = (n: number, one = (i: number) => `{"id":${i},"name":"n${i}"}`) => `curl -d '[${Array.from({ length: n }, (_, i) => one(i)).join(',')}]' https://api.example.com/v1; cat x/.env`
+  for (const command of [list(20), list(70), list(2000), list(30, i => `{"id":${i},"of":{"a":${i},"b":[{"c":1,"d":2}]}}`), `echo ${'{a,b}'.repeat(390)} x/.env`, `echo ${`${'{a,'.repeat(300)} `.repeat(100)} x/.env`]) { const t = Date.now(); expect([command.slice(0, 60), paths(command).includes('x/.env'), Date.now() - t < 1000]).toEqual([command.slice(0, 60), true, true]) }
 })
 
 test('a folder with a blank in its name is no hindrance', async ($, on) => {
@@ -2648,6 +2677,7 @@ test('the lines a call prints of an env file are masked where the file itself is
     ['git log -p -- services/api/.env | grep TOKEN', x => `+NEW_TOKEN=${x}`], ['git stash show -p -- services/.env | grep "^+"', x => `+NEW_TOKEN=${x}`],
     // behind other text, and the line from above a change that a patch has in its header
     ['echo "it was $(git show HEAD~3:services/api/.env)"', x => `it was NEW_TOKEN=${x}\nA=1`], ['echo "it was $(git show "HEAD~3:services/api/.env")"', x => `it was export NEW_TOKEN=${x}`], ['echo "[$(git show HEAD~3:services/api/.env)]"', x => `[NEW_TOKEN=${x}\nA=1]`],
+    ['echo "old:$(git show HEAD~3:services/api/.env)"', x => `old:NEW_TOKEN=${x}\nA=1`], ['echo "old: $(git show HEAD~3:services/api/.env)"', x => `old: new_token=${x}`], ["git show HEAD~3:services/api/.env | sed 's/^/old:/'", x => `old:A=1\nold:new_token=${x}`], ['git show HEAD~3:services/api/.env', x => `A=1\n# NEW_TOKEN=${x}`], ["ssh web cat /srv/app/.env | awk '{print NR\") \"$0}'", x => `1) A=1\n2) export NEW_TOKEN=${x}`],
     ['git show HEAD~1 -- apps/old/.env', x => `--- a/apps/old/.env\n+++ b/apps/old/.env\n@@ -5,4 +5,4 @@ NEW_TOKEN=${x}\n A=1\n-B=1\n+B=2`], ['git log -p -1 -- apps/old/.env', x => `+++ b/apps/old/.env\n@@ -5 +5 @@ new_token=${x}\n-B=1`], ['git show --cc HEAD~1', x => `+++ b/apps/old/.env\n@@@ -5,4 -5,4 +5,4 @@@ export NEW_TOKEN=${x}\n  A=1`], ['git show HEAD~1 -- apps/old/.env | grep TOKEN', x => `@@ -5,4 +5,4 @@ NEW_TOKEN=${x}`],
     // picked by name from folders redact does not look through
     ['find / -name .env -exec cat {} +', x => `NEW_TOKEN=${x}`], ["find ~ -name '*.env' | xargs cat", x => `NEW_TOKEN=${x}`], ["grep -rh --include='.env*' TOKEN /srv", x => `NEW_TOKEN=${x}`], ["rg -IN --hidden -g '.env' TOKEN /srv", x => `NEW_TOKEN=${x}`], ["locate .env | grep '/\\.env$' | xargs cat", x => `NEW_TOKEN=${x}`], ["cat $(git ls-files '*.env')", x => `NEW_TOKEN=${x}`],
@@ -2658,8 +2688,7 @@ test('the lines a call prints of an env file are masked where the file itself is
     expect([command, one(await run({ tool: 'Bash', command }, print(x)))]).toEqual([command, print(T)])
   }
   // on one line all of it can be the first one's value, as a dotenv reader has it
-  const last = v()
-  expect(await run({ tool: 'Bash', command: 'echo it was $(git show HEAD~3:services/api/.env)' }, `it was A=1 NEW_TOKEN=${last}`)).not.toContain(last)
+  for (const [command, print] of [['echo it was $(git show HEAD~3:services/api/.env)', x => `it was A=1 NEW_TOKEN=${x}`], ['git show HEAD~3:services/api/.env | paste -sd,', x => `A=1,NEW_TOKEN=${x},B=2`]] as [string, (x: string) => string][]) { const x = v(); expect([command, (await run({ tool: 'Bash', command }, print(x))).includes(x)]).toEqual([command, false]) }
   // a password that is a word counts where all that is printed is of that file
   const word = 'correct' + 'horsebattery'
   for (const [command, is] of [['git show HEAD~3:services/old/.env', true], ['ssh web cat /srv/app/.env | grep PASS', true], ['git show HEAD~3:services/old/.env; cat notes.sh', false]] as const) expect([command, one(await run({ tool: 'Bash', command }, `OLD_PASSWORD=${word}${is ? '' : is}`))]).toEqual([command, `OLD_PASSWORD=${is ? ph('OLD_PASSWORD') : `${word}false`}`])

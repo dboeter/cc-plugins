@@ -49,9 +49,9 @@ const MORE = /(?<!\s)\s*(?:(?:;|&&|\|\|)\s*|(?<=\s))(?=(?:export\s+)?[A-Za-z_][\
 const COMMENT = /\s*#/y
 // Dotenv's third quote. A shell runs what stands in it, so one with a blank, or with no digit, is a command.
 const TICKED = /`(?=[^`\s\d]*\d)[^`\s]*`/y
-const lineValues = (l: string) => {
+const lineValues = (l: string, most = 200) => {
   const all: EnvValue[] = [], at = (re: RegExp, i: number) => { re.lastIndex = i; return re.test(l) }
-  for (let i = 0; all.length < 200;) {
+  for (let i = 0; all.length < most;) {
     if (at(COMMENT, i)) break
     KEY.lastIndex = i
     const key = KEY.exec(l)?.[1]
@@ -207,7 +207,7 @@ export const isEnvSecret = (key: string, value: string, isLiteral = false) => {
   if (saysSecretPlace(words) && /^(?:[a-z][\w+.-]*:\/)?\/|^[\w.~-]+\/\S/i.test(value)) return true
   return looksSecret(words, value)
 }
-export const envValues = (text: string) => text.split(/\r?\n/).flatMap(l => lineValues(l).filter(x => x.value))
+export const envValues = (text: string, most?: number) => text.split(/\r?\n/).flatMap(l => lineValues(l, most).filter(x => x.value))
 // The password in a URL, whatever parts its scheme has (`jdbc:mysql://`), in a DSN without one, or as
 // Oracle writes it (`jdbc:oracle:thin:user/password@…`). The user can be an email address, and the
 // password can hold a `/`, `?` or `#` that should have been encoded; a port and a path are none.

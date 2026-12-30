@@ -1510,7 +1510,7 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
       for (const p of whole || !by ? [] : by.maybe) if (!whole && (openAt(p) >= 0 || !p.includes('/') || !await isHere(p))) { whole = p; isSure = false }
       // what the command saved in a file it names counts as printed, and that file spares no line
       const saved = isSaved && since !== undefined ? await writtenSince($, paths, bases, since) : new Map<string, string>()
-      const found = [printed, ...saved.values()].flatMap((t, i) => printedValues(t, whole, textsIn).map(x => i ? { ...x, line: undefined } : x)), others = found.some(x => x.line) ? await textsOf($, paths, bases, saved) : []
+      const found = [printed, ...saved.values()].flatMap((t, i) => printedValues(t, whole, textsIn, isSure).map(x => i ? { ...x, line: undefined } : x)), others = found.some(x => x.line) ? await textsOf($, paths, bases, saved) : []
       for (const { file, line, isHead, ...x } of found) {
         // Where the line can be from another file, one that a named file has is, and any other counts by the shape of its value
         // alone: `STATE_KEY=prod/terraform.tfstate` is no secret for its key. What stands behind the heading of a file that is

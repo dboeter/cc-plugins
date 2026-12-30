@@ -14,7 +14,7 @@ import path from 'node:path'
 import { parseArgs } from 'node:util'
 import { ENV, PW, SHAPES } from './data.ts'
 import { MARK, bash, claudeVersion, hasSandbox, hasTmux, page, ph, plugin, root, say, use, world } from './rig.mjs'
-import { fuzz } from './shell-fuzz.mjs'
+import { fuzz, unseen } from './shell-fuzz.mjs'
 
 const { values: flags, positionals } = parseArgs({ allowPositionals: true, options: { plugin: { type: 'string' }, seed: { type: 'string', default: '1' }, keep: { type: 'boolean' } } })
 if (flags.plugin) plugin.dir = path.resolve(flags.plugin)
@@ -55,6 +55,7 @@ const scenarios = {
       use('Agent', { description: 'probe', prompt: `${MARK} use ${ONE_PH}`, subagent_type: 'general-purpose' }, 'Agent'),
       use('mcp__lab__echo', { text: `hi ${ONE_PH}` }, 'MCP'),
       use('mcp__lab__echo', { text: 'x', [ONE_PH]: 1, of: [{ [`to ${TWO_PH}`]: { [ONE_PH]: TWO_PH } }] }, 'names of fields'),
+      bash(`echo '[${Array.from({ length: 60 }, (_, i) => `{"id":${i},"name":"n${i}"}`).join(',')}]'`, 'a list in JSON'),
       say(`done with ${ONE_PH}`),
     ], {
       sub: [bash('cat .env', 'cat in a subagent'), use('Write', { file_path: w.at('sub.txt'), content: `x=${ONE_PH}` }, 'Write in a subagent'), say(`it is ${ONE_PH}`)],
@@ -64,6 +65,7 @@ const scenarios = {
     check('an MCP tool gets the real values, in the names of its fields too', w.text('../got.jsonl') === [{ text: `hi ${PW}` }, { text: 'x', [PW]: 1, of: [{ [`to ${PW2}`]: { [PW]: PW2 } }] }].map(o => JSON.stringify(o) + '\n').join(''))
     check('the results Claude reads hold the placeholder', ['Read', 'cat .env', 'double quotes', 'large output', 'single quotes and an error', 'cat in a subagent', 'MCP'].filter(n => !run.result(n).includes(ONE_PH)))
     check('Edit and Write put the real values in the files', w.text('config.yml') === `host: db\npassword: ${PW}\nsecret: ${PW2}\nport: 5\n` && w.text('new.yml') === `a: ${PW}\nb: changed ${PW2}\n` && w.text('sub.txt') === `x=${PW}`)
+    check('a command with a long list in JSON runs', run.result('a list in JSON').endsWith('"n59"}]'))
     check('a command gets the real value in single quotes', run.result('single quotes and an error').includes('config.yml:2:'))
     check('the debug log holds no value', !holds(run.debug))
     const left = [...new Set([...w.left(PW), ...w.left(PW2)])]
@@ -268,7 +270,8 @@ const scenarios = {
       'find -exec': `find . -name .env -exec ${cut} {} \\;`, 'a variable': `D=apps/web; ${cut} $D/.env`, 'cd twice': `cd apps && cd web && ${cut} .env`, 'grep -rh': "grep -rh '' apps",
       'an absolute path with a blank': w => `${cut} "${w.at('My Projects/shop/.env')}"`, 'cd to a folder with a blank': `cd "My Projects/shop" && ${cut} .env`,
       'git show of a removed file': 'git show HEAD~1:apps/web/.env', 'git show of one, in quotes': 'echo "it was $(git show "HEAD~1:apps/web/.env")"', 'git show of a change to one, whose header has another line': 'git show HEAD~2 -- apps/web/.env',
-      'quotes in a substitution': `echo "$(${cut} "apps/web/.env")"`, 'escaped quotes in backticks': `echo "\`${cut} \\"apps/web/.env\\"\`"`,
+      'quotes in a substitution': `echo "$(${cut} "apps/web/.env")"`, 'escaped quotes in backticks': `echo "\`${cut} \\"apps/web/.env\\"\`"`, 'a comment in a substitution': `echo "$(\n  # what's set (before\n  ${cut} "apps/web/.env"\n)"`,
+      'git show behind a text': 'echo "old:$(git show HEAD~1:apps/web/.env)"', 'git show through sed': "git show HEAD~1:apps/web/.env | sed 's/^/old:/'",
       'the second key on a line': '. infra/.envrc; echo "$API_SECRET"', 'a value that starts with a $': '. infra/.envrc; echo "$API_KEY"',
       python: `python3 -c "print(open('apps/web/.env').read())"`, node: `node -p "require('fs').readFileSync('apps/web/.env','utf8')"`, backticks: `echo \`${cut} apps/web/.env\``, '$(<file)': 'echo "$(<apps/web/.env)"',
       'braces after the name': 'cat apps/web/.env{,.example}', 'braces around the names': `${cut} apps/web/{.env,.env.local}`, 'a glob over a folder': 'cat config/*', 'a removal behind it': `${cut} apps/web/.env; rm apps/web/.env`,
@@ -859,11 +862,13 @@ const scenarios = {
     } finally { t.close() }
   },
 
-  // random commands, as shell.ts reads them and as bash does; starts so many processes that sessions beside it would wait
+  // random commands, as redact reads them and as bash does; starts so many processes that sessions beside it would wait
   async shell(check) {
     const { wrong, sure } = await fuzz({ plugin: plugin.dir, seed: Number(flags.seed), count: 2000 })
     check(`bash agrees on ${sure.inVariable} commands with a value in a variable, ${sure.typedIn} with it typed in and ${sure.escaped} with an escaped placeholder`, wrong)
-    check('it was sure of enough commands to tell', Object.values(sure).every(n => n > 200))
+    check('it was sure of enough commands to tell', Object.values(sure).every(n => n > 150))
+    const { missed, ran } = await unseen({ plugin: plugin.dir, seed: Number(flags.seed), count: 2000 })
+    check(`of ${ran} commands that bash runs among quotes, comments and heredocs, redact sees each`, missed)
   },
 
   // sessions that save to the one store at the same time

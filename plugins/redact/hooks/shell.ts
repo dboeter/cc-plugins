@@ -10,9 +10,10 @@ import { SPARES, VARS, setSpare, setVar } from './vars'
 // right before it keeps bash from expanding it. `lone`: a `$` right before it, or before that backslash, which bash would
 // pair with the placeholder's own. `tick`: inside backticks, where a backslash means something else. `nest`: within another
 // expansion, `word` where a plain value reads as itself (`${x:-…}`, arithmetic), `part` where it may not (a pattern).
-// `docs`: the heredocs around it; `sub`: one within `$(…)`.
+// `docs`: the heredocs around it, the innermost first; `sub`: one within `$(…)`; `joins`: one of whose lines bash joins those
+// that end in a backslash, before it looks for the delimiter. It does in one within another, whatever its own quotes.
 type How = 'sh' | 'dq' | 'doc' | 'sq' | 'ansi' | 'raw' | 'rem'
-type Doc = { word: [from: number, to: number]; from: number; to: number; end: string; tabs: boolean; quoted: boolean; sub: boolean }
+type Doc = { word: [from: number, to: number]; from: number; to: number; end: string; tabs: boolean; quoted: boolean; joins: boolean; sub: boolean }
 type Spot = { at: number; to: number; esc: boolean; how: How; slash: boolean; lone: boolean; tick: boolean; nest: '' | 'word' | 'part'; docs: Doc[] }
 
 // a line that ends in a backslash of its own, not in an escaped one: bash joins it with the next
@@ -43,7 +44,10 @@ const unsure = (): never => { throw CANNOT }
 const spots = (cmd: string): Spot[] | undefined => {
   const out: Spot[] = [], isText = cmd.includes(ESC)
   let tick = false, nest: Spot['nest'] = '', sub = false
+  // the heredoc whose body is being read
+  let around: Doc | undefined
   const at = (re: RegExp, i: number) => { re.lastIndex = i; return re.test(cmd) }
+  const lineEnd = (from: number, end: number) => { const nl = cmd.indexOf('\n', from); return nl < 0 || nl > end ? end : nl }
   // the length of the placeholder at i, 0 when none is there
   const phAt = (i: number) => cmd[i] === '$' ? PH_START.exec(cmd.slice(i))?.[0].length ?? 0 : 0
   const put = (i: number, how: How, more: Partial<Spot> = {}) => {
@@ -69,6 +73,8 @@ const spots = (cmd: string): Spot[] | undefined => {
     // joined with the next line, it could open anything
     if (c === '\\' && cmd[i + 2] === '\n' && !/[ \t\n]/.test(cmd[i + 3] ?? '\n')) unsure()
     if (c === '(') return cmd[i + 2] === '(' ? math(i + 1, end) : code(i + 2, end, ')')
+    // commands in bash 5.3
+    if (c === '{' && /[ \t\n|]/.test(cmd[i + 2] ?? '')) unsure()
     if (c === '{') return braces(i + 2, end, how)
     return i
   }
@@ -139,14 +145,15 @@ const spots = (cmd: string): Spot[] | undefined => {
   // a heredoc's body, from the line start at i, and the line that ends it: the index of the line end after that
   const body = (i: number, end: number, d: Doc): number => {
     d.from = i
-    const lineEnd = (from: number) => { const nl = cmd.indexOf('\n', from); return nl < 0 || nl > end ? end : nl }
     for (let from = i; from <= end;) {
-      let to = lineEnd(from), part = cmd.slice(from, to), line = part
-      while (!d.quoted && to < end && JOINED.test(part)) { const next = lineEnd(to + 1); part = cmd.slice(to + 1, next); line = line.slice(0, -1) + part; to = next }
+      let to = lineEnd(from, end), part = cmd.slice(from, to), line = part
+      while (d.joins && to < end && JOINED.test(part)) { const next = lineEnd(to + 1, end); part = cmd.slice(to + 1, next); line = line.slice(0, -1) + part; to = next }
       const how = ending(line, d)
       if (how === 'cut') unsure()
       if (how) {
         d.to = from
+        const was = around
+        around = d
         if (d.quoted) plain(i, from, 'raw')
         else for (let j = i; j < from; j++) {
           const c = cmd[j]
@@ -154,6 +161,7 @@ const spots = (cmd: string): Spot[] | undefined => {
           else if (c === '`') j = ticks(j, from)
           else if (c === '$') { if (cmd[j + 1] === '[') unsure(); j = dollar(j, from, 'doc') }
         }
+        around = was
         for (const s of out) if (s.at >= i) s.docs.push(d)
         return to
       }
@@ -220,13 +228,15 @@ const spots = (cmd: string): Spot[] | undefined => {
         i += word.length - 1
       } else if (c === '#' && /[)|(]/.test(cmd[i - 1] ?? '')) unsure() // a comment after ( ), part of the word after $( ) or in a pattern
       else if (c === '#' && fresh(i)) {
-        const nl = cmd.indexOf('\n', i), to = nl < 0 || nl > end ? end : nl
+        let to = lineEnd(i, end)
+        // it goes on where a heredoc around it joins the lines
+        while (around && to < end && JOINED.test(cmd.slice(i, to))) to = lineEnd(to + 1, end)
         plain(i, to, 'rem')
         i = to - 1
       } else if (cmd.startsWith('<<<', i)) i += 2
       else if (cmd.startsWith('<<', i)) {
         const m = /^(<<(-?)[ \t]*)(?:'([^'\n]+)'|"([^"\\\n]+)"|(\\?)([\w.-]+))(?=[ \t\n;&|)<>]|$)/.exec(cmd.slice(i, end)) ?? unsure()
-        docs.push({ word: [i + m[1]!.length, i + m[0].length], from: 0, to: 0, end: (m[3] ?? m[4] ?? m[6])!, tabs: !!m[2], quoted: !m[6] || !!m[5], sub })
+        docs.push({ word: [i + m[1]!.length, i + m[0].length], from: 0, to: 0, end: (m[3] ?? m[4] ?? m[6])!, tabs: !!m[2] || !!around?.tabs, quoted: !m[6] || !!m[5], joins: !!around || (!!m[6] && !m[5]), sub })
         i += m[0].length - 1
       } else if (c === '\n' && docs.length) {
         // that line end is read again, as a plain one
@@ -260,11 +270,13 @@ const splice = (cmd: string, edits: Edit[]) => {
   for (const e of edits.sort((a, b) => a.from - b.from)) { out += cmd.slice(at, e.from) + e.text; at = e.to }
   return out + cmd.slice(at)
 }
-// Whether a heredoc ends sooner with these in it: at a line that does it once the text beside a value, or another value,
-// stands on it too. What follows would run as commands.
-const endsSooner = (cmd: string, edits: readonly Edit[], d: Doc) => {
-  const body = splice(cmd.slice(0, d.to), edits.filter(e => e.from >= d.from && e.to <= d.to)).slice(d.from)
-  return (d.quoted ? body : joined(body)).split('\n').some(l => ending(l, d))
+// Whether a heredoc reads otherwise with these in it. It ends sooner at a line that does it once the text beside a value, or
+// another value, stands on it too: what follows would run as commands. And a backslash at the end of a line, one in a value or
+// one that a value stands before, may join it with the next or no longer do so.
+const isBroken = (cmd: string, edits: readonly Edit[], d: Doc) => {
+  const own = edits.filter(e => e.from >= d.from && e.to <= d.to), body = splice(cmd.slice(0, d.to), own).slice(d.from)
+  return (d.joins && own.some(e => { const next = /^\\*\n?/.exec(cmd.slice(e.to))![0]; return joined(e.text + next) !== e.text + joined(next) }))
+    || (d.joins ? joined(body) : body).split('\n').some(l => ending(l, d))
 }
 type Live = (s: Spot, p: string, before: string) => { text: string; from?: number; to?: number } | undefined
 const render = (cmd: string, all: Spot[], live: Live): string | undefined => {
@@ -285,7 +297,7 @@ const render = (cmd: string, all: Spot[], live: Live): string | undefined => {
     if (s.tick && put !== p && /[\\`]/.test(put)) return undefined
     edits.push({ from, to, text: put })
   }
-  return [...new Set(all.flatMap(s => s.docs))].some(d => endsSooner(cmd, edits, d)) ? undefined : splice(cmd, edits)
+  return [...new Set(all.flatMap(s => s.docs))].some(d => isBroken(cmd, edits, d)) ? undefined : splice(cmd, edits)
 }
 
 // A command whose values bash takes from its environment, `name` giving the variable of each: undefined where that can't
@@ -299,7 +311,7 @@ export const withVars = (cmd: string, held: (p: string) => string | undefined, n
   const docs = [...new Set(raw.map(s => s.docs[0]!))]
   if (docs.length) {
     cmd = splice(cmd, docs.flatMap(d => [{ from: d.word[0], to: d.word[1], text: d.end },
-      { from: d.from, to: d.to, text: cmd.slice(d.from, d.to).split(PH_SPLIT).map((t, i) => i % 2 ? t : t.replace(/[$`\\]/g, '\\$&')).join('') }]))
+      { from: d.from, to: d.to, text: (d.joins ? joined(cmd.slice(d.from, d.to)) : cmd.slice(d.from, d.to)).split(PH_SPLIT).map((t, i) => i % 2 ? t : t.replace(/[$`\\]/g, '\\$&')).join('') }]))
     all = spots(cmd)
   }
   return all && render(cmd, all, (s, p) => {
