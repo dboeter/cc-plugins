@@ -14,7 +14,7 @@ const LOOSE: [string, string][] = [
   ['(?:(?:\\w+,?)*\\s)+=(?<v>\\S+)', 'a,b password ='], ['(\\w+)+=(?<v>\\S+)', 'password='], ['(?:\\w+)*=(?<v>\\S+)', 'password='], ['(?:\\s*\\w+)*=(?<v>\\S+)', 'my password='],
   // the repeat in a group of its own, with flags, in a lookahead; and ones that no look at the pattern alone tells
   ['(?:(\\w+)\\s?)+=\\s*(?<v>\\S+)', 'password = '], ['(?:(?:\\w+)\\s?)+=\\s*(?<v>\\S+)', 'password = '], ['(?i:\\w+\\s?)+=\\s*(?<v>\\S+)', 'password = '], ['(?=(?:\\w+\\s?)+=)\\w+\\s*=\\s*(?<v>\\S+)', 'password = '],
-  ['(?:\\w+\\s|\\w)+=(?<v>\\S+)', 'password='], ['(?:\\w+-?\\w*\\s)+=(?<v>\\S+)', 'password ='], ['(?:\\w+_?\\w+\\s)+=(?<v>\\S+)', 'password ='], ['(?:\\w+\\s?){1,3}=(?<v>\\S+)', 'password='],
+  ['(?:\\w+\\s|\\w)+=(?<v>\\S+)', 'password='], ['(?:\\w+-?\\w*\\s)+=(?<v>\\S+)', 'password ='], ['(?:\\w+_?\\w+\\s)+=(?<v>\\S+)', 'password ='], ['(?:\\w+\\s?){1,3}=(?<v>\\S+)', 'password='], ['(?:\\S+\\s*){1,3}=(?<v>\\S+)', 'password='],
   // in either case by its flags, and a \k that is the letter
   ['(?i:(?:[A-Z]+\\s?)+=)(?<v>\\S+)', 'password='], ['(?i:(?:[A-Z][a-z]+)+Key=)(?<v>\\S+)', 'AccessKey='], ['(?:\\k+ ?)+=\\S+', 'kk k='],
   ['(?:\\w|\\d)+=(?<v>\\S+)', 'password='], ['(?:\\d+\\w)+=(?<v>\\S+)', '1a='], ['(?:[\\w-]+|\\s+)+=(?<v>\\S+)', 'my pass='], ['(?:\\S+\\s*)+=(?<v>\\S+)', 'my pass ='],

@@ -148,13 +148,14 @@ test('a value in italics is masked, as WebFetch writes a page and a person types
   expect(mask('_secret and a secret', own, [])).toBe(`${x} and a secret`)
 })
 
-// `%41`, `\n` or a `_` at its edge is part of a value as well as a mark that a text writes around one
-test('a short value that holds a mark of its own is masked wherever a value without one is, and comes back as it was', () => {
+// `%41`, `\n` or a `_` at its edge is part of a value as well as a mark that a text writes around one, and a value can start with a
+// symbol, or have one that a URL encodes
+test('a short value with symbols, or a mark of its own, is masked wherever one without is, and comes back as it was', () => {
   const enc = encodeURIComponent, ways: ((v: string) => string)[] = [
-    v => v, v => `the ${v} here`, v => `x\\t${v}`, v => `a\\n${v}`, v => JSON.stringify({ log: `a\n${v}\nb` }), v => JSON.stringify(JSON.stringify({ log: `a\n${v}\nb` })), v => `GET /x?next=a%26pw%3D${enc(enc(v))}`, v => `GET /x?pw=${enc(v)}&b=1`, v => `GET /x?next=a%3D${enc(v)}`,
+    v => v, v => `the ${v} here`, v => `x\\t${v}`, v => `a\\n${v}`, v => `a\\r${v}`, v => JSON.stringify({ log: `a\n${v}\nb` }), v => JSON.stringify(JSON.stringify({ log: `a\n${v}\nb` })), v => `GET /x?next=a%26pw%3D${enc(enc(v))}`, v => `GET /x?pw=${enc(v)}&b=1`, v => `GET /x?next=a%3D${enc(v)}`,
     v => `_${v}_`, v => `**${v}**`, v => `_the ${v} is_`, v => v.replace(/[_*]/g, '\\$&'), v => `_${v.replace(/[_*]/g, '\\$&')}_`, v => v.replace(/[-_.]/g, '\\$&'), v => `\\u0041${v}`, v => `"${v}"`, v => `$'a\\t${v}'`,
   ]
-  for (const v of ['Rf6%41Ty3', 'Ab3xyz9_', '_Ab3xyz9', 'Rf6\\nTy3', 'Rf6_Ty3', 'Rf6_-Ty3', '%41Rf6Ty', 'Rf6Ty%41', 'a__b3-xY', 'Rf\\_6Ty3', 'Kq2-Lm7x', 'hunter2x', 'p%2Fx9-Y', '__Ab3x9_', 'x9%5f_Qz', 'Rf6\\u0041T3', "it\\'s-4x9"]) for (const [i, way] of ways.entries()) {
+  for (const v of ['Rf6%41Ty3', 'Ab3xyz9_', '_Ab3xyz9', 'Rf6\\nTy3', 'Rf6_Ty3', 'Rf6_-Ty3', '%41Rf6Ty', 'Rf6Ty%41', 'a__b3-xY', 'Rf\\_6Ty3', 'Kq2-Lm7x', 'hunter2x', 'p%2Fx9-Y', '__Ab3x9_', 'x9%5f_Qz', 'Rf6\\u0041T3', "it\\'s-4x9", '!Passw0rd', 'P@ssw0rd1', '#x9-Kq2', 'Kq2$Lm7x', '(Kq2)Lm7', 'Pässw0rt1', '=x9+Kq2=', '*Ab3*xyz9']) for (const [i, way] of ways.entries()) {
     const h = fresh('s1'), text = way(v)
     mask(`KEY=${v}|`, h, [pat('(?<=KEY=)[^|]+', 'K')])
     const out = mask(text, h, [])
@@ -869,6 +870,8 @@ test('a password with shell characters is quoted for where it stands, or stays o
   expect(Date.now() - start).toBeLessThan(1000)
   expect(filledIn(`a "$x${p}" $x${p} ~${p} {a,${p}}`, () => 'b9')).toBe(`a "$x"'b9'"" $x'b9' ~'b9' {a,'b9'}`)
   expect(filledIn(`cat <<E\n$x${p}\nE`, () => 'b9')).toBe('cat <<E\n$' + '{x}b9\nE')
+  // a name behind a $ that is text, and none where `$$` is bash's process number or the $ of it is text
+  for (const [before, isName] of [['\\$$x', true], ['\\\\\\$$x', true], ['\\$$$$x', true], ['$$$x', true], ['\\$x', false], ['$$x', false], ['\\\\$$x', false], ['\\$$$x', false]] as const) expect([before, filledIn(`a "${before}${p}"`, () => 'b9'), filledIn(`a ${before}${p}`, () => 'b9')]).toEqual([before, isName ? `a "${before}"'b9'""` : `a "${before}b9"`, isName ? `a ${before}'b9'` : `a ${before}b9`])
   expect(forms(`a b # it's ${p}`, 'a\nrm x')).toEqual([`a b # it's ${p}`, `a b # it's ${p}`])
   // a $ and a backslash before it: the $ is a dollar sign, the value still arrives
   expect(forms(`a "US$\\${p}" US$\\${p}`, 'W0rd')).toEqual([`a "US\\$${p}" US\\$${p}`, 'a "US\\$W0rd" US\\$W0rd'])
@@ -879,34 +882,54 @@ test('a password with shell characters is quoted for where it stands, or stays o
   expect(forms(`a \${PW:-${p}}`, 'a b')).toEqual([`a \${PW:-"${p}"}`, undefined])
   for (const cmd of [`a "\${x#${p}}"`, `a "\${x:-$y${p}}"`, `a "$x\\\n${p}"`]) expect([cmd, filledIn(cmd, () => 'W0rd')]).toEqual([cmd, undefined])
   expect(filledIn(`case $1 in a) b "${p}";; esac; c $((1 << 2)) '${p}'`, () => "it's $x")).toBe(`case $1 in a) b "it's \\$x";; esac; c $((1 << 2)) 'it'\\''s $x'`)
+  // one that is all brackets is told in no time too, and ordinary ones are no trouble
+  for (const [open, n, is] of [['((1 ', 10_000, false], ['(', 100_000, false], ['${x:-', 50_000, false], ['( (b) ); ', 5000, true], ['((1)); ', 5000, true]] as const) {
+    const cmd = `a "${p}"; ${open.repeat(n)}`, at = Date.now()
+    expect([open, forms(cmd, 'W0rd').map(x => x !== undefined), Date.now() - at < 2500]).toEqual([open, [is, is], true])
+  }
   // in backticks a backslash means something else, so a value that needs one is not typed in
   expect(forms('a `b "' + p + '"`', 'x`y')).toEqual(['a `b "' + p + '"`', undefined])
 })
 
-// Bash works out what stands in arithmetic, in an array's index and where `[[`, `let` or `declare -i` want a number once it has the
-// value, and an index in that, `a[$(b)]`, runs its command then, whatever quotes are around it and from a variable too.
-test('a value that is no plain word stays out of arithmetic and the index of an array, and one with an index in it out of every number', () => {
+// Bash works out what stands in arithmetic or an array's index once it has the value, so what is no plain word there could be read as more.
+test('a value that is no plain word stays out of arithmetic and the index of an array', () => {
   const p = ph('PW'), CODE = 'x[$(touch PWNED)]', forms = (cmd: string, v: string) => [withVars(cmd, () => v, () => 'REDACT_1'), filledIn(cmd, () => v)]
   const plain = [`a $((${p}))`, `a "$((1 + ${p}))"`, `((x = ${p}))`, `for ((i=0; i<${p}; i++)); do b; done`, `a[${p}]=1`, `a[x+${p}]+=1`, `a[$(b ${p})]=1`, `a=([${p}]=1)`, `a "\${b[${p}]}"`, `a "\${b[$(c ${p})]}"`, `a "\${x:${p}}"`, `a "\${x:0:${p}}"`]
   for (const cmd of plain) {
     expect([cmd, ...forms(cmd, 'W0rd')]).toEqual([cmd, cmd, cmd.replace(p, 'W0rd')])
     for (const v of [CODE, 'x$(touch PWNED)9a', '1)) ; touch PWNED; ((1', "it's $x"]) expect([cmd, v, ...forms(cmd, v)]).toEqual([cmd, v, undefined, undefined])
   }
+  // in quotes that a command within the index has, too
+  for (const v of ["it's $x", '1)) ; b; ((1']) expect([v, ...forms(`a "\${b[$(c '${p}')]}"`, v)]).toEqual([v, undefined, undefined])
   // where redact can't tell what bash makes of it: quoted in an index, in the old `$[ ]`, or in commands that look like arithmetic
   for (const cmd of [`a["${p}"]=1`, `a['${p}']=1`, `a[$'${p}']=1`, `a[\\${p}]=1`, `a[$(b "${p}")]=1`, `a=(["${p}"]=1)`, `a[x\n]=${p}`, `a $[${p}]`, `a "$[1+${p}]"`, `a $[ $(b) ] "${p}"`, `a "$(( $(b "${p}") ))"`, `$((cat <<E\n${p}\nE\n) | cat)`, `((a ${p}) | cat)`]) expect([cmd, ...forms(cmd, 'W0rd')]).toEqual([cmd, undefined, undefined])
-  // beside them any value is as before
-  for (const cmd of [`h["Authorization"]="Bearer ${p}"`, `a[$i]="${p}"`, `a[\${#a[@]}]="${p}"`, `a[$((i+1))]="${p}"`, `a+=("${p}")`, `declare -A m=(["k y"]="${p}")`, `ls foo[0-9]* && b "${p}"`, `a $[1+2] "${p}"`, `a $[x[1]] "${p}"`, `( (a "${p}") | cat)`, `a $((1 << 2)) "${p}"`]) expect([cmd, ...forms(cmd, CODE)]).toEqual([cmd, cmd, cmd.replace(`${p}"`, `"'${CODE}'""`)])
-  // a number that is compared, `let`, an integer variable, and what `-v` names
-  for (const cmd of [`[[ "${p}" -eq 1 ]]`, `[[ 1 -lt ${p} ]]`, `let "n=${p}"`, `declare -i n="${p}"`, `f() { local -r -i n; n="${p}"; }`, `[ -v "${p}" ]`, `printf -v "${p}" x`]) {
-    expect([cmd, ...forms(cmd, CODE)]).toEqual([cmd, undefined, undefined])
-    for (const v of ['W0rd', 'x$(y)9a']) expect([cmd, v, ...forms(cmd, v).map(x => x !== undefined)]).toEqual([cmd, v, true, true])
+  // beside them any other is as before
+  for (const cmd of [`h["Authorization"]="Bearer ${p}"`, `a[$i]="${p}"`, `a[\${#a[@]}]="${p}"`, `a[$((i+1))]="${p}"`, `a+=("${p}")`, `declare -A m=(["k y"]="${p}")`, `ls foo[0-9]* && b "${p}"`, `a $[1+2] "${p}"`, `a $[x[1]] "${p}"`, `( (a "${p}") | cat)`, `a $((1 << 2)) "${p}"`]) expect([cmd, ...forms(cmd, 'a]b; $x')]).toEqual([cmd, cmd, cmd.replace(`${p}"`, `"'a]b; $x'""`)])
+})
+// Bash runs a command in a value wherever it works a text out as a number or a name, quotes or none, and from a variable too: each of
+// these ran it in bash 5.3, but for the few that are only much like one that does.
+test('a value with a command in it goes into no command where bash works a text out as a number or a name', () => {
+  const p = ph('PW'), q = ph('PIN', 2), forms = (cmd: string, v: string, w = v) => { const held = (x: string) => x === q ? w : v; return [withVars(cmd, held, x => x === q ? 'REDACT_2' : 'REDACT_1'), filledIn(cmd, held)] }
+  const CODES = ['x$(touch PWNED)9a', 'x[$(touch PWNED)]', 'x`touch PWNED`', 'x${y@P}', 'x[${ touch PWNED; }]']
+  const names = [`unset "a[${p}]"`, `x="${p}"; unset "a[$x]"`, `read -r "a[${p}]" <<< 1`, `while IFS= read -r l; do b "$l" "${p}"; done`, `printf -v "a[${p}]" x`, `printf -v "${p}" x`, `declare "a[${p}]=1"`, `declare -i n="${p}"`, `typeset -i n; n="${p}"`, `f() { local -r -i n; n="${p}"; }`, `test -v "a[${p}]"`, `test -v "${p}"`, `[ -v "${p}" ]`, `[[ -v ${p} ]]`, `[[ ! -v "${p}" ]]`, `wait -n -p "a[${p}]"`, `wait -np "${p}"`, `declare -n r="${p}"; b "$r"`, `n="${p}"; b "\${!n}"`, `let "n=${p}"`, `compgen -W "${p}"`]
+  const numbers = [`x="${p}"; b $((x))`, `x="${p}"; ((x))`, `x="${p}"; for ((i=x; i<1; i++)); do b; done`, `x="${p}"; b $[x]`, `x="${p}"; b "\${a[x]}"`, `x="${p}"; a[$x]=1`, `x="${p}"; a=([$x]=1)`, `x="${p}"; a=([0]=1 ["$x"]+=1)`, `x="${p}"; b "\${s:x}"`, `x="${p}"; b "\${@:x}"`, `x="${p}"; b "\${a[@]:x}"`, `x="${p}"; b $((1+x))`, `x="${p}"; b $[1+x]`, `[[ "${p}" -eq 1 ]]`, `[[ 1 -lt ${p} ]]`, `x="${p}"; [[ x -ge 1 ]]`, `x="${p}"; b "\${x@P}"`, `OPTIND="${p}"`, `RANDOM="${p}"`, `PS4="${p}"; set -x`, `BASH_ENV="${p}" b`, `x="${p}"; un\\\nset "$x"`]
+  for (const cmd of [...names, ...numbers]) {
+    for (const v of CODES) expect([cmd, v, ...forms(cmd, v)]).toEqual([cmd, v, undefined, undefined])
+    // any other goes in, but where it stands in arithmetic or an index itself
+    for (const v of ['W0rd', 'Pa$$w0rd`9x']) expect([cmd, v, ...forms(cmd, v).map(x => x !== undefined)]).toEqual([cmd, v, true, true])
   }
-  for (const cmd of [`[[ "${p}" == a* ]]`, `[ "${p}" != x ]`, `printf '%s' "${p}"`, `curl -v -H "${p}"`, `declare -r n="${p}"`, `echo outlet "${p}"`]) expect([cmd, ...forms(cmd, CODE).map(x => x !== undefined)]).toEqual([cmd, true, true])
+  // two that each have one of a pair of backticks, and one that stands there twice
+  for (const [v, w] of [['x`touch', 'PWNED`'], ['x`y', 'x`y']] as const) expect([v, ...forms(`unset "a[${p}${q}]"`, v, w)]).toEqual([v, undefined, undefined])
+  expect(forms(`unset "a[${p}${p}]"`, 'x`y')).toEqual([undefined, undefined])
+  // where nothing is worked out it goes in as ever, also where a word only looks like one of these
+  for (const cmd of [`a "${p}"`, `[[ "${p}" == a* ]]`, `[ "${p}" != x ]`, `printf '%s' "${p}"`, `curl -v -H "${p}"`, `b "${p}"; wait`, `echo outlet "${p}"`, `/usr/local/bin/b --read-only "${p}"`, `b ~/.local/x "${p}"`, `mount -o ro,local=1 "${p}"`, `git config --local a.b "${p}"`, `cat <<< "${p}"`, `case "${p}" in a) b;; esac`, `x="${p}"; b "\${x:-c}" "\${#x}"`,
+    // numbers alone are worked out without a look at any text
+    `b $((1 << 4)) "${p}"`, `if ((1 << 2 > 3)); then b "${p}"; fi`, `b $[1+2] "${p}"`, `b -u "x:${p}" | jq '.items[0].id'`, `x="${p}"; b "\${x:0:5}" "\${x: -4}"`, `a=(x "${p}"); b "\${a[@]}" "\${a[1]}" "\${#a[*]}"`, `a[0]="${p}"`, `a=([1]="${p}")`, `if [ -f x ]; then b "${p}"; fi`, `[[ -n "${p}" ]] && b`, `b '\${!REDACT_1:?PW}' "${p}"`]) for (const v of CODES) expect([cmd, v, ...forms(cmd, v).map(x => x !== undefined)]).toEqual([cmd, v, true, true])
 })
 test('a placeholder shortened to a plain variable gets no value that would run where the command has a number or an index', async ($, on) => {
   world(on, { 'vault:s1': { at: 39 * DAY, n: 2, ph: { [ph('API_KEY')]: 'x[$(touch PWNED)]', [ph('PIN', 2)]: 'W0rd-9x' } } })
   const { ran } = shell(on, ALLOW), say = async (command: string) => String((await $.tool.call({ tool: 'Bash', command } as any) as any).deny ?? 'ran')
-  for (const command of ['a $((REDACT_1 + $REDACT_1))', 'a[$REDACT_1]=1', 'a=([${REDACT_1}]=1)', 'a "${x:$REDACT_1}"', 'a $[$REDACT_1]', '[[ $REDACT_1 -gt 1 ]]', 'let n=$REDACT_1']) expect([command, await say(command)]).toEqual([command, expect.stringContaining("can't set $REDACT_1")])
+  for (const command of ['a $((REDACT_1 + $REDACT_1))', 'a[$REDACT_1]=1', 'a=([${REDACT_1}]=1)', 'a "${x:$REDACT_1}"', 'a $[$REDACT_1]', '[[ $REDACT_1 -gt 1 ]]', 'let n=$REDACT_1', 'unset "a[$REDACT_1]"', 'x=$REDACT_1; a $((x))', 'read -r "$REDACT_1" <<< y']) expect([command, await say(command)]).toEqual([command, expect.stringContaining("can't set $REDACT_1")])
   expect(ran).toEqual([])
   for (const command of ['a "$REDACT_1"', '[ -n "$REDACT_1" ] && a', 'a $((1 + $REDACT_2))', 'a[$REDACT_2]=1']) expect([command, await say(command)]).toEqual([command, 'ran'])
 })
@@ -2787,7 +2810,8 @@ test('the lines a call prints of an env file are masked where the file itself is
     expect([command, one(await run({ tool: 'Bash', command }, print(x)))]).toEqual([command, print(T)])
   }
   // in a loop, a group, a function of its own or another shell it is still that file alone, so that a word counts
-  for (const [i, command] of ['for d in a b; do git show HEAD~1:$d/.env; done', '{ git show HEAD~1:a/.env; }', 'if true; then git show HEAD~1:a/.env; fi', 'f() { git show "$1:a/.env"; }; f HEAD~1', 'case a in a) git show HEAD~1:a/.env;; esac', 'bash -c "git show HEAD~1:a/.env"', "sudo sh -ec 'cat /srv/x/.env'", 'eval git show HEAD~1:a/.env', 'git show HEAD~1:a/.env | while read -r l; do echo "$l"; done', 'echo ${ git show HEAD~1:a/.env; }', 'git show HEAD~1:a/.env | cat -', 'echo "$(git show HEAD~1:a/.env | paste -sd, -)"'].entries()) {
+  for (const [i, command] of ['for d in a b; do git show HEAD~1:$d/.env; done', '{ git show HEAD~1:a/.env; }', 'if true; then git show HEAD~1:a/.env; fi', 'f() { git show "$1:a/.env"; }; f HEAD~1', 'case a in a) git show HEAD~1:a/.env;; esac', 'bash -c "git show HEAD~1:a/.env"', "sudo sh -ec 'cat /srv/x/.env'", 'eval git show HEAD~1:a/.env', 'git show HEAD~1:a/.env | while read -r l; do echo "$l"; done', 'echo ${ git show HEAD~1:a/.env; }', 'git show HEAD~1:a/.env | cat -', 'echo "$(git show HEAD~1:a/.env | paste -sd, -)"',
+    'git show HEAD~1:a/.env | grep PASS; git show HEAD~1:a/.env | grep KEY', "ssh web 'cat /srv/x/.env'; ssh web 'cat /srv/x/.env'", 'ssh web cat /srv/x/.env; ssh web cat /srv/x/.env', 'sudo cat /srv/x/.env; sudo cat /srv/x/.env | wc -l'].entries()) {
     const word = `staple${'abcdefghijklmnop'[i]}horse` + 'battery'
     expect([command, one(await run({ tool: 'Bash', command }, `LOOP_PASSWORD=${word}`))]).toEqual([command, `LOOP_PASSWORD=${ph('LOOP_PASSWORD')}`])
   }

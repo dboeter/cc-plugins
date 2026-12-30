@@ -47,7 +47,8 @@ const CANNOT = new Error('the command is past what redact reads')
 const unsure = (): never => { throw CANNOT }
 const spots = (cmd: string): Spot[] | undefined => {
   const out: Spot[] = [], isText = cmd.includes(ESC)
-  let tick = false, nest: Spot['nest'] = '', sub = false
+  // `odd`: how many more `((` may open no arithmetic, as each has redact look through the rest of the command
+  let tick = false, nest: Spot['nest'] = '', sub = false, odd = 20
   // the heredoc whose body is being read
   let around: Doc | undefined
   const at = (re: RegExp, i: number) => { re.lastIndex = i; return re.test(cmd) }
@@ -126,6 +127,7 @@ const spots = (cmd: string): Spot[] | undefined => {
       else if (/['"\\`]/.test(c)) break
     }
     if (to < 0) {
+      if (!odd--) unsure()
       const had = out.length, last = code(i + 1, end, ')')
       if (out.length > had) unsure()
       return last
@@ -271,7 +273,8 @@ const spots = (cmd: string): Spot[] | undefined => {
     nest = was; sub = wasSub
     return i
   }
-  try { code(0, cmd.length) } catch (e) { if (e === CANNOT) return undefined; throw e }
+  // one with thousands of brackets in each other is past the engine's stack
+  try { code(0, cmd.length) } catch (e) { if (e === CANNOT || e instanceof RangeError) return undefined; throw e }
   return out.sort((a, b) => a.at - b.at)
 }
 
@@ -279,13 +282,23 @@ const spots = (cmd: string): Spot[] | undefined => {
 const LIVE = /[$`"\\]/
 // a value bash reads as itself wherever it stands
 const INERT = /^[\w./:@%+-][\w./:@%+=-]*$/
-// Bash works out numbers that `[[` compares, a `let`, an integer variable and the name behind `-v` as arithmetic too, whatever
-// quotes are around them, but there only a value with a command in an index, as `a[$(b)]`, runs. SUM has the places that `sum` is for.
-const NUMBER = /\s-(?:eq|ne|[gl][te])\s|(?:\[|\b(?:test|printf))\s+-v\s|\blet\s|\b(?:declare|typeset|local)\s+(?:-\w+\s+)*-\w*i/
-const SUM = /\(\(|\$\[|\w\[|\]\+?=|\$\{\w+:(?![-=+?])/
-const runsIn = (cmd: string, v: string, ...places: RegExp[]) => /\[[^]*[$`]/.test(v) && places.some(re => re.test(cmd))
+// A value with a command or another expansion in it. Bash runs that wherever it works a text out as a number or as the name of a variable, or
+// reads one as a prompt, whatever quotes are around it, and also once a variable has it. So no command that does such a thing
+// gets such a value.
+const RUNS = /\$[({]|`[^]*`/
+const WORKS_OUT = new RegExp([
+  // arithmetic, but of numbers alone, and an index that is no number
+  /\(\((?![\d\s+*\/%<>=!&|^~?:(),-]{0,60}\)\))|\$\[(?![\d\s+*\/%<>=!&|^~?:(),-]{0,60}\])|\w\[(?![\d@*]+\])|(?:^|[\s(])\[(?![\s[]|\d+\])[^\n]{0,300}?\]\+?=/,
+  // a part of a text from a place on, the variable that another one names, and a prompt
+  /\$\{(?:!(?!REDACT_\d)|[\w@*]+(?:\[[@*]\])?:(?![-=+?]|[\d: -]+\}))|@P\}/,
+  // numbers that `[[` compares, and what `-v` and `-p` name
+  /\s-(?:eq|ne|[gl][te])\s|(?:\[|\b(?:test|printf))\s[^\n;]{0,300}?-v|\bwait\s[^\n;]{0,300}?-\w*p/,
+  // builtins that take a name, and variables of bash's own that hold a number or are read as a text is
+  /(?<![\w.\/:@-])(?:let|read|unset|declare|typeset|local|compgen)(?![\w.\/:=-])|\b(?:S?RANDOM|OPTIND|HISTCMD|PS4|BASH_ENV)\+?=/,
+].map(r => r.source).join('|'))
+const runsIn = (cmd: string, values: readonly (string | undefined)[]) => RUNS.test(values.join('')) && WORKS_OUT.test(joined(cmd))
 // the variable whose name bash would read on into a word typed right after it, as `$x` in `a$x`
-const nameBefore = (s: string) => /(?<![\\$])(?:\\\\)*(?:\$\$)*\$([A-Za-z_]\w*)$/.exec(s)?.[1]
+const nameBefore = (s: string) => /(?<![\\$])(?:\\[\\$]|\$\$)*\$([A-Za-z_]\w*)$/.exec(s)?.[1]
 // a text with each line that ends in a backslash joined with the next
 const joined = (s: string) => s.replace(/(?<!\\)((?:\\\\)*)\\\n/g, '$1')
 const word = (v: string) => !v.includes("'") ? `'${v}'` : !LIVE.test(v) ? `"${v}"` : `'${v.replaceAll("'", "'\\''")}'`
@@ -328,9 +341,13 @@ const render = (cmd: string, all: Spot[], live: Live): string | undefined => {
   return [...new Set(all.flatMap(s => s.docs))].some(d => isBroken(cmd, edits, d)) ? undefined : splice(cmd, edits)
 }
 
+// the values of a command's placeholders
+const valuesOf = (cmd: string, held: (p: string) => string | undefined) => (cmd.match(PLAIN_PH) ?? []).map(held)
+
 // A command whose values bash takes from its environment, `name` giving the variable of each: undefined where that can't
 // be. It is the command as written where bash expands every placeholder in it by itself.
 export const withVars = (cmd: string, held: (p: string) => string | undefined, name: (p: string) => string | undefined): string | undefined => {
+  if (runsIn(cmd, valuesOf(cmd, held))) return undefined
   let all = spots(cmd)
   // A heredoc with a quoted delimiter that holds a live one: the delimiter without its quotes, all else in it escaped, so
   // bash expands that one alone.
@@ -344,7 +361,7 @@ export const withVars = (cmd: string, held: (p: string) => string | undefined, n
   }
   return all && render(cmd, all, (s, p) => {
     const v = held(p), n = name(p)
-    if (v === undefined || n === undefined || (s.nest === 'sum' && !INERT.test(v)) || runsIn(cmd, v, NUMBER)) return undefined
+    if (v === undefined || n === undefined || (s.nest === 'sum' && !INERT.test(v))) return undefined
     const ref = `\${${n}:?${labelOf(p)}}`
     // bare, bash splits a value at its blanks and matches it against file names
     if (s.how === 'sh') return { text: /[\s*?[\]\\]|[@+!]\(/.test(v) ? `"${ref}"` : ref }
@@ -358,11 +375,11 @@ export const withVars = (cmd: string, held: (p: string) => string | undefined, n
 // A command with its values typed in, each quoted for where it stands, so bash reads it as itself: undefined where that
 // can't be told or written.
 export const filledIn = (cmd: string, held: (p: string) => string | undefined): string | undefined => {
-  const all = spots(cmd)
+  const all = runsIn(cmd, valuesOf(cmd, held)) ? undefined : spots(cmd)
   return all && render(cmd, all, (s, p, before) => {
     const v = held(p)
     // a tab at a line's start would be lost to `<<-`
-    if (v === undefined || (s.nest === 'sum' && !INERT.test(v)) || runsIn(cmd, v, NUMBER) || s.docs.some(d => d.tabs && v.includes('\t'))) return undefined
+    if (v === undefined || (s.nest === 'sum' && !INERT.test(v)) || s.docs.some(d => d.tabs && v.includes('\t'))) return undefined
     if (s.how === 'raw') return { text: v }
     if (s.how === 'sq') return { text: v.replaceAll("'", "'\\''") }
     if (s.how === 'ansi') return { text: v.replace(/[\\']/g, '\\$&') }
@@ -442,7 +459,7 @@ export async function lend($: EngineInterface, vars: Vars, vault: { n: number; p
     if (n > vault.n && !now) continue // a name of the command's own: no value had this number
     // no value to give (another spelling, one forgotten or left behind by a fork), one that may run, or another under the
     // number: a /clear while a call of the session before still runs
-    if (value === undefined || n > VARS || runsIn(cmd, value, NUMBER, SUM) || (now && now.value !== value) || !await take($, vars, name, value, lent)) unset.push(`$REDACT_${name}`)
+    if (value === undefined || n > VARS || runsIn(cmd, [value]) || (now && now.value !== value) || !await take($, vars, name, value, lent)) unset.push(`$REDACT_${name}`)
   }
   if (unset.length) return { lent, deny: `redact can't set ${unset.join(', ')} for this command, so it would run with nothing there, or with another value. Write the placeholder in full, exactly as it appears in the conversation: then the command gets its value.` }
   if (!live.length) {
@@ -485,7 +502,7 @@ export async function lend($: EngineInterface, vars: Vars, vault: { n: number; p
   }
   return canType ? { lent, command: typed!, isTyped: true } : { lent, deny: cmd.includes(ESC) ? UNSURE_TEXT : UNSURE }
 }
-const UNSURE = `redact can't tell how the shell reads the placeholder in this command, so the real value could run as code or show in a permission request. Put the placeholder in double quotes, outside arithmetic and the index of an array, and leave out what redact can't read: commands in \`((\`, a backslash within backticks, single quotes within \${ }, or a quote or heredoc that isn't closed.`
+const UNSURE = `redact can't tell how the shell reads the placeholder in this command, so the real value could run as code or show in a permission request. Put the placeholder in double quotes, outside arithmetic and the index of an array, and leave out what redact can't read: commands in \`((\`, a backslash within backticks, single quotes within \${ }, or a quote or heredoc that isn't closed. If the command has none of these, the value may hold a \`$(…)\`, which bash runs where it works out a number or a name: give arithmetic, \`a[…]\`, \`-eq\`, \`let\`, \`read\`, \`unset\`, \`declare\` and \`local\` a command of their own, without the placeholder.`
 const UNSURE_TEXT = `redact can't tell how the shell reads the escaped placeholder in this command, so it could print a real value instead of the text. Put the escaped placeholder in single quotes or a heredoc with a quoted delimiter, without \`[[ ]]\`, arithmetic, an array, an extended glob, a backslash within backticks or a quote that isn't closed in the command, or write the text to a file with the Write tool.`
 
 // The names whose variable could not be unset are returned, for the person to be told.

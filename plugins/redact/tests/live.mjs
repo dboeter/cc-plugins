@@ -279,6 +279,7 @@ const scenarios = {
       // of a file that is gone, a value is known by itself once its line was printed
       'git show in a loop': 'for d in web; do git show HEAD~1:apps/$d/.env; done', 'git show by another shell': 'bash -c "git show HEAD~1:apps/web/.env"', 'git show of a change, its header cut off in a value': 'git show HEAD~1 -- apps/web/.env',
       'git show as JSON behind a text': [`git show HEAD~1:apps/web/.env | python3 -c "import json, sys; print('ok', json.dumps({'out': sys.stdin.read()}))"`, `git show HEAD~1:apps/web/.env | head -1 | ${cut}`], 'git show on one line in a sentence': ['echo "it was $(git show HEAD~1:apps/web/.env | paste -sd, -), and now it is gone."', `git show HEAD~1:apps/web/.env | ${cut}`],
+      'git show twice, each time filtered': 'git show HEAD~1:apps/web/.env | grep PASS; git show HEAD~1:apps/web/.env | grep SECRET',
       'git show behind a text': 'echo "old:$(git show HEAD~1:apps/web/.env)"', 'git show through sed': "git show HEAD~1:apps/web/.env | sed 's/^/old:/'",
       'the second key on a line': '. infra/.envrc; echo "$API_SECRET"', 'a value that starts with a $': '. infra/.envrc; echo "$API_KEY"',
       python: `python3 -c "print(open('apps/web/.env').read())"`, node: `node -p "require('fs').readFileSync('apps/web/.env','utf8')"`, backticks: `echo \`${cut} apps/web/.env\``, '$(<file)': 'echo "$(<apps/web/.env)"',
@@ -405,19 +406,25 @@ const scenarios = {
       'as a default within braces': (p, to) => `X="\${X:-${p}}"; printf %s "$X" > ${to}`, 'in a case': (p, to) => `case x in\n  (a|b) echo no;;\n  x) printf %s "${p}" > ${to};;\nesac`, 'beside a shift': (p, to) => `: $((1 << 4)); printf %s '${p}' > ${to}`,
       'in a heredoc with joined lines': (p, to) => `cat <<EOF > ${to}\n${p}\\\n\nEOF`, 'behind a dollar and a backslash': (p, to) => `printf %s "US$\\${p}" | cut -c4- > ${to}`,
     }
+    // where bash would run the command in the last of these
+    const names = [p => `a=(1 2); unset "a[${p}]"`, p => `x="${p}"; a=(1 2); unset "a[$x]"`, p => `read -r "a[${p}]" <<< 1`, p => `x="${p}"; echo "\${x@P}"`, p => `x="${p}"; a=([$x]=1)`]
     // no rule covers a heredoc that writes a file, whatever stands in it
     const modes = { 'bypass mode': [BYPASS, { ...quotes, ...heredocs }], 'bypass mode, further in': [BYPASS, within], 'an allow rule': [['--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(printf:*)', 'Bash(cat:*)'], quotes] }
     await Promise.all(Object.entries(modes).map(async ([mode, [args, places]]) => {
       const w = world({ '.env': env }), keys = Object.keys(words), at = Object.keys(places)
       const run = await w.run('go', [
         bash('cat .env'), ...at.flatMap((place, j) => keys.map((k, i) => bash(places[place](ph(i + 1, k), `${k}-${j}`), `${k} ${place}`))),
-        ...mode === 'bypass mode' ? [use('Monitor', { command: `printf %s '${ph(7, 'SUBST_PW')}' > watched; echo up`, description: 'watch', timeout_ms: 5000, persistent: false }, 'Monitor'), bash('sleep 0.5', 'wait for it')] : [], say('done'),
+        ...mode === 'bypass mode' ? [use('Monitor', { command: `printf %s '${ph(7, 'SUBST_PW')}' > watched; echo up`, description: 'watch', timeout_ms: 5000, persistent: false }, 'Monitor'), bash('sleep 0.5', 'wait for it'), ...names.map((of, i) => bash(of(ph(7, 'SUBST_PW')), `name ${i}`)), bash(`x="${ph(2, 'APOS_PW')}"; [[ \${#x} -gt 1 ]] && printf %s "$x" > compared`, 'compared')] : [], say('done'),
       ], { args })
       at.forEach((place, j) => {
         const lost = keys.filter(k => w.text(`${k}-${j}`)?.replace(/\n$/, '') !== words[k])
         check(`${mode}: every password arrives ${place}`, lost.map(k => `${k} (${run.result(`${k} ${place}`).slice(0, 80)})`))
       })
-      if (mode === 'bypass mode') check(`${mode}: one arrives in a Monitor command`, w.text('watched') === words.SUBST_PW)
+      if (mode === 'bypass mode') {
+        check(`${mode}: one arrives in a Monitor command`, w.text('watched') === words.SUBST_PW)
+        check(`${mode}: one with a command in it is refused where bash works out a name`, names.flatMap((_, i) => run.result(`name ${i}`).includes("can't tell how the shell reads the placeholder") ? [] : [run.result(`name ${i}`).slice(0, 120)]))
+        check(`${mode}: and any other arrives beside a number that is compared`, w.text('compared') === words.APOS_PW)
+      }
       check(`${mode}: nothing in a password runs`, w.text('PWNED') === undefined)
       check(`${mode}: no request holds one`, Object.values(words).flatMap(v => run.sent(v)))
     }))
@@ -808,8 +815,8 @@ const scenarios = {
     check('a value the vault holds is masked all the same', run.sent(PW))
     check('the session goes on to its end', run.out.findLast(d => d.type === 'result').result === 'done')
 
-    // Whether a rule can miss is told by trying it, and an engine that never gives up, as node's, takes minutes for the first of these.
-    const known = [['(?:\\w+\\s?){1,3}=(?<v>\\S+)', true], ['(?:[a-z]+[ -]?){2,3}key', true], ['(?:\\w+\\s?)+=\\s*(?<v>\\S+)', true], ['(?:\\w+\\s){1,20}=\\s*(?<v>\\S+)', false], ['\\bpw\\W{0,4}(?<v>\\S+)', false]]
+    // Whether a rule can miss is told by trying it, which would take node's engine minutes for most of these, so there the pattern tells.
+    const known = [['(?:\\w+\\s?){1,3}=(?<v>\\S+)', true], ['(?:\\S+\\s*){1,3}=', true], ['(?:\\w+\\s*){1,3}:', true], ['(?:(?:(?:[^\\s=]?)?|-{2,5}(?:\\w*[ -]{4}\\w*|,?[ -]\\W){2,20}[^\\s=]+?)?(?:[a-z]?(?:\\W{4}\\b-{4}|[\\w-]+?-*){1,3}\\b){1,3}){2,3}\\s*key', true], ['(?:[a-z]+[ -]?){2,3}key', true], ['(?:\\w+\\s?)+=\\s*(?<v>\\S+)', true], ['(?:\\w+\\s){1,20}=\\s*(?<v>\\S+)', false], ['\\bpw\\W{0,4}(?<v>\\S+)', false]]
     const code = `await import('${import.meta.dirname}/shell-fuzz.mjs'); const { canMiss } = await import('${plugin.dir}/hooks/repeats.ts')
       for (const [src, is] of ${JSON.stringify(known)}) { const from = performance.now(), told = canMiss(src), ms = Math.round(performance.now() - from); if (told !== is || ms > 3000) console.log(src, told, ms, 'ms') }`
     check('whether a rule can miss is told in no time in node too', await new Promise(done => execFile(process.execPath, ['--input-type=module', '-e', code], { timeout: 30_000 }, (e, out) => done(e ? [e.killed ? 'it did not end' : e.message.slice(-300)] : out.split('\n').filter(Boolean)))))

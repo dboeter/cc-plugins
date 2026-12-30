@@ -226,9 +226,10 @@ export const printedBy = (command: string, vars: Values = new Map(), depth = 0):
   const isFiltered = command.split(/[;&\n]|\|\|/).some(line => line.split('|').slice(0, -1).some(x => /\bgit\b/.test(x) && /\b(?:show|diff|log|stash|whatchanged)\b/.test(x)))
   // a function that the command makes itself prints what the commands in it do
   const passesOn = isPassedOn(command), functions = new Set([...command.matchAll(/([\w-]+)[ \t]*\(\)/g)].map(m => m[1]!))
-  const put = (to: Set<string>, words: readonly string[]) => { for (const p of words.flatMap(w => envPathsIn(w, vars))) to.add(p) }
+  // how many env files there are among these, with one that a command before it prints too
+  const put = (to: Set<string>, words: readonly string[]) => { const all = words.flatMap(w => envPathsIn(w, vars)); for (const p of all) to.add(p); return all.length }
   for (const { word, name, args, isRoot, isFed: isGiven } of all) {
-    const by = picksBy(name, args), had = away.size + here.size
+    const by = picksBy(name, args)
     put(maybe, passesOn ? [...by.own, ...by.others] : by.own)
     if (!name || SILENT.test(name) || functions.has(name)) continue
     // a command handed to another shell of this machine
@@ -240,19 +241,19 @@ export const printedBy = (command: string, vars: Values = new Map(), depth = 0):
       continue
     }
     // whether it prints something of its own, rather than filter what another prints
-    let isSource = true
-    if (name === 'git') { put(away, gitFiles(args, isFiltered)); isSource = gitFiles(args, true).length > 0 || args.some(a => /^(?:show|diff|-p)$/.test(a)) }
-    else if (PRINTS.test(name)) { const files = filesOf(name, args); put(isRoot || isFed || isSwitched ? away : here, files); isSource = isGiven || (files.length > 0 && !/^(?:tee|tr)$/.test(name)) }
+    let isSource = true, own = 0
+    if (name === 'git') { own = put(away, gitFiles(args, isFiltered)); isSource = gitFiles(args, true).length > 0 || args.some(a => /^(?:show|diff|-p)$/.test(a)) }
+    else if (PRINTS.test(name)) { const files = filesOf(name, args); own = put(isRoot || isFed || isSwitched ? away : here, files); isSource = isGiven || (files.length > 0 && !/^(?:tee|tr)$/.test(name)) }
     else if (THERE.test(name) || OPENS.test(name)) {
       // the command it runs there: a word of its own, or the words from the first that prints files
       const at = args.findIndex(a => PRINTS.test(nameOf(a)))
-      if (THERE.test(name)) put(away, at < 0 ? [] : filesOf(nameOf(args[at]!), args.slice(at + 1)))
-      if (THERE.test(name) && depth < 2) for (const a of args) if (/\s/.test(a)) { const x = printedBy(a.replace(/^--?[\w-]+=/, ''), vars, depth + 1); for (const p of [...x.away, ...x.here, ...x.maybe]) away.add(p); isMixed ||= x.isMixed }
+      if (THERE.test(name)) own = put(away, at < 0 ? [] : filesOf(nameOf(args[at]!), args.slice(at + 1)))
+      if (THERE.test(name) && depth < 2) for (const a of args) if (/\s/.test(a)) { const x = printedBy(a.replace(/^--?[\w-]+=/, ''), vars, depth + 1); for (const p of [...x.away, ...x.here, ...x.maybe]) { away.add(p); own++ } isMixed ||= x.isMixed }
       const isSaved = /^(?:tar|bsdtar)$/.test(name) ? !args.some(a => /^-?[A-Za-z]*O[A-Za-z]*$|^--to-(?:stdout|command)/.test(a)) : name === 'unzip' && !args.some(a => /^-[A-Za-z]*[pc]/.test(a))
-      if (OPENS.test(name) && !isSaved) put(away, filesOf(name, args).filter(a => !/^@|=@/.test(a)))
+      if (OPENS.test(name) && !isSaved) own += put(away, filesOf(name, args).filter(a => !/^@|=@/.test(a)))
       // a program redact does not know: a file it names by its folder, as `/.env` alone is what code puts behind one
     } else for (const p of [word, ...args].flatMap(w => envPathsIn(w, vars))) if (openAt(p) < 0 && /[^\/]\/[^\/]+$/.test(p)) maybe.add(p)
-    if (isSource && away.size + here.size === had) isMixed = true
+    if (isSource && !own) isMixed = true
   }
   return { away: [...away], here: [...here], maybe: [...maybe], isMixed }
 }

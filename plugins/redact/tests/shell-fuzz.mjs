@@ -16,7 +16,7 @@ registerHooks({ resolve: (name, context, next) => next(/^\.\/[\w-]+$/.test(name)
 
 const PH = '${' + 'REDACT_7:?KEY}', ESC = '${!' + 'REDACT_7:?KEY}'
 // values that mean something to bash, or run on into what stands before them
-const VALUES = ['W0rd-9x', "it's-4Secret", 'Pa$$w0rd9x', 'ab$HOME-12cd', 'ab"cd-12ef', 'ab\\\\cd-12ef', 'x$(echo RAN)9a', 'x$(kill -9 $$)9a', 'x[$(kill -9 $$)]', '1)) ; echo RAN; ((1', 'a`echo RAN`b', `it's"$x`, 'a b  c', '*', '[a-z]*', 'x;y&z|a>b<c(d)', '#x y', '{a,b}', '~', 'E', 'a\nE\necho RAN\nb', 'X\necho RAN', 'echo RAN\nE', 'E) ; echo RAN; (true', 'X) ; echo RAN; (true', 'E \\\nX\necho RAN', 'a\\\nb', 'x\\', '-x\t1', '!!']
+const VALUES = ['W0rd-9x', "it's-4Secret", 'Pa$$w0rd9x', 'ab$HOME-12cd', 'ab"cd-12ef', 'ab\\\\cd-12ef', 'x$(echo RAN)9a', 'x$(kill -9 $$)9a', 'x[$(kill -9 $$)]', 'x`kill -9 $$`9a', 'x`kill -9 $$ #', '1)) ; echo RAN; ((1', 'a`echo RAN`b', `it's"$x`, 'a b  c', '*', '[a-z]*', 'x;y&z|a>b<c(d)', '#x y', '{a,b}', '~', 'E', 'a\nE\necho RAN\nb', 'X\necho RAN', 'echo RAN\nE', 'E) ; echo RAN; (true', 'X) ; echo RAN; (true', 'E \\\nX\necho RAN', 'a\\\nb', 'x\\', '-x\t1', '!!']
 // The word in a value's place, a dot in front so bash reads none of it as part of the `$x`, `$$` or `~` before it. Behind a
 // backslash it has a `$` in front, as the placeholder has: outside single quotes the backslash goes with it.
 const WORD = '.WORD.', BEHIND = '$.BEHIND.'
@@ -62,6 +62,13 @@ const maker = seed => {
       () => `; if ((1 << 2 > 3)); then echo ${part(p, depth + 1)}; fi; echo `,
       // the index of an array, and what else bash works out as arithmetic, or may
       () => { const at = pick([p, `"${p}"`, `'${p}'`, `1+${p}`, `$'${p}'`, 'x', "'k y'", `$(echo ${part(p, 3)})`]), to = pick(['1', part(p, 3), `"${p}"`]); return pick([`; a[${at}]=${to}; echo \${#a[@]} `, `; a[${at}]+=${to}; echo `, `; a=([${at}]=${to}); echo \${#a[@]} `, `; declare -A a; a[${at}]=${to}; echo `, `$[1+${at}]`, `"$[${at}]"`, `$((1+${at}))`, ` \${a[${at}]} `, `; [[ ${at} -eq 1 ]] && echo `, `; let "n=${p}"; echo `, `; declare -i n=${at}; echo $n`]) },
+      // What takes the name of a variable, with an index in it, and what reads a text as a number, a name or a prompt once a variable
+      // has it. The word `sum` marks it for the check, twice, as a character may be put in the middle of one.
+      () => {
+        const n = pick([`a[${pick([p, `x${p}`, `1+${p}`, `${p}${p}`, '$x'])}]`, p])
+        return `; : sum sum; x=${part(p, 3)}; ${pick([`unset "${n}"`, `read -r "${n}" <<< 1`, `printf -v "${n}" %s 1`, `declare "${n}=1"`, `f() { local "${n}=1"; }; f`, `[ -v "${n}" ]`, `[[ ! -v ${n} ]]`, `wait -n -p "${n}"`, `n="${n}"; echo "\${!n}"`, `n="${n}"; echo $((n))`, `declare -n r="${n}"; echo "$r"`,
+          'echo $((x))', 'a=([$x]=1)', 'echo "${a[$x]}"', 'echo "${HOME:x}"', 'echo "${x@P}"', 'for ((i=x; i<1; i++)); do :; done', 'OPTIND=$x', 'PS4=$x; set -x; :; set +x', 'compgen -W "$x" z'])}; echo `
+      },
       () => { const q = whole ? '"' : ''; return pick([`${q}$((echo ${part(p, 3)}) | cat)${q}`, `; ((echo ${part(p, 3)}) | cat); echo `, `${q}$((cat <<E\n${some(p, 2)}\nE\n) | cat)${q}`]) },
     ]
     return kinds[upTo(depth > 2 ? 6 : kinds.length)]()
@@ -104,7 +111,8 @@ export async function fuzz({ plugin, seed, count }) {
     if (cmd.includes('; case ') && typed(cmd, p).includes(BEHIND)) continue
     if (p === ESC) {
       const text = asText(cmd)
-      if (text === undefined) continue
+      // `${x@P}` and an index are there to have bash expand a text
+      if (text === undefined || /\bsum\b/.test(cmd)) continue
       sure.escaped++
       checks.push(async () => { const [a, b] = await Promise.all([run(text, 'LEAKED'), run(typed(cmd, ESC), 'LEAKED')]); return a.out === swapped(b.out, PH) ? [] : [{ cmd, text, got: a.out, want: swapped(b.out, PH) }] })
       continue
@@ -116,7 +124,7 @@ export async function fuzz({ plugin, seed, count }) {
     if (Object.values(forms).every(f => f === undefined)) continue
     // In arithmetic, as an array's index, the plain word is worked out as another text than the value. The command as it is written
     // tells there what a value gives, where bash expands each placeholder and does not split it, and else only that nothing in it runs.
-    const isSum = /(?:[ ;{]a\[|=\(\[|\$\[|\[\[ |let "n=|-i n=)[^\]\n]*REDACT|\$\(\((?:1\+[^)\n]*|[(]?(?:echo|cat)[^]*)REDACT/.test(cmd)
+    const isSum = /\bsum\b[^]*REDACT|(?:[ ;{]a\[|=\(\[|\$\[|\[\[ |let "n=|-i n=)[^\]\n]*REDACT|\$\(\((?:1\+[^)\n]*|[(]?(?:echo|cat)[^]*)REDACT/.test(cmd)
     if (isSum) {
       checks.push(async () => {
         const want = expands(cmd) && !/[\s*?[\]\\]|[@+!]\(/.test(v) ? await run(cmd, v) : undefined, all = await Promise.all(Object.entries(forms).filter(([, f]) => f !== undefined).map(async ([how, f]) => ({ how, f, ...await run(f, how === 'inVariable' ? v : 'NOT HERE') })))
@@ -127,7 +135,11 @@ export async function fuzz({ plugin, seed, count }) {
     checks.push(async () => {
       const want = await run(typed(cmd, PH))
       const got = await Promise.all(Object.entries(forms).filter(([, f]) => f !== undefined).map(async ([how, f]) => ({ how, f, ...await run(f, how === 'inVariable' ? v : 'NOT HERE') })))
-      return got.filter(g => g.out !== swapped(want.out, v) || g.code !== want.code).map(g => ({ cmd, value: v, [g.how]: g.f, got: g.out, want: swapped(want.out, v) }))
+      const odd = got.filter(g => g.out !== swapped(want.out, v) || g.code !== want.code)
+      // A quote put in the middle of a command can leave a substitution without its own: bash splits what that prints at the value's
+      // blanks, as it splits the plain word at its W where that is what words end at.
+      if (odd.length && /[\s*?[\]]/.test(v) && (await run(`IFS=W\n${typed(cmd, PH)}`)).out !== want.out) return []
+      return odd.map(g => ({ cmd, value: v, [g.how]: g.f, got: g.out, want: swapped(want.out, v) }))
     })
   }
   await inTurn(checks, async c => { wrong.push(...(await c()).map(w => JSON.stringify(w))) })

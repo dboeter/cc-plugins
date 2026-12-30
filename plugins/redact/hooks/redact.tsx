@@ -277,9 +277,7 @@ const knownOf = (h: Held) => {
   // anywhere, which no shorter whole word can then split
   const pattern = (of: (f: Form) => string | undefined) => {
     const any = (forms: Form[]) => forms.sort((a, b) => b.text.length - a.text.length).map(of).filter(x => x !== undefined).join('|')
-    // what looks for more than one character at every place takes ten times as long, and hardly any vault needs it
-    const isMarked = words.some(f => OWN_MARK.test(f.text)), [left, right] = isMarked ? EDGES : ['(?<!\\w)', '(?!\\w)']
-    const alone = (forms: Form[]) => { const all = any(forms); return all ? [`${left}(?:${all})${right}`] : [] }
+    const alone = (forms: Form[]) => { const all = any(forms); return all ? [`${BEFORE}(?:${all})${BEHIND}`] : [] }
     // tens of thousands of values are more than the engine takes in one pattern
     try { const re = new RegExp([any(spans), ...alone(apart), any(anywhere), ...alone(words)].filter(Boolean).join('|') || '(?!)', 'g'); re.test(''); return re } catch { throw new Error(TOO_MANY) }
   }
@@ -435,10 +433,9 @@ export const mask = (text: string, h: Held, patterns: readonly Pattern[], isKept
 // `%3Dhunter2`), and a `_` on each side of words in italics.
 const SLASHES = /\\+(?=[_\-.:@%+()\/])/g
 const ESCAPE = '(?<!\\\\)\\\\+(?:[bfnrt]|u[\\dA-Fa-f]{4})|%(?:25){0,3}[\\dA-Fa-f]{2}'
-// A short value with such a mark of its own (`a%41b`, `ab_`) is no longer itself in a text without them, so it is found as it stands:
-// what ends in one, or in a `_` that opens italics, is then the edge of a word too, and so is a `_` that closes them.
-const OWN_MARK = /%[\dA-Fa-f]{2}|\\|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/
-const EDGES = [`(?:(?<!\\w)|(?<=${ESCAPE}|(?:^|[^A-Za-z0-9_\\\\]|${ESCAPE})(?:\\\\*_)+))`, '(?![A-Za-z0-9]|(?:\\\\*_)+[A-Za-z0-9])']
+// What stands around a short value where it is no part of a longer word: no letter, digit or `_`, but the end of an escape, or a `_` that
+// opens or closes italics. For most places in a text the last character before it tells, so that is looked at first.
+const BEFORE = `(?:(?<!\\w)|(?<=[bfnrt\\dA-Fa-f_])(?<=${ESCAPE}|(?:^|[^A-Za-z0-9_\\\\]|${ESCAPE})(?:\\\\*_)+))`, BEHIND = '(?![A-Za-z0-9]|(?:\\\\*_)+[A-Za-z0-9])'
 const MARKS = `(${ESCAPE})(?=\\\\*\\w)|(?=[\\\\_])(?:(?<![A-Za-z0-9_\\\\])|(?<=${ESCAPE}))(?:\\\\*_)+|(?<![_\\\\])(?:\\\\*_)+(?!\\\\*_|[A-Za-z0-9])`
 // Whether a text has some, and what they are. The backslashes alone first, as a value can start with a `_` of its own.
 const WRITTEN: [RegExp, RegExp][] = [[new RegExp(SLASHES, ''), SLASHES], [new RegExp(MARKS), new RegExp(`${MARKS}|${SLASHES.source}`, 'g')]]

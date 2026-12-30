@@ -1,9 +1,8 @@
-// Finds a regex that can miss a match in silence. The engine keeps something of each round of a group that repeats, to try
-// others, and has room for so many. Past that it reports no match, at once and with no error. A group with a repeat in it can
-// split one text in many ways, `(?:\w+\s?)+` a `word` as w-ord, wo-rd, w-o-rd and so on, and runs out within a sentence. With
-// something the inner repeat can't match between its rounds, as the `\s` of `(?:\w+\s)+`, there is one way to split it, and
-// only thousands of rounds in a row are too many. Such a rule is found by its pattern (`search`), and by trying it: on a text
-// made from the pattern itself, behind other text (`loses`).
+// Finds a regex that can miss a match in silence. The engine tries some hundred million ways to match a text. Past that it reports
+// no match, at once and with no error. A group with a repeat in it can split one text in many ways, `(?:\w+\s?)+` a `word` as
+// w-ord, wo-rd, w-o-rd and so on, and runs out behind 26 letters in a row. With something the inner repeat can't match between
+// its rounds, as the `\s` of `(?:\w+\s)+`, there is one way to split it, and only thousands of rounds in a row are too many. Such
+// a rule is found by its pattern (`search`), and by trying it: on a text made from the pattern itself, behind other text (`loses`).
 
 // the ASCII characters a piece can match, and one place for all others
 type Chars = boolean[]
@@ -102,7 +101,7 @@ const within = (p: Piece, set: Chars): boolean => p.min === 0 || (p.edge ? !(mee
 // that it can't match itself, or two that both match the same single character.
 const isLoose = (group: Piece[][]): boolean => { const ways = group.flatMap(inlined); return ways.some(way => way.some((p, i) => p.max > 1 && p.max > p.min && way.every((q, j) => j === i || within(q, holds(p)))))
   || ways.some((a, i) => ways.some((b, j) => j > i && [a, b].every(w => w.filter(p => p.min > 0).length === 1) && meets(holds(a.find(p => p.min > 0)!), holds(b.find(p => p.min > 0)!)) && [a, b].every(w => w.every(p => !p.edge && !p.ways)))) }
-const search = (ways: Piece[][]): boolean => ways.flat().some(p => (!!p.ways && ((p.max >= 4 && isLoose(p.ways)) || search(p.ways))) || (!!p.look && search(p.look)))
+const search = (ways: Piece[][], least: number): boolean => ways.flat().some(p => (!!p.ways && ((p.max >= least && isLoose(p.ways)) || search(p.ways, least))) || (!!p.look && search(p.look, least)))
 // an alternative without the groups in it that stand once, each of their alternatives in its place: `(\w+)\s?` is `\w+\s?`
 const inlined = (way: Piece[]): Piece[][] => way.reduce<Piece[][]>((all, p) => {
   const inner = p.ways && p.min === 1 && p.max === 1 ? p.ways.flatMap(inlined) : [[p]]
@@ -126,31 +125,21 @@ const sample = (ways: Piece[][], times: number, nth: number): string => {
 // ordinary text to stand in front, and what a repeated group of the pattern itself matches, again and again
 const BEFORE = ['the quick brown fox jumps over the lazy dog again and again and then some more words follow on this line', 'a'.repeat(60), 'a1'.repeat(600), '12 345 6789 '.repeat(8), 'a.b-c_d/e:f '.repeat(12), 'x '.repeat(60), 'foo_bar-baz qux '.repeat(12)]
 const groups = (ways: Piece[][]): Piece[] => ways.flat().flatMap(p => [...p.ways && p.max > 1 ? [p] : [], ...groups(p.ways ?? p.look ?? [])])
+// Whether the engine is as quick with a pattern that has two million ways to match a text as with any other, and so tells at once that it gives
+// up. One that does not takes some 15 ms for this, and hours for others. The quickest of three, as anything can take long once.
+let quick: boolean | undefined
+const isQuick = () => quick ??= [0, 0, 0].some(() => { const at = Date.now(); /(?:\w+\s?)+=/.test(`${'a'.repeat(21)}! a=`); return Date.now() - at < 3 })
 // Whether the pattern does not find a match of its own any more once other text stands before it. One that needs what stands
-// before it, as `^KEY=`, does not find it behind a short text either, and tells nothing. An engine without such a limit finds it
-// in the end, but `(?:\w+\s?){1,3}=` takes minutes behind a thousand letters. So that text grows step by step, and a pattern that
-// takes this long on one of them is one that an engine with a limit gives up on. No more than half a second for all of it.
-const SLOW_MS = 20, MOST_MS = 500
+// before it, as `^KEY=`, does not find it behind a short text either, and tells nothing.
 const loses = (src: string, ways: Piece[][], isCaseless: boolean): boolean => {
   const re = new RegExp(src, isCaseless ? 'gdi' : 'gd'), repeated = groups(ways)
   if (!repeated.length) return false
   const ends = (text: string, end: number) => { re.lastIndex = 0; for (let m, left = 50; left-- && (m = re.exec(text));) { if (m.index + m[0].length >= end) return true; if (!m[0]) re.lastIndex++ } return false }
   const own = repeated.slice(0, 6).flatMap(p => [0, 1, 2].flatMap(nth => [2, 4].map(times => { const one = sample(p.ways!, times, nth); return one ? one.repeat(Math.ceil(160 / one.length)) : '' }))).filter(Boolean)
-  // twice, as anything can take long once
-  const isLost = (text: string) => [0, 1].every(() => { const at = Date.now(); return !ends(text, text.length) || Date.now() - at > SLOW_MS })
-  const began = Date.now()
-  let isFirst = true
   for (const times of [1, 3]) for (let nth = 0; nth < 4; nth++) {
     const text = sample(ways, times, nth)
     if (!text || !ends(text, text.length)) continue
-    for (const gap of ['! ', '\n']) if (ends(`x${gap}${text}`, 1 + gap.length + text.length)) for (const before of [...BEFORE, ...own]) {
-      for (let size = isFirst ? 8 : before.length; ; size = Math.ceil(size * 1.25)) {
-        if (isLost(before.slice(-size) + gap + text)) return true
-        if (Date.now() - began > MOST_MS) return false
-        if (size >= before.length) break
-      }
-    }
-    isFirst = false
+    for (const gap of ['! ', '\n']) if (ends(`x${gap}${text}`, 1 + gap.length + text.length)) for (const before of [...BEFORE, ...own]) if (!ends(before + gap + text, before.length + gap.length + text.length)) return true
   }
   return false
 }
@@ -161,7 +150,7 @@ export const canMiss = (src: string, isCaseless = false): boolean => {
   const id = `${isCaseless} ${src}`, was = told.get(id)
   if (was !== undefined) return was
   let is = false
-  try { const ways = parse(src, isCaseless); is = search(ways) || loses(src, ways, isCaseless) } catch {}
+  try { const ways = parse(src, isCaseless); is = search(ways, 4) || (isQuick() ? loses(src, ways, isCaseless) : search(ways, 2)) } catch {}
   if (told.size > 500) told.clear()
   told.set(id, is)
   return is
