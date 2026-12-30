@@ -115,7 +115,7 @@ test('menu: test the selection opens the pane on Rules with it as the sample', a
   expect((await texts(pane)).join('\n')).toContain(`Claude gets: token ${ph('API_KEY')} here`)
 })
 
-test('menu: mask the selection puts it in the vault, so later text masks it, and says older rows keep it', async ($, on) => {
+test('menu: mask the selection puts it in the vault, so later text masks it, and says from when on', async ($, on) => {
   const { store } = world(on, {}, { [RULES]: file(EXAMPLES, { envFiles: false }) })
   const toasts = toasted(on)
   let sent = ''
@@ -123,11 +123,11 @@ test('menu: mask the selection puts it in the vault, so later text masks it, and
   const m = await menu($, { selection: { text: `  ${PASS}\n` } })
   await m.press({ key: 'redact-mask' })
   expect((store.get('vault:s1') as any).ph[ph('SECRET')]).toBe(PASS)
-  expect(toasts.at(-1)).toMatch(new RegExp(`masked as ${ph('SECRET').replace(/[${}?]/g, '\\$&')}: this exact text, wherever it stands, from now on.*already sent`))
+  expect(toasts.at(-1)).toMatch(new RegExp(`masked as ${ph('SECRET').replace(/[${}?]/g, '\\$&')}: this exact text, wherever it stands, from the next request to Claude on$`))
   await $.prompt.submit({ text: `log in with ${PASS}`, origin: { kind: 'composer' } } as any)
   expect(sent).toBe(`log in with ${ph('SECRET')}`)
   await (await menu($, { selection: { text: SHORT } })).press({ key: 'redact-mask' })
-  expect(toasts.at(-1)).toContain('this exact text, as a whole word, from now on')
+  expect(toasts.at(-1)).toContain('this exact text, as a whole word, from the next request to Claude on')
 })
 
 test('menu: a value already masked is not masked twice', async ($, on) => {

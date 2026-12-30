@@ -82,8 +82,10 @@ const scenarios = {
     const again = await w.run('edit it', [use('Edit', { file_path: w.at('new.yml'), old_string: `a: ${ONE_PH}`, new_string: `a: ${ONE_PH}\nafter: resume` }, 'Edit'), say('done')], { args: [...BYPASS, '--resume', run.id] })
     check('after --resume, an Edit works without a new Read', w.text('new.yml').startsWith(`a: ${PW}\nafter: resume\n`))
     check('after an Edit of a file with a value in it, Claude is told that it may not have the file as it is', [run, again].filter(r => !r.sent('This file holds a masked value').length).map(r => r.result('Edit').slice(0, 200)))
-    const fork = await w.run('go on', [say('done')], { args: ['--resume', run.id, '--fork-session'] })
+    const fork = await w.run('go on', [bash(`echo "${ONE_PH}"`, 'carried'), say('done')], { args: [...BYPASS, '--resume', run.id, '--fork-session'] })
     check('a resumed and a forked session send no value', [again, fork].flatMap(r => [...r.sent(PW), ...r.sent(PW2)]))
+    const carried = JSON.stringify(fork.requests[0].messages)
+    check('the placeholders that a fork carries stand as they did, and a call with one is refused', carried.includes(ONE_PH) && !carried.includes(ONE_PH.replace('{', '{!')) && /is no placeholder this session's redact vault holds/.test(fork.result('carried')))
   },
 
   // settings hooks that speak to Claude about a call whose record redact masks
@@ -101,6 +103,25 @@ const scenarios = {
       return [...run.sent('HOOK SPOKE').length ? [] : [`${name} on ${tool}`], ...run.sent(PW).length ? [`${name} on ${tool} sent the value`] : [], ...w.records().some(r => JSON.stringify(r).includes(PW)) ? [`${name} on ${tool} left the value in the record`] : []]
     }))
     check('what a settings hook tells Claude of a call arrives, and the call\'s record holds no value', deaf.flat())
+
+    // one that asks a model about a call, or has an agent look into it: they get the call's input as it runs
+    const asked = await Promise.all(['prompt', 'agent'].map(async type => {
+      const hook = [{ matcher: 'Write', hooks: [{ type, prompt: `${type === 'agent' ? MARK : ''} HOOK ASKS: $ARGUMENTS` }] }], w = world(TWO, { '.claude/settings.json': JSON.stringify({ hooks: { PreToolUse: hook, PostToolUse: hook } }) })
+      const run = await w.run('go', [use('Write', { file_path: w.at('new.yml'), content: `pw: ${ONE_PH}\n` }, 'call'), say('done')], { args: BYPASS, own: () => '{"ok": true}', sub: [use('Read', { file_path: w.at('.env') }, 'Read'), use('StructuredOutput', { ok: true }, 'verdict'), say('done')] })
+      const told = run.requests.filter(b => JSON.stringify(b.messages).includes('HOOK ASKS'))
+      return [...run.sent(PW), ...run.sent(PW2), ...told.length > 1 && told.every(b => JSON.stringify(b.messages).includes(`pw: ${ONE_PH}`)) ? [] : [`a hook of type ${type} was not told of the call`], ...type === 'agent' && !run.result('Read').includes(TWO_PH) ? ['its agent read no .env'] : []]
+    }))
+    check('a hook that asks a model or an agent about a call sends no value, and nor does what that agent reads', asked.flat())
+  },
+
+  // a value that Claude got before redact knew it
+  async older(check) {
+    const w = world(), name = 'northwind', who = ph(1, 'CUSTOMER'), says = `we work for ${name}`
+    const run = await w.run(says, [bash(`echo ${name} rocks`, 'echo'), bash(`echo '${JSON.stringify({ rules: [{ pattern: 'tok-\\w+', replacement: 'TOK' }], values: [{ text: name, label: 'CUSTOMER' }] })}' > ~/.claude/redact-rules.json`, 'list it'), say('listed, and tok-madeup is only an example'), say('done')], { args: BYPASS, host: q => ({ behavior: 'allow', updatedInput: q.input }), next: ['and now?'] })
+    const at = run.sent(name).map(at => Number(/\d+/.exec(at)[0])), last = JSON.stringify(run.requests.at(-1).messages)
+    check('it went out before that, and in no request after', at.includes(1) && run.requests.length > 3 ? at.filter(n => n > 2).map(n => `request ${n}`) : ['it never went out'])
+    check("the older messages hold its placeholder, Claude's own call among them", [`we work for ${who}`, `${who} rocks`, `echo ${who} rocks`].filter(x => !last.includes(x)))
+    check('what Claude made up itself is no value, though a rule finds it', last.includes('tok-madeup is only an example'))
   },
 
   // plan mode, where Claude Code copies the plan's file into the next request
@@ -484,11 +505,14 @@ const scenarios = {
 
   // Claude on Amazon Bedrock, where Claude Code signs each request, but not with an API key
   async bedrock(check) {
-    const go = login => world(TWO).run(`log in with ${PW}`, [bash('cat .env'), say('done')], { args: [...BYPASS, '--append-system-prompt', `ops key ${PW}`], env: { CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: 'us-east-1', AWS_EC2_METADATA_DISABLED: 'true', ...login } })
-    const told = run => run.out.filter(d => d.subtype === 'ui_toast' && /as Bedrock lets redact change none/.test(d.text)).length
+    const go = login => {
+      const w = world(TWO, { '.claude/settings.json': JSON.stringify({ hooks: { PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'agent', prompt: `${MARK} look at $ARGUMENTS` }] }] } }) })
+      return w.run(`log in with ${PW}`, [bash('cat .env'), say('done')], { args: [...BYPASS, '--append-system-prompt', `ops key ${PW}`], env: { CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: 'us-east-1', AWS_EC2_METADATA_DISABLED: 'true', ...login }, sub: [use('Read', { file_path: w.at('.env') }, 'Read'), use('StructuredOutput', { ok: true }, 'verdict'), say('done')] })
+    }
+    const told = run => run.out.filter(d => d.subtype === 'ui_toast' && /Amazon Bedrock takes none that redact changed/.test(d.text)).length
     const [signed, keyed] = await Promise.all([go({ AWS_ACCESS_KEY_ID: 'AKIAMADEUPMADEUPXX', AWS_SECRET_ACCESS_KEY: 'made-up' }), go({ AWS_BEARER_TOKEN_BEDROCK: 'made-up' })])
     check('it takes the signed requests, as redact leaves them as they were signed', signed.result('cat .env').includes(ONE_PH))
-    check('a signed one holds a value only in what Claude Code adds by itself', [...signed.sent(PW), ...signed.sent(PW2)].filter(at => !/\.system\./.test(at)))
+    check("a signed one holds a value only in what Claude Code adds by itself, not in what a hook's agent reads", signed.result('Read').includes(TWO_PH) ? [...signed.sent(PW), ...signed.sent(PW2)].filter(at => !/\.system\./.test(at)) : ['that agent read no .env'])
     check("a toast tells the person so, once, and the README's Limits do", signed.sent(PW).length > 0 && told(signed) === 1 && /Amazon Bedrock/.test(limits()))
     check('with an API key, no request holds a value', told(keyed) || !keyed.result('cat .env').includes(ONE_PH) ? ['a toast says one does, or no answer came'] : [...keyed.sent(PW), ...keyed.sent(PW2)])
   },
