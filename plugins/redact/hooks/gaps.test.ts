@@ -112,7 +112,7 @@ for (const [name, line, value] of [
   ['followed by ;', `A_KEY='${PW}';`, PW], ['followed by # with no space', `A_KEY="${PW}"#note`, PW], ['with a comment that has quotes', `A_KEY="${PW}" # it's "x"`, PW],
   ['that holds an escaped quote', `A_KEY="${PW}\\"x"`, `${PW}"x`], ['in single quotes that holds an escaped one', `A_KEY='${PW}\\'x'`, `${PW}'x`], ['that ends in a backslash', `A_KEY="${PW}\\"`, `${PW}\\`], ['in single quotes that ends in a backslash', `A_KEY='${PW}\\'`, `${PW}\\`],
   ["in a shell's $'…'", `export A_KEY=$'${PW}'`, PW], ["that holds quotes of its own", `A_KEY="{"a": "${PW}"}"`, `{"a": "${PW}"}`], ["after a colon, as dotenv takes it", `A_KEY: ${PW}`, PW], ['that holds an escaped backslash', `A_KEY="${PW}\\\\x"`, `${PW}\\x`], ['that holds a \\n', `A_KEY="${PW}\\nx"`, `${PW}\\nx`],
-] as const) test(`a quoted env value ${name} is read`, () => { expect(envValues(line)).toEqual([{ key: 'A_KEY', value }]) })
+] as const) test(`a quoted env value ${name} is read`, () => { expect(envValues(line)).toContainEqual({ key: 'A_KEY', value }) })
 
 // Another session's vault in the store, printed in every way a tool prints a file: whether redact refuses the call or masks
 // what comes back.

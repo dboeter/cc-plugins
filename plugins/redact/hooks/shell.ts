@@ -9,12 +9,14 @@ import { SPARES, VARS, setSpare, setVar } from './vars'
 // single quotes, `ansi` in $'…', `raw` in a heredoc with a quoted delimiter, `rem` in a comment. `slash`: a backslash
 // right before it keeps bash from expanding it. `lone`: a `$` right before it, or before that backslash, which bash would
 // pair with the placeholder's own. `tick`: inside backticks, where a backslash means something else. `nest`: within another
-// expansion, `word` where a plain value reads as itself (`${x:-…}`, arithmetic), `part` where it may not (a pattern).
+// expansion, `word` where a plain value reads as itself (`${x:-…}`), `part` where it may not (a pattern), and `sum` in
+// arithmetic, an array's index too, and in a `$(…)` in one: bash works a text out there once it has it, so an `a[$(…)]` in a
+// value runs, from a variable as well.
 // `docs`: the heredocs around it, the innermost first; `sub`: one within `$(…)`; `joins`: one of whose lines bash joins those
 // that end in a backslash, before it looks for the delimiter. It does in one within another, whatever its own quotes.
 type How = 'sh' | 'dq' | 'doc' | 'sq' | 'ansi' | 'raw' | 'rem'
 type Doc = { word: [from: number, to: number]; from: number; to: number; end: string; tabs: boolean; quoted: boolean; joins: boolean; sub: boolean }
-type Spot = { at: number; to: number; esc: boolean; how: How; slash: boolean; lone: boolean; tick: boolean; nest: '' | 'word' | 'part'; docs: Doc[] }
+type Spot = { at: number; to: number; esc: boolean; how: How; slash: boolean; lone: boolean; tick: boolean; nest: '' | 'word' | 'part' | 'sum'; docs: Doc[] }
 
 // a line that ends in a backslash of its own, not in an escaped one: bash joins it with the next
 const JOINED = /(?<!\\)(?:\\\\)*\\$/
@@ -22,6 +24,8 @@ const JOINED = /(?<!\\)(?:\\\\)*\\$/
 const KEYWORD = /(?:case|in|esac)(?=[ \t\n;&|()<>]|$)/y
 // `x:-` and its kin at the start of a ${ }: what follows is a word, not a pattern or an index
 const WORD_OP = /\w+(?:\[[\w@*]+\])?:?[-=+?]/y
+// `x[` and `x:` there: an index, or where a part of the text starts, and both are arithmetic
+const SUM_OP = /[#!]?\w+(?:\[(?![\w@*]+\]:?[-=+?])|:(?![-=+?]))/y
 // $'…' of plain characters and escapes
 const ANSI = /\$'(?:[^'"`\\{}$]|\\[^'"`{}$\n])*'/y
 // The last opening bracket of arithmetic, `[[`, an array (`x[0]=1`, `x=(1)`) or an extended glob (`+(a|b)`). There bash
@@ -37,8 +41,8 @@ const ending = (line: string, d: Doc): '' | 'end' | 'cut' => {
 
 // How bash reads the placeholders of a command, live and escaped ones, in order. Undefined where it can't tell: this is no
 // bash parser, and a backslash within backticks, single quotes within ${ } around more than plain characters, a quote or
-// heredoc left open, and operators within an array are past it. So is ODD in a command that holds an escaped one, whose
-// text has to stay text.
+// heredoc left open, a placeholder in the old `$[ ]`, and operators within an array are past it. So is ODD in a command that
+// holds an escaped one, whose text has to stay text.
 const CANNOT = new Error('the command is past what redact reads')
 const unsure = (): never => { throw CANNOT }
 const spots = (cmd: string): Spot[] | undefined => {
@@ -73,6 +77,15 @@ const spots = (cmd: string): Spot[] | undefined => {
     // joined with the next line, it could open anything
     if (c === '\\' && cmd[i + 2] === '\n' && !/[ \t\n]/.test(cmd[i + 3] ?? '\n')) unsure()
     if (c === '(') return cmd[i + 2] === '(' ? math(i + 1, end) : code(i + 2, end, ')')
+    // the old arithmetic: a number or a plain variable at most
+    if (c === '[') {
+      let j = i + 2
+      for (let deep = 1; deep; j++) {
+        if (j >= end || /['"`\\\n]/.test(cmd[j]!) || (cmd[j] === '$' && !/\w/.test(cmd[j + 1]!))) unsure()
+        deep += cmd[j] === '[' ? 1 : cmd[j] === ']' ? -1 : 0
+      }
+      return j - 1
+    }
     // commands in bash 5.3
     if (c === '{' && /[ \t\n|]/.test(cmd[i + 2] ?? '')) unsure()
     if (c === '{') return braces(i + 2, end, how)
@@ -82,7 +95,7 @@ const spots = (cmd: string): Spot[] | undefined => {
   // where it ends in the same place either way.
   const braces = (i: number, end: number, how: How): number => {
     const was = nest
-    nest = was !== 'part' && at(WORD_OP, i) ? 'word' : 'part'
+    nest = was === 'sum' || at(SUM_OP, i) ? 'sum' : was !== 'part' && at(WORD_OP, i) ? 'word' : 'part'
     for (; i < end; i++) {
       const c = cmd[i]!
       if (c === '}') { nest = was; return i }
@@ -101,7 +114,7 @@ const spots = (cmd: string): Spot[] | undefined => {
   }
   // `((…))` from its first bracket on: arithmetic where the brackets pair up like that, with no comment or heredoc in it and
   // what stands in it read as in double quotes. Else it is commands in brackets, though bash may still take it for
-  // arithmetic, so no placeholder can be in those.
+  // arithmetic, as a value can have the brackets that end it, so no placeholder can be in those.
   const math = (i: number, end: number): number => {
     if (isText) unsure()
     let to = -1
@@ -114,11 +127,11 @@ const spots = (cmd: string): Spot[] | undefined => {
     }
     if (to < 0) {
       const had = out.length, last = code(i + 1, end, ')')
-      if (cmd[last - 1] === ')' && out.length > had) unsure()
+      if (out.length > had) unsure()
       return last
     }
     const was = nest
-    nest = was || 'word'
+    nest = 'sum'
     plain(i, to, 'dq')
     nest = was
     return to
@@ -159,7 +172,7 @@ const spots = (cmd: string): Spot[] | undefined => {
           const c = cmd[j]
           if (c === '\\') j = slash(j, 'doc')
           else if (c === '`') j = ticks(j, from)
-          else if (c === '$') { if (cmd[j + 1] === '[') unsure(); j = dollar(j, from, 'doc') }
+          else if (c === '$') j = dollar(j, from, 'doc')
         }
         around = was
         for (const s of out) if (s.at >= i) s.docs.push(d)
@@ -171,8 +184,8 @@ const spots = (cmd: string): Spot[] | undefined => {
   }
   // Commands, up to `close` or the end. `isList`: an array's words, among which an operator is an error bash reads on past.
   const code = (start: number, end: number, close?: ')', isList = false): number => {
-    const was = nest, wasSub = sub
-    nest = ''
+    const was = nest, wasSub = sub, base = was === 'sum' ? was : ''
+    nest = base
     sub = !!close && (sub || /[$<>]/.test(cmd[start - 2] ?? ''))
     // where the last escaped character stands: an escaped blank or `;` ends no word
     let lit = -1
@@ -181,13 +194,23 @@ const spots = (cmd: string): Spot[] | undefined => {
     // whether bash looks for a keyword at i: a command starts there
     const isFirst = (i: number) => /(?:^|[;&|(){\n]|(?:^|[\s;&|(){}])(?:then|do|else|elif|if|while|until|!|time))$/.test(cmd.slice(start, i).replace(/(?:[ \t]|\\\n)+$/, ''))
     let docs: Doc[] = []
+    // How many brackets are open in the index of an array, in `a[…]=x`, `a=([…]=x)` or a word like it. Bash reads all of it as one
+    // and works it out as arithmetic, in which a `$(…)` runs whatever quotes are around it: no placeholder can be in those.
+    let deep = 0, index = 0
+    const isIndex = (i: number) => isList ? fresh(i) : /(?:^|[ \t\n;&|(){}])[A-Za-z_]\w*$/.test(cmd.slice(Math.max(start, i - 200), i))
     // the `case`s open here: what each waits for, its `in`, the `)` of a pattern or the `;;` or `esac` after a list, from `at` on
     const cases: { waits: 'in' | ')' | ';;'; at: number }[] = []
     let i = start
     for (; i < end; i++) {
       const c = cmd[i]!, open = cases.at(-1)
       if (isText && at(ODD, i)) unsure()
-      if (c === '\\' && cmd[i + 1] === '\n') {
+      if (c === '[' && (deep || isIndex(i))) { if (!deep++) index = out.length; nest = 'sum' }
+      else if (c === ']' && deep) {
+        if (--deep) continue
+        nest = base
+        if (out.slice(index).some(s => s.nest && (s.how !== 'sh' || s.slash))) unsure()
+      } else if (deep && (c === '\n' || (c === '#' && fresh(i)))) unsure()
+      else if (c === '\\' && cmd[i + 1] === '\n') {
         // bash drops both and joins the lines: past a blank that changes nothing, else both sides must be plain
         const isNew = fresh(i), after = cmd[i + 2] ?? '\n', word = /[a-z]*$/.exec(cmd.slice(Math.max(start, i - 4), i))![0] + /^[a-z]*/.exec(cmd.slice(i + 2, i + 6))![0]
         if (isNew ? cmd[i - 1] === '(' && after === '(' : !/[ \t\n]/.test(after) && (!/[\w./:@%+=,"'}-]/.test(cmd[i - 1]!) || !/[\w./:@%+=,"'$-]/.test(after) || /^(?:case|in|esac)$/.test(word))) unsure()
@@ -212,7 +235,7 @@ const spots = (cmd: string): Spot[] | undefined => {
         i = cmd[i + 1] === '(' ? math(i, end) : code(i + 1, end, ')', cmd[i - 1] === '=')
       } else if (c === ')') {
         if (open?.waits === ')') { open.waits = ';;'; continue }
-        if (!close || docs.length || open) unsure()
+        if (!close || docs.length || open || deep) unsure()
         nest = was; sub = wasSub
         return i
       } else if (c === ';' && open?.waits === ';;' && /[;&]/.test(cmd[i + 1] ?? '')) {
@@ -244,7 +267,7 @@ const spots = (cmd: string): Spot[] | undefined => {
         docs = []
       }
     }
-    if (close || docs.length || cases.length) unsure()
+    if (close || docs.length || cases.length || deep) unsure()
     nest = was; sub = wasSub
     return i
   }
@@ -256,6 +279,11 @@ const spots = (cmd: string): Spot[] | undefined => {
 const LIVE = /[$`"\\]/
 // a value bash reads as itself wherever it stands
 const INERT = /^[\w./:@%+-][\w./:@%+=-]*$/
+// Bash works out numbers that `[[` compares, a `let`, an integer variable and the name behind `-v` as arithmetic too, whatever
+// quotes are around them, but there only a value with a command in an index, as `a[$(b)]`, runs. SUM has the places that `sum` is for.
+const NUMBER = /\s-(?:eq|ne|[gl][te])\s|(?:\[|\b(?:test|printf))\s+-v\s|\blet\s|\b(?:declare|typeset|local)\s+(?:-\w+\s+)*-\w*i/
+const SUM = /\(\(|\$\[|\w\[|\]\+?=|\$\{\w+:(?![-=+?])/
+const runsIn = (cmd: string, v: string, ...places: RegExp[]) => /\[[^]*[$`]/.test(v) && places.some(re => re.test(cmd))
 // the variable whose name bash would read on into a word typed right after it, as `$x` in `a$x`
 const nameBefore = (s: string) => /(?<![\\$])(?:\\\\)*(?:\$\$)*\$([A-Za-z_]\w*)$/.exec(s)?.[1]
 // a text with each line that ends in a backslash joined with the next
@@ -316,7 +344,7 @@ export const withVars = (cmd: string, held: (p: string) => string | undefined, n
   }
   return all && render(cmd, all, (s, p) => {
     const v = held(p), n = name(p)
-    if (v === undefined || n === undefined) return undefined
+    if (v === undefined || n === undefined || (s.nest === 'sum' && !INERT.test(v)) || runsIn(cmd, v, NUMBER)) return undefined
     const ref = `\${${n}:?${labelOf(p)}}`
     // bare, bash splits a value at its blanks and matches it against file names
     if (s.how === 'sh') return { text: /[\s*?[\]\\]|[@+!]\(/.test(v) ? `"${ref}"` : ref }
@@ -334,13 +362,13 @@ export const filledIn = (cmd: string, held: (p: string) => string | undefined): 
   return all && render(cmd, all, (s, p, before) => {
     const v = held(p)
     // a tab at a line's start would be lost to `<<-`
-    if (v === undefined || s.docs.some(d => d.tabs && v.includes('\t'))) return undefined
+    if (v === undefined || (s.nest === 'sum' && !INERT.test(v)) || runsIn(cmd, v, NUMBER) || s.docs.some(d => d.tabs && v.includes('\t'))) return undefined
     if (s.how === 'raw') return { text: v }
     if (s.how === 'sq') return { text: v.replaceAll("'", "'\\''") }
     if (s.how === 'ansi') return { text: v.replace(/[\\']/g, '\\$&') }
     const near = before.slice(-500), name = nameBefore(near)
     if (name !== nameBefore(joined(near))) return undefined
-    if (s.nest) return s.nest === 'word' && INERT.test(v) && !name && !near.endsWith('~') ? { text: v } : undefined
+    if (s.nest) return s.nest !== 'part' && INERT.test(v) && !name && !near.endsWith('~') ? { text: v } : undefined
     if (s.how === 'doc') {
       const text = v.replace(/[$`\\]/g, '\\$&')
       return name ? { text: `{${name}}${text}`, from: before.length - name.length } : { text }
@@ -412,9 +440,9 @@ export async function lend($: EngineInterface, vars: Vars, vault: { n: number; p
   for (const name of short) {
     const n = parseInt(name, 10), now = vars.out.get(`${n}`), value = plain.get(name)
     if (n > vault.n && !now) continue // a name of the command's own: no value had this number
-    // no value to give (another spelling, one forgotten or left behind by a fork), or another under the number: a /clear
-    // while a call of the session before still runs
-    if (value === undefined || n > VARS || (now && now.value !== value) || !await take($, vars, name, value, lent)) unset.push(`$REDACT_${name}`)
+    // no value to give (another spelling, one forgotten or left behind by a fork), one that may run, or another under the
+    // number: a /clear while a call of the session before still runs
+    if (value === undefined || n > VARS || runsIn(cmd, value, NUMBER, SUM) || (now && now.value !== value) || !await take($, vars, name, value, lent)) unset.push(`$REDACT_${name}`)
   }
   if (unset.length) return { lent, deny: `redact can't set ${unset.join(', ')} for this command, so it would run with nothing there, or with another value. Write the placeholder in full, exactly as it appears in the conversation: then the command gets its value.` }
   if (!live.length) {
@@ -457,7 +485,7 @@ export async function lend($: EngineInterface, vars: Vars, vault: { n: number; p
   }
   return canType ? { lent, command: typed!, isTyped: true } : { lent, deny: cmd.includes(ESC) ? UNSURE_TEXT : UNSURE }
 }
-const UNSURE = `redact can't tell how the shell reads the placeholder in this command, so the real value could run as code or show in a permission request. Put the placeholder in double quotes, and leave out what redact can't read: a backslash within backticks, single quotes within \${ }, or a quote or heredoc that isn't closed.`
+const UNSURE = `redact can't tell how the shell reads the placeholder in this command, so the real value could run as code or show in a permission request. Put the placeholder in double quotes, outside arithmetic and the index of an array, and leave out what redact can't read: commands in \`((\`, a backslash within backticks, single quotes within \${ }, or a quote or heredoc that isn't closed.`
 const UNSURE_TEXT = `redact can't tell how the shell reads the escaped placeholder in this command, so it could print a real value instead of the text. Put the escaped placeholder in single quotes or a heredoc with a quoted delimiter, without \`[[ ]]\`, arithmetic, an array, an extended glob, a backslash within backticks or a quote that isn't closed in the command, or write the text to a file with the Write tool.`
 
 // The names whose variable could not be unset are returned, for the person to be told.

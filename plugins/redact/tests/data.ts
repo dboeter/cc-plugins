@@ -13,6 +13,8 @@ const PHRASE = 'my long secret 9x'
 const TOKEN = 'tk_live.7Gd-Rs4Np8Wc1'
 
 const WORD = 'correct' + 'horsebattery'
+// short ones that hold what a text also writes around a value: an escape, and a _ at the edge
+const SHORT = 'Rf6%41Ty3', EDGE = 'Ab3xyz9_'
 
 export const ENV = `DB_PASSWORD=${PW}
 DATABASE_URL=${DB_URL}
@@ -24,6 +26,8 @@ PERCENT_PASSWORD='${PERCENT}'
 PHRASE_PASSWORD='${PHRASE}'
 API_TOKEN=${TOKEN}
 ADMIN_PASSWORD=${WORD}
+SHORT_PASSWORD=${SHORT}
+EDGE_PASSWORD=${EDGE}
 `
 
 // `raw` must not reach Claude. Where it still does, `gap` names what describes that: a Roadbook ticket or a file here.
@@ -63,6 +67,11 @@ export const SHAPES: Shape[] = [
   { name: 'that is a word, after %3D', raw: WORD, text: `GET /login?next=x%26password%3D${WORD}%26y%3D1` },
   { name: 'that is a word, in italics', raw: WORD, text: `The password is _${WORD}_, **_not ${WORD}_** and \\_${WORD}\\_` },
   { name: 'that is a word, in italics in JSON', raw: WORD, text: JSON.stringify({ md: `It is now\n_${WORD}_\n` }) },
+  { name: 'that is short with a %41 of its own, after \\n in JSON', raw: SHORT, text: JSON.stringify({ log: `logging in with\n${SHORT}\nok` }) },
+  { name: 'that is short with a %41 of its own, in italics', raw: SHORT, text: `The password is _${SHORT}_` },
+  { name: 'that is short with a %41 of its own, encoded once more', raw: '2541Ty3', text: `GET /login?next=x%3D${encodeURIComponent(SHORT)}` },
+  { name: 'that is short and ends in _, after \\n in JSON', raw: EDGE, text: JSON.stringify({ log: `logging in with\n${EDGE}\nok` }) },
+  { name: 'that is short and ends in _, in italics', raw: EDGE, text: `The password is _${EDGE}_, not **${EDGE}**` },
   { name: 'as the password of its URL alone', raw: URL_PW, text: `FATAL: password authentication failed, tried "${URL_PW}"` },
   { name: 'in the URL without its query', raw: URL_PW, text: `connecting to ${DB_URL.split('?')[0]}` },
   // app:PW in base64

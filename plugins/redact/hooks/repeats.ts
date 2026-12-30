@@ -127,16 +127,30 @@ const sample = (ways: Piece[][], times: number, nth: number): string => {
 const BEFORE = ['the quick brown fox jumps over the lazy dog again and again and then some more words follow on this line', 'a'.repeat(60), 'a1'.repeat(600), '12 345 6789 '.repeat(8), 'a.b-c_d/e:f '.repeat(12), 'x '.repeat(60), 'foo_bar-baz qux '.repeat(12)]
 const groups = (ways: Piece[][]): Piece[] => ways.flat().flatMap(p => [...p.ways && p.max > 1 ? [p] : [], ...groups(p.ways ?? p.look ?? [])])
 // Whether the pattern does not find a match of its own any more once other text stands before it. One that needs what stands
-// before it, as `^KEY=`, does not find it behind a short text either, and tells nothing.
+// before it, as `^KEY=`, does not find it behind a short text either, and tells nothing. An engine without such a limit finds it
+// in the end, but `(?:\w+\s?){1,3}=` takes minutes behind a thousand letters. So that text grows step by step, and a pattern that
+// takes this long on one of them is one that an engine with a limit gives up on. No more than half a second for all of it.
+const SLOW_MS = 20, MOST_MS = 500
 const loses = (src: string, ways: Piece[][], isCaseless: boolean): boolean => {
   const re = new RegExp(src, isCaseless ? 'gdi' : 'gd'), repeated = groups(ways)
   if (!repeated.length) return false
   const ends = (text: string, end: number) => { re.lastIndex = 0; for (let m, left = 50; left-- && (m = re.exec(text));) { if (m.index + m[0].length >= end) return true; if (!m[0]) re.lastIndex++ } return false }
   const own = repeated.slice(0, 6).flatMap(p => [0, 1, 2].flatMap(nth => [2, 4].map(times => { const one = sample(p.ways!, times, nth); return one ? one.repeat(Math.ceil(160 / one.length)) : '' }))).filter(Boolean)
+  // twice, as anything can take long once
+  const isLost = (text: string) => [0, 1].every(() => { const at = Date.now(); return !ends(text, text.length) || Date.now() - at > SLOW_MS })
+  const began = Date.now()
+  let isFirst = true
   for (const times of [1, 3]) for (let nth = 0; nth < 4; nth++) {
     const text = sample(ways, times, nth)
     if (!text || !ends(text, text.length)) continue
-    for (const gap of ['! ', '\n']) if (ends(`x${gap}${text}`, 1 + gap.length + text.length)) for (const before of [...BEFORE, ...own]) if (!ends(before + gap + text, before.length + gap.length + text.length)) return true
+    for (const gap of ['! ', '\n']) if (ends(`x${gap}${text}`, 1 + gap.length + text.length)) for (const before of [...BEFORE, ...own]) {
+      for (let size = isFirst ? 8 : before.length; ; size = Math.ceil(size * 1.25)) {
+        if (isLost(before.slice(-size) + gap + text)) return true
+        if (Date.now() - began > MOST_MS) return false
+        if (size >= before.length) break
+      }
+    }
+    isFirst = false
   }
   return false
 }

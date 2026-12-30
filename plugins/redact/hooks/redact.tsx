@@ -4,7 +4,7 @@ import { COMPOSE, ENV_FILE, TEMPLATE, composeEnvFiles, envValues, isEnvSecret, p
 import { THEIRS, finder, holdsEntry, spellings, withhold, type Finder, type Judge } from './others'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, STAMPED, baseOf, holdsPh, labelOf, numberOf, stampOf, token } from './placeholder'
 import { canMiss } from './repeats'
-import { deep, isSigned, outgoing } from './request'
+import { bodyOf, deep, leaving } from './request'
 import { ALNUM, EXAMPLES, standsOut, strong, type Rule } from './rules'
 import { giveBack, lend, type Vars } from './shell'
 
@@ -277,7 +277,9 @@ const knownOf = (h: Held) => {
   // anywhere, which no shorter whole word can then split
   const pattern = (of: (f: Form) => string | undefined) => {
     const any = (forms: Form[]) => forms.sort((a, b) => b.text.length - a.text.length).map(of).filter(x => x !== undefined).join('|')
-    const alone = (forms: Form[]) => { const all = any(forms); return all ? [`(?<!\\w)(?:${all})(?!\\w)`] : [] }
+    // what looks for more than one character at every place takes ten times as long, and hardly any vault needs it
+    const isMarked = words.some(f => OWN_MARK.test(f.text)), [left, right] = isMarked ? EDGES : ['(?<!\\w)', '(?!\\w)']
+    const alone = (forms: Form[]) => { const all = any(forms); return all ? [`${left}(?:${all})${right}`] : [] }
     // tens of thousands of values are more than the engine takes in one pattern
     try { const re = new RegExp([any(spans), ...alone(apart), any(anywhere), ...alone(words)].filter(Boolean).join('|') || '(?!)', 'g'); re.test(''); return re } catch { throw new Error(TOO_MANY) }
   }
@@ -433,6 +435,10 @@ export const mask = (text: string, h: Held, patterns: readonly Pattern[], isKept
 // `%3Dhunter2`), and a `_` on each side of words in italics.
 const SLASHES = /\\+(?=[_\-.:@%+()\/])/g
 const ESCAPE = '(?<!\\\\)\\\\+(?:[bfnrt]|u[\\dA-Fa-f]{4})|%(?:25){0,3}[\\dA-Fa-f]{2}'
+// A short value with such a mark of its own (`a%41b`, `ab_`) is no longer itself in a text without them, so it is found as it stands:
+// what ends in one, or in a `_` that opens italics, is then the edge of a word too, and so is a `_` that closes them.
+const OWN_MARK = /%[\dA-Fa-f]{2}|\\|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/
+const EDGES = [`(?:(?<!\\w)|(?<=${ESCAPE}|(?:^|[^A-Za-z0-9_\\\\]|${ESCAPE})(?:\\\\*_)+))`, '(?![A-Za-z0-9]|(?:\\\\*_)+[A-Za-z0-9])']
 const MARKS = `(${ESCAPE})(?=\\\\*\\w)|(?=[\\\\_])(?:(?<![A-Za-z0-9_\\\\])|(?<=${ESCAPE}))(?:\\\\*_)+|(?<![_\\\\])(?:\\\\*_)+(?!\\\\*_|[A-Za-z0-9])`
 // Whether a text has some, and what they are. The backslashes alone first, as a value can start with a `_` of its own.
 const WRITTEN: [RegExp, RegExp][] = [[new RegExp(SLASHES, ''), SLASHES], [new RegExp(MARKS), new RegExp(`${MARKS}|${SLASHES.source}`, 'g')]]
@@ -1370,7 +1376,7 @@ const seed = async ($: EngineInterface, k: Kept, h: Held, dir: string, seen: See
     .filter(n => !TEMPLATE.test(n.replace(/^.*[\\/]/, '')))
   // read at once, as each can take a while, and put in in order
   const reads = names.map(name => reread($, k, seen, /^(?:[\\/]|[A-Za-z]:)/.test(name) ? name : `${base}/${name}`, envValues))
-  for (const [i, { got, changed }] of (await Promise.all(reads)).entries()) if (changed) for (const x of got) if (put(h, x, prefix + names[i], k.envSkip)) added++
+  for (const [i, { got, changed }] of (await Promise.all(reads)).entries()) if (changed) added += putAll(h, got.map(x => ({ ...x, file: prefix + names[i] })), k.envSkip).size
   return added
 }
 // a folder as the pane names its env files, from the one the session started in, whatever folder it works in by now
@@ -1388,6 +1394,8 @@ const put = (h: Held, { key, value, isLiteral }: EnvValue, file: string, skip: r
   }
   return isNew
 }
+// All of these, and the file of each key that had a new one: a key can have several values, each as another program reads it.
+const putAll = (h: Held, all: readonly (EnvValue & { file: string })[], skip: readonly string[]) => new Map(all.filter(x => put(h, x, x.file, skip)).map(x => [`${x.file} ${x.key}`, x.file]))
 // Where a call or a row comes from, as far as a file goes: the texts that can name one, the shell command, the env file whose
 // text it is as a whole, whether it ran something that can read files by itself (`isRun`), a text it wrote to a file, which can
 // be a script that names one (`code`), and whether it is a tool's call, whose output waits for what redact reads (`isCall`).
@@ -1510,14 +1518,17 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
       for (const p of whole || !by ? [] : by.maybe) if (!whole && (openAt(p) >= 0 || !p.includes('/') || !await isHere(p))) { whole = p; isSure = false }
       // what the command saved in a file it names counts as printed, and that file spares no line
       const saved = isSaved && since !== undefined ? await writtenSince($, paths, bases, since) : new Map<string, string>()
-      const found = [printed, ...saved.values()].flatMap((t, i) => printedValues(t, whole, textsIn, isSure).map(x => i ? { ...x, line: undefined } : x)), others = found.some(x => x.line) ? await textsOf($, paths, bases, saved) : []
-      for (const { file, line, isHead, ...x } of found) {
+      const found = [printed, ...saved.values()].flatMap((t, i) => printedValues(t, whole, textsIn, isSure).map(x => i ? { ...x, line: undefined } : x)), others = found.some(x => x.line) ? await textsOf($, paths, bases, saved) : [], own: typeof found = []
+      for (const x of found) {
         // Where the line can be from another file, one that a named file has is, and any other counts by the shape of its value
         // alone: `STATE_KEY=prod/terraform.tfstate` is no secret for its key. What stands behind the heading of a file that is
         // here was read there.
-        if (line && (others.some(t => t.includes(line)) || (isHead ? await isHere(file) || !isEnvSecret('X', x.value, x.isLiteral) : !isSure && !isEnvSecret('X', x.value, x.isLiteral)))) continue
-        if (put(h, x, file, k.envSkip)) { added++; files.add(file) }
+        if (x.line && (others.some(t => t.includes(x.line!)) || (x.isHead ? await isHere(x.file) || !isEnvSecret('X', x.value, x.isLiteral) : !isSure && !isEnvSecret('X', x.value, x.isLiteral)))) continue
+        own.push(x)
       }
+      const fresh = putAll(h, own, k.envSkip)
+      added += fresh.size
+      for (const file of fresh.values()) files.add(file)
     }
     await keep($, k, h)
     badge($, k, h)
@@ -2015,23 +2026,16 @@ export const register: Register = (on, options) => {
   // Each request to a model, masked whole as it leaves: it holds more than the other hooks get to see (request.ts). One with
   // nothing to mask leaves as it was written. One that can't be looked at is not sent, and Claude Code says why.
   on('http.fetch', async ($, e, next) => {
-    const written = e.init?.body
-    let body: any
-    try { body = next.origin.plugin === 'engine' && typeof written === 'string' ? JSON.parse(written) : undefined } catch {}
-    if (!Array.isArray(body?.messages) && !(body && typeof body === 'object' && /\/v1\/messages\//.test(e.url))) return next(e)
+    const body = next.origin.plugin === 'engine' ? bodyOf(e.url, e.init?.body) : undefined
+    if (!body) return next(e)
     const { h, patterns, done } = await masker($, kept, fromSettings)
-    // once more where that found a value, as a text before it can hold it too
-    let safe = body
-    for (let n = -1; n !== h.byValue.size;) { n = h.byValue.size; safe = outgoing(body, ...looks(kept, h, patterns)) }
-    if (safe === body) return next(e)
+    const safe = leaving(e.url, e.init?.headers, body, () => looks(kept, h, patterns), () => h.byValue.size)
+    if (!safe) return next(e)
     await done()
-    if (isSigned(e.init?.headers)) {
-      // of a large file, before a Read answers: refused, it makes Claude Code estimate the number itself
-      if (/\/count_tokens(?:\?|$)/.test(e.url)) return { deny: 'redact does not send a masked value to have its tokens counted' }
-      warnSigned($, kept)
-      return next(e)
-    }
-    return next({ ...e, init: { ...e.init, body: JSON.stringify(safe) } })
+    if (safe.deny) return { deny: safe.deny }
+    if (safe.body) return next({ ...e, init: { ...e.init, body: safe.body } })
+    warnSigned($, kept)
+    return next(e)
   }).catch(async ($, _e, next) => ({ deny: next.called ? String(next.error.message ?? 'the request failed') : `${await failure($, kept, fromSettings, 'a request to the model', next.error)}, so it was not sent.` }))
 
   // Every row a conversation keeps, a subagent's too: what the transcript stores and the next

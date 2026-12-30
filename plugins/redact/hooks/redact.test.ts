@@ -1,5 +1,5 @@
 import { test, expect, mock } from 'claude-code/testing'
-import { isPlain, looksThrough, parent, pathsIn, printedBy, printedValues, removes } from './calls'
+import { isPlain, looksThrough, parent, pathsIn, printedBy, printedValues, removes, savesOutput } from './calls'
 import { composeEnvFiles, envValues, isEnvSecret, partsOf } from './env'
 import { COMPACT_NOTE, PLACEHOLDER_GUIDE, SUBAGENT_NOTE, fresh, inRule, mask, migrate, restore } from './redact'
 import { EXAMPLES } from './rules'
@@ -146,6 +146,26 @@ test('a value in italics is masked, as WebFetch writes a page and a person types
   const own = fresh()
   mask('_secret', own, [pat('_secret', 'X')])
   expect(mask('_secret and a secret', own, [])).toBe(`${x} and a secret`)
+})
+
+// `%41`, `\n` or a `_` at its edge is part of a value as well as a mark that a text writes around one
+test('a short value that holds a mark of its own is masked wherever a value without one is, and comes back as it was', () => {
+  const enc = encodeURIComponent, ways: ((v: string) => string)[] = [
+    v => v, v => `the ${v} here`, v => `x\\t${v}`, v => `a\\n${v}`, v => JSON.stringify({ log: `a\n${v}\nb` }), v => JSON.stringify(JSON.stringify({ log: `a\n${v}\nb` })), v => `GET /x?next=a%26pw%3D${enc(enc(v))}`, v => `GET /x?pw=${enc(v)}&b=1`, v => `GET /x?next=a%3D${enc(v)}`,
+    v => `_${v}_`, v => `**${v}**`, v => `_the ${v} is_`, v => v.replace(/[_*]/g, '\\$&'), v => `_${v.replace(/[_*]/g, '\\$&')}_`, v => v.replace(/[-_.]/g, '\\$&'), v => `\\u0041${v}`, v => `"${v}"`, v => `$'a\\t${v}'`,
+  ]
+  for (const v of ['Rf6%41Ty3', 'Ab3xyz9_', '_Ab3xyz9', 'Rf6\\nTy3', 'Rf6_Ty3', 'Rf6_-Ty3', '%41Rf6Ty', 'Rf6Ty%41', 'a__b3-xY', 'Rf\\_6Ty3', 'Kq2-Lm7x', 'hunter2x', 'p%2Fx9-Y', '__Ab3x9_', 'x9%5f_Qz', 'Rf6\\u0041T3', "it\\'s-4x9"]) for (const [i, way] of ways.entries()) {
+    const h = fresh('s1'), text = way(v)
+    mask(`KEY=${v}|`, h, [pat('(?<=KEY=)[^|]+', 'K')])
+    const out = mask(text, h, [])
+    expect([v, i, out.includes('REDACT_'), restore(out, h)]).toEqual([v, i, true, text])
+  }
+  // and stays part of a longer word
+  for (const [v, texts] of [['Rf6%41Ty3', ['xRf6%41Ty3', 'Rf6%41Ty3x', 'a_Rf6%41Ty3']], ['Ab3xyz9_', ['Ab3xyz9_x', 'xAb3xyz9_', 'my_Ab3xyz9_']], ['_Ab3xyz9', ['x_Ab3xyz9', '_Ab3xyz9_id']]] as const) for (const text of texts) {
+    const h = fresh('s1')
+    mask(`KEY=${v}|`, h, [pat('(?<=KEY=)[^|]+', 'K')])
+    expect([v, mask(text, h, [])]).toEqual([v, text])
+  }
 })
 
 test('a rule that needs a word of its own finds a new value right behind an escape and in italics, and no two lines of JSON are one to it', () => {
@@ -861,6 +881,34 @@ test('a password with shell characters is quoted for where it stands, or stays o
   expect(filledIn(`case $1 in a) b "${p}";; esac; c $((1 << 2)) '${p}'`, () => "it's $x")).toBe(`case $1 in a) b "it's \\$x";; esac; c $((1 << 2)) 'it'\\''s $x'`)
   // in backticks a backslash means something else, so a value that needs one is not typed in
   expect(forms('a `b "' + p + '"`', 'x`y')).toEqual(['a `b "' + p + '"`', undefined])
+})
+
+// Bash works out what stands in arithmetic, in an array's index and where `[[`, `let` or `declare -i` want a number once it has the
+// value, and an index in that, `a[$(b)]`, runs its command then, whatever quotes are around it and from a variable too.
+test('a value that is no plain word stays out of arithmetic and the index of an array, and one with an index in it out of every number', () => {
+  const p = ph('PW'), CODE = 'x[$(touch PWNED)]', forms = (cmd: string, v: string) => [withVars(cmd, () => v, () => 'REDACT_1'), filledIn(cmd, () => v)]
+  const plain = [`a $((${p}))`, `a "$((1 + ${p}))"`, `((x = ${p}))`, `for ((i=0; i<${p}; i++)); do b; done`, `a[${p}]=1`, `a[x+${p}]+=1`, `a[$(b ${p})]=1`, `a=([${p}]=1)`, `a "\${b[${p}]}"`, `a "\${b[$(c ${p})]}"`, `a "\${x:${p}}"`, `a "\${x:0:${p}}"`]
+  for (const cmd of plain) {
+    expect([cmd, ...forms(cmd, 'W0rd')]).toEqual([cmd, cmd, cmd.replace(p, 'W0rd')])
+    for (const v of [CODE, 'x$(touch PWNED)9a', '1)) ; touch PWNED; ((1', "it's $x"]) expect([cmd, v, ...forms(cmd, v)]).toEqual([cmd, v, undefined, undefined])
+  }
+  // where redact can't tell what bash makes of it: quoted in an index, in the old `$[ ]`, or in commands that look like arithmetic
+  for (const cmd of [`a["${p}"]=1`, `a['${p}']=1`, `a[$'${p}']=1`, `a[\\${p}]=1`, `a[$(b "${p}")]=1`, `a=(["${p}"]=1)`, `a[x\n]=${p}`, `a $[${p}]`, `a "$[1+${p}]"`, `a $[ $(b) ] "${p}"`, `a "$(( $(b "${p}") ))"`, `$((cat <<E\n${p}\nE\n) | cat)`, `((a ${p}) | cat)`]) expect([cmd, ...forms(cmd, 'W0rd')]).toEqual([cmd, undefined, undefined])
+  // beside them any value is as before
+  for (const cmd of [`h["Authorization"]="Bearer ${p}"`, `a[$i]="${p}"`, `a[\${#a[@]}]="${p}"`, `a[$((i+1))]="${p}"`, `a+=("${p}")`, `declare -A m=(["k y"]="${p}")`, `ls foo[0-9]* && b "${p}"`, `a $[1+2] "${p}"`, `a $[x[1]] "${p}"`, `( (a "${p}") | cat)`, `a $((1 << 2)) "${p}"`]) expect([cmd, ...forms(cmd, CODE)]).toEqual([cmd, cmd, cmd.replace(`${p}"`, `"'${CODE}'""`)])
+  // a number that is compared, `let`, an integer variable, and what `-v` names
+  for (const cmd of [`[[ "${p}" -eq 1 ]]`, `[[ 1 -lt ${p} ]]`, `let "n=${p}"`, `declare -i n="${p}"`, `f() { local -r -i n; n="${p}"; }`, `[ -v "${p}" ]`, `printf -v "${p}" x`]) {
+    expect([cmd, ...forms(cmd, CODE)]).toEqual([cmd, undefined, undefined])
+    for (const v of ['W0rd', 'x$(y)9a']) expect([cmd, v, ...forms(cmd, v).map(x => x !== undefined)]).toEqual([cmd, v, true, true])
+  }
+  for (const cmd of [`[[ "${p}" == a* ]]`, `[ "${p}" != x ]`, `printf '%s' "${p}"`, `curl -v -H "${p}"`, `declare -r n="${p}"`, `echo outlet "${p}"`]) expect([cmd, ...forms(cmd, CODE).map(x => x !== undefined)]).toEqual([cmd, true, true])
+})
+test('a placeholder shortened to a plain variable gets no value that would run where the command has a number or an index', async ($, on) => {
+  world(on, { 'vault:s1': { at: 39 * DAY, n: 2, ph: { [ph('API_KEY')]: 'x[$(touch PWNED)]', [ph('PIN', 2)]: 'W0rd-9x' } } })
+  const { ran } = shell(on, ALLOW), say = async (command: string) => String((await $.tool.call({ tool: 'Bash', command } as any) as any).deny ?? 'ran')
+  for (const command of ['a $((REDACT_1 + $REDACT_1))', 'a[$REDACT_1]=1', 'a=([${REDACT_1}]=1)', 'a "${x:$REDACT_1}"', 'a $[$REDACT_1]', '[[ $REDACT_1 -gt 1 ]]', 'let n=$REDACT_1']) expect([command, await say(command)]).toEqual([command, expect.stringContaining("can't set $REDACT_1")])
+  expect(ran).toEqual([])
+  for (const command of ['a "$REDACT_1"', '[ -n "$REDACT_1" ] && a', 'a $((1 + $REDACT_2))', 'a[$REDACT_2]=1']) expect([command, await say(command)]).toEqual([command, 'ran'])
 })
 
 test('a placeholder shortened to a plain variable has it set, whatever the permission rules say; one whose value is gone is refused, a number never given left alone', async ($, on) => {
@@ -2101,14 +2149,37 @@ test('a short value with a line break shows its size alone, none of its characte
 
 test('envValues reads KEY=value lines: export, quotes and comments', () => {
   expect(envValues([
-    '# a comment', '', 'export A=one', 'B="two # kept"', "C='three'", 'D=four # gone', 'E=a#b', 'F=', 'G="open',
+    '# a comment', '', 'export A=one', 'B="two # kept"', "C='three'", 'D=four # gone', 'E=a#b', 'F=', 'G="open', 'on the next line"',
   ].join('\n'))).toEqual([
     { key: 'A', value: 'one' }, { key: 'B', value: 'two # kept' }, { key: 'C', value: 'three' },
-    { key: 'D', value: 'four' }, { key: 'E', value: 'a#b' },
+    // to node's dotenv a comment starts at any #
+    { key: 'D', value: 'four' }, { key: 'E', value: 'a#b' }, { key: 'E', value: 'a' },
   ])
   // more than one on a line
-  expect(envValues(`export A="one"; export B='two' C=three four # five`)).toEqual([{ key: 'A', value: 'one' }, { key: 'B', value: 'two' }, { key: 'C', value: 'three four' }])
-  expect(envValues('A="one" and more')).toEqual([])
+  expect(envValues(`export A="one"; export B='two' C=three four # five`)).toEqual([{ key: 'A', value: 'one' }, { key: 'B', value: 'two' }, { key: 'C', value: 'three four' }, { key: 'C', value: 'three' }])
+})
+
+test('each program reads a line of an env file in its own way, and redact knows what any of them takes from it', () => {
+  const read = (l: string) => envValues(l).map(x => `${x.key}=${x.value}`)
+  for (const [line, ...values] of [
+    // text behind the closing quote: all of it to dotenv, what is in the quotes to node, and one word to a shell
+    ['K="Sup3r"S3cret!', '"Sup3r"S3cret!', 'Sup3r', 'Sup3rS3cret!'], ["K='abc'def123", "'abc'def123", 'abc', 'abcdef123'], ['K="one" and more', '"one" and more', 'one'], ['export K="a b"\'c\'$\'\\x21\'\\ d', '"a b"\'c\'$\'\\x21\'\\ d', 'a b', 'a bc! d'],
+    // what only a shell undoes, or takes into a word
+    ['K=pa\\$\\$w0rd', 'pa$$w0rd'], ["K=it\\'s'n o'", "it\\'s'n o'", "it'sn o"], ['K=#hunter2', '#hunter2'], ['K="a"#b', 'a', 'a#b'], ["K='a\\'b'", "a'b"], ["K='a\\'\"b\"", '\'a\\\'"b"', 'a\\b'],
+    // node's dotenv has a comment start at any #
+    ['K=ab#cd # e', 'ab#cd', 'ab'], ['K="a"b#c', '"a"b#c', '"a"b', 'a', 'ab#c'], ['K="a"b"#c"', 'a"b"#c', 'a"b', 'a', 'ab#c'],
+    // a default, and a quote that was forgotten or cut off
+    ['K=${K:-hunter2}', 'hunter2'], ['export K="${K:=a b}"', 'a b'], ['K="hunter2', 'hunter2'], ["K='hunter2 # x", 'hunter2 # x', 'hunter2'],
+    // in a URL a `&` ends nothing, though a shell would say so
+    ['K=https://h.example/?a=1&b=2', 'https://h.example/?a=1&b=2'], ['K=(a|b)', '(a|b)'],
+  ] as [string, ...string[]][]) expect([line, new Set(read(line))]).toEqual([line, new Set(values.map(v => `K=${v}`))])
+  // the next key of a line is found behind any of these
+  for (const first of ['"$PWD/bin":$PATH', "'a'b", '"a b"c', '#x', 'a\\;b', '$(cat "x y")', '"$(cat "x y")"', "$'it\\'s'", '`cat x`'])
+    for (const by of ['; export ', ' && export ', ';', ' ']) for (const v of ['hunter2', '"hunter2"', '"hunt"er2']) expect([first, by, v, read(`export A=${first}${by}K=${v}`).includes('K=hunter2')]).toEqual([first, by, v, true])
+  // a `#` in the quotes of one starts no comment for that before it
+  for (const [first, second, v] of [['1', "' #hunter2'", ' #hunter2'], ["1; B='x #y'", 'hunter2', 'hunter2'], ['x\\\\', "$'a #'hunter2", 'a #hunter2'], ['"y"', '"# "hunter2 # K=no', '# hunter2'], ["'z' ' #'", '" #hunter2"', ' #hunter2']]) for (const by of ['; ', ' && export ', ' ']) expect([first, by, read(`export A=${first}${by}K=${second}`).filter(x => x.startsWith('K='))]).toEqual([first, by, expect.arrayContaining([`K=${v}`])])
+  // not one in a comment, and nothing of a value that goes on on the next line
+  expect([read('A="$PWD/bin":$PATH # K=hunter2'), read("A=it's # K=hunter2"), read("export A=1; echo ' #' # K=hunter2"), read('K="a\nb"'), read('K="-----BEGIN ' + 'PRIV' + 'ATE KEY-----')].map(x => x.filter(y => y.startsWith('K=')))).toEqual([[], [], [], [], []])
 })
 
 test('each key on a line of an env file has its own value, as a shell reads the line, and the first the rest of it too, as dotenv does', () => {
@@ -2129,14 +2200,17 @@ test('a value that starts with $ or a backtick is one where it can be no referen
   const secret = (l: string) => envValues(l).some(x => isEnvSecret(x.key, x.value, x.isLiteral)), S = '$uperS3' + 'cret99', T = '`abc123' + 'def456`'
   // in single quotes always; else a name has no digit but at its end, or is in capitals
   for (const l of [`DB_PASSWORD='${S}'`, `DB_PASSWORD=${S}`, `DB_PASSWORD="${S}"`, "DB_PASSWORD='$ecretly'", "DB_PASSWORD='$OTHER_NAME'", "DB_PASSWORD='$(not run) 9'", `API_TOKEN='${T}'`, `API_TOKEN="'${T}'"`, "DB_PASSWORD='${OTHER_9}'"]) expect([l, secret(l)]).toEqual([l, true])
+  // one that neither ends as a command nor has a word behind the first, and one behind a backslash
+  for (const l of [`DB_PASSWORD=${T.slice(0, -1)}`, `DB_PASSWORD="${T.slice(0, -1)}"`, `DB_PASSWORD=$(${T.slice(1, -1)}`, 'DB_PASSWORD="\\$(not run) 9"', 'DB_PASSWORD=\\$OTHER_9NAME']) expect([l, secret(l)]).toEqual([l, true])
   // dotenv's third quote
   expect(envValues(`API_TOKEN=${T}`)).toEqual([{ key: 'API_TOKEN', value: T.slice(1, -1) }])
-  for (const l of ['DB_PASSWORD=${OTHER_PASSWORD}', 'DB_PASSWORD="${otherPassword}"', 'DB_PASSWORD=$OTHER_PASSWORD_2', 'DB_PASSWORD=$other_password', 'DB_PASSWORD="$otherPassword2"', 'DB_PASSWORD=$(op read op://vault/db/password)', 'DB_PASSWORD=`op read op://vault/db/password`', 'DB_PASSWORD=`get-password`']) expect([l, secret(l)]).toEqual([l, false])
+  for (const l of ['DB_PASSWORD=${OTHER_PASSWORD}', 'DB_PASSWORD="${otherPassword}"', 'DB_PASSWORD=$OTHER_PASSWORD_2', 'DB_PASSWORD=$other_password', 'DB_PASSWORD="$otherPassword2"', 'DB_PASSWORD=$(op read op://vault/db/password)', 'DB_PASSWORD=`op read op://vault/db/password`', 'DB_PASSWORD=`get-password`', 'DB_PASSWORD=$(op read \\', 'DB_PASSWORD="$(cat <<EOF', 'DB_PASSWORD=`op read \\', 'DB_PASSWORD=$(op read "a # b")', 'DB_PASSWORD=${OTHER_PASSWORD:-$(op read x)}']) expect([l, secret(l)]).toEqual([l, false])
 })
 
 test('a crafted line of an env file takes no time to speak of', () => {
   for (const line of [`A="x"${' '.repeat(300_000)}y`, `A="${'x" '.repeat(100_000)}`, `A="${'\\"'.repeat(150_000)}`, `${'A="x\\" '.repeat(50_000)}`, `A=${' #'.repeat(150_000)}`, `A${' '.repeat(300_000)}`, `export${' '.repeat(300_000)}`,
-    `A=${' #'.repeat(150_000)}\u2028`, `A=\`${'1'.repeat(300_000)}`, 'A=1;'.repeat(75_000), 'A=1 '.repeat(75_000), `A=1;${' '.repeat(300_000)}B`, `x${' '.repeat(300_000)}y`, `A=1${'&&'.repeat(150_000)}`, 'a '.repeat(150_000), 'export '.repeat(40_000)]) {
+    `A=${' #'.repeat(150_000)}\u2028`, `A=\`${'1'.repeat(300_000)}`, 'A=1;'.repeat(75_000), 'A=1 '.repeat(75_000), `A=1;${' '.repeat(300_000)}B`, `x${' '.repeat(300_000)}y`, `A=1${'&&'.repeat(150_000)}`, 'a '.repeat(150_000), 'export '.repeat(40_000),
+    `${'A="$( '.repeat(40_000)}`, `A=${'$('.repeat(100_000)}`, `A="${'${'.repeat(100_000)}`, `${`A='a'b"c" `.repeat(30_000)}`, `${'A="a"b '.repeat(40_000)}`, `A=${"$'\\'".repeat(60_000)}`, `${'A=`'.repeat(60_000)}`, `A="${'\\'.repeat(200_000)}"b"`, `A="x"y${' #'.repeat(100_000)}`]) {
     const t = Date.now()
     envValues(line)
     expect([line.slice(0, 12), Date.now() - t < 1500]).toEqual([line.slice(0, 12), true])
@@ -2164,6 +2238,16 @@ test('a session starts with the secret-shaped values of the env files where it s
   await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
   expect((store.get('vault:s1') as any).ph).toEqual(vault.ph)
   expect(toasts.length).toBe(1)
+})
+
+test('a key whose value each program reads in its own way counts as one', async ($, on) => {
+  const { store, files } = world(on, {}, { '/p/.env': `A_TOKEN="${ACME}"x9 # it's\nB_TOKEN=${GH}#1; C=2\nPORT=3000` })
+  listed(on, files)
+  const toasts = toasted(on)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
+  expect(toasts).toEqual(['redact: masked 2 values from .env files (/redact)'])
+  expect(Object.values((store.get('vault:s1') as any).ph)).toEqual(expect.arrayContaining([ACME, `${ACME}x9`, `"${ACME}"x9`, GH, `${GH}#1`]))
 })
 
 // a tool result or hook row as the engine appends it, and the text kept of it
@@ -2350,13 +2434,23 @@ test('a quote in "$(…)", or in a heredoc there, ends no text around it', () =>
     [`echo "$(cat <<E - "a\nb"\nit's\nE\ncat "x/.env")"`, 'x/.env'],
     // bash takes this for the heredoc's end as well
     [`x="$(cat <<'EOF'\na 5" b\nEOF)"; cat "x/.env"`, 'x/.env'], [`x=$(cat <<EOF\nit's\nEOF)\ncat 'x/.env'`, 'x/.env'],
+    // a here-string and a shift are no heredoc, and nor is a `case` that is only a word
+    ['echo "$(while read -r k; do a; done <<< "$HOME"\ncat "x/.env")"', 'x/.env'], ['echo "$(b <<< E\ncat "x/.env")"\nE', 'x/.env'], ['echo "$(a $((1 << 4))\ncat "x/.env")"\n4', 'x/.env'], ['echo "$(a $[1<<2]\ncat "x/.env")"', 'x/.env'], ['a $((1<<E)); b "$(((1<<E))\ncat "x/.env")"\nE', 'x/.env'], ['echo "$(echo case; (cat "x/.env"); case a in a) b;; esac)"', 'x/.env'], ['echo "$(case a in a) echo case;; esac; cat "x/.env")"', 'x/.env'], ['echo "$(case a in (*) b $((1 << 4)) case <(c) case; esac; cat "x/.env")"', 'x/.env'], ['echo "$(case a in (*) case b in b) c;; esac;; d) e() case f in f) g;; esac; esac; cat "x/.env")"', 'x/.env'],
+    // quotes within another expansion, which hide a `}` or a `"` but no command; and commands in braces, as in bash 5.3
+    [`echo "\${x//'"'/_}" "\${y%)*}$(cat "x/.env")"`, 'x/.env'], [`echo "\${x:-"it's $(a)"}$(cat 'x/.env')"`, 'x/.env'], [`echo "\${x:-"}"'$(cat 'x/.env')'}"`, 'x/.env'], [`echo "\${x:-it is '$( (a); echo "\${x:-'$(b # it's\ncat 'x/.env')'}")'}"`, 'x/.env'], [`echo "\${x:-it is '$(cat 'x/.env')'}"`, 'x/.env'], ['echo "${x:-"$(cat "x/.env")"}"', 'x/.env'], ['echo "a ${ { b\n}; cat "x/.env"; }"', 'x/.env'], ['echo ${ cat x/.env; }', 'x/.env'],
+    // $'…' and $"…" anywhere in a word
+    [`x=$'it\\'s'; cat 'x/.env'`, 'x/.env'], [`cat a$'b\\'c' $"x/.env"`, 'x/.env'], [`cat x/$'\\x2eenv'`, 'x/.env'],
+    // in a heredoc that the shell expands, a `#` is no comment and a quote is none, whatever its delimiter and with no end too
+    ['cat <<EOF\nIssue #12: $(cat "x/.env")\nEOF', 'x/.env'], ["cat <<EOF\n# it's `cat 'x/.env'`\nEOF", 'x/.env'], ['cat <<!\n# ${x:-"$(cat x/.env)"}\n!\n', 'x/.env'], ['a "$(cat <<EOF\n# $(cat "x/.env")\nEOF\n)"', 'x/.env'], ["cat <<EOF\nit's # $(cat x/.env)", 'x/.env'],
     // one that something in it leaves open is read as far as it goes
     ['echo "$(cat x/.env # it\'s)"', 'x/.env'], ['echo "$(cat " ; cat x/.env', 'x/.env'],
   ] as const) expect([command, paths(command).includes(path)]).toEqual([command, true])
+  // where the shell leaves it as it is, that is text; what stands behind a heredoc is read in any case
+  expect(paths("cat <<'EOF'\n# $(cat x/.env)\nEOF\ncat y/.env")).toEqual(['cat', 'y/.env'])
   // the second command is one of its own
   expect(paths(`git commit -m "$(cat <<'EOF'\nfix: a 5" screen isn't wide (yet\nEOF\n)" && cat "x/.env"`).filter(p => p.includes('&&'))).toEqual([])
 })
-for (const text of ['"$(" '.repeat(60_000), '"$('.repeat(60_000), '"`a'.repeat(80_000), '"$(cat <<A\n'.repeat(20_000), 'print("cost: $(" + x + ")")\n'.repeat(10_000), '"$(case '.repeat(20_000) + 'esac', '"$(case x in a) '.repeat(20_000), "$'\\'".repeat(60_000)]) test(`the commands in a long text are found in no time: ${JSON.stringify(text.slice(0, 16))}`, () => {
+for (const text of ['"$(" '.repeat(60_000), '"$('.repeat(60_000), '"`a'.repeat(80_000), '"$(cat <<A\n'.repeat(20_000), 'print("cost: $(" + x + ")")\n'.repeat(10_000), '"$(case '.repeat(20_000) + 'esac', '"$(case x in a) '.repeat(20_000), "$'\\'".repeat(60_000), '"${x:-'.repeat(50_000), '"${ { '.repeat(50_000), `"\${x:-'$("`.repeat(40_000), 'cat <<A '.repeat(20_000) + '\nA\n'.repeat(20_000), 'cat <<E\n' + '$('.repeat(60_000) + '\nE', '((1<<2 '.repeat(40_000)]) test(`the commands in a long text are found in no time: ${JSON.stringify(text.slice(0, 16))}`, () => {
   const t = Date.now()
   pathsIn(text, new Map())
   expect(Date.now() - t).toBeLessThan(3000)
@@ -2399,10 +2493,15 @@ for (const [command, key] of [['cat config/*', 'PROD_SECRET'], ['rg -INo "SECRET
     expect(await run({ tool: 'Bash', command }, v[key])).toMatch(new RegExp(`^\\$\\{REDACT_\\d+:\\?${key}\\}$`))
   })
 
-test('what a search or a glob saves to a file has its values in the vault before that file is read', async ($, on) => {
-  const { run } = await monorepo($, on)
-  await run({ tool: 'Bash', command: 'grep -rhoP "SECRET=\\K.*" apps > out.txt' }, '')
-  expect(await run({ tool: 'Bash', command: 'cat out.txt' }, GH)).toBe(WEB)
+for (const to of ['> out.txt', '1>out.txt', '1>>out.txt', '&>out.txt', '&>> out.txt', '>&out.txt', '>|out.txt', '2>/dev/null >out.txt', '| tee out.txt >/dev/null'])
+  test(`what a search saves to a file has its values in the vault before that file is read: ${to}`, async ($, on) => {
+    // a word, as redact looks for the file of what has the look of a secret in any case
+    const word = 'correct' + 'horsebattery', { run } = await monorepo($, on, { '/p/apps/web/.env': `WEB_PASSWORD=${word}` })
+    await run({ tool: 'Bash', command: `grep -rhoP "PASSWORD=\\K.*" apps ${to}` }, '')
+    expect(await run({ tool: 'Bash', command: 'cat out.txt' }, word)).toBe(ph('WEB_PASSWORD', 2))
+  })
+test('errors, and what goes to another output or nowhere, are saved to no file', () => {
+  for (const command of ['cat x 2>err', 'cat x 2>>err', 'cat x 2>&1', 'cat x >&2', 'cat x 1>&2', 'exec >&-', 'cat x >/dev/null', 'cat x &> /dev/null', 'a() { x=>y; }', "awk '$1>5' x", 'node -e "a->b"']) expect([command, savesOutput(command)]).toEqual([command, false])
 })
 
 test('a search through many folders looks in each', async ($, on) => {
@@ -2687,6 +2786,11 @@ test('the lines a call prints of an env file are masked where the file itself is
     const x = v()
     expect([command, one(await run({ tool: 'Bash', command }, print(x)))]).toEqual([command, print(T)])
   }
+  // in a loop, a group, a function of its own or another shell it is still that file alone, so that a word counts
+  for (const [i, command] of ['for d in a b; do git show HEAD~1:$d/.env; done', '{ git show HEAD~1:a/.env; }', 'if true; then git show HEAD~1:a/.env; fi', 'f() { git show "$1:a/.env"; }; f HEAD~1', 'case a in a) git show HEAD~1:a/.env;; esac', 'bash -c "git show HEAD~1:a/.env"', "sudo sh -ec 'cat /srv/x/.env'", 'eval git show HEAD~1:a/.env', 'git show HEAD~1:a/.env | while read -r l; do echo "$l"; done', 'echo ${ git show HEAD~1:a/.env; }', 'git show HEAD~1:a/.env | cat -', 'echo "$(git show HEAD~1:a/.env | paste -sd, -)"'].entries()) {
+    const word = `staple${'abcdefghijklmnop'[i]}horse` + 'battery'
+    expect([command, one(await run({ tool: 'Bash', command }, `LOOP_PASSWORD=${word}`))]).toEqual([command, `LOOP_PASSWORD=${ph('LOOP_PASSWORD')}`])
+  }
   // on one line all of it can be the first one's value, as a dotenv reader has it
   for (const [command, print] of [['echo it was $(git show HEAD~3:services/api/.env)', x => `it was A=1 NEW_TOKEN=${x}`], ['git show HEAD~3:services/api/.env | paste -sd,', x => `A=1,NEW_TOKEN=${x},B=2`]] as [string, (x: string) => string][]) { const x = v(); expect([command, (await run({ tool: 'Bash', command }, print(x))).includes(x)]).toEqual([command, false]) }
   // a password that is a word counts where all that is printed is of that file
@@ -2697,6 +2801,33 @@ test('the lines a call prints of an env file are masked where the file itself is
   // a private key kept on one line, whose \\n is no end of the line
   const pem = ['-----BEGIN ' + 'PRIV' + 'ATE KEY-----', 'MIIEv' + 'QIBADANBgkqhkiG9w0BAQEFAASCBKcw', '-----END ' + 'PRIV' + 'ATE KEY-----'].join('\\n')
   expect(one(await run({ tool: 'Bash', command: 'git show HEAD~1:services/api/.env' }, `SIGNING_KEY="${pem}"`))).toBe(`SIGNING_KEY="${ph('SIGNING_KEY')}"`)
+})
+
+test('a value in the lines of a file that is gone is known by itself, whatever stands around it', () => {
+  const strings = (v: unknown): string[] => typeof v === 'string' ? [v] : v && typeof v === 'object' ? Object.values(v).flatMap(strings) : []
+  const known = (printed: string, isSure: boolean) => printedValues(printed, 'x/.env', strings, isSure).filter(x => isEnvSecret(x.key, x.value, x.isLiteral)).map(x => x.value)
+  const values = ['Hunter2' + 'xyz9', 'p@ss!' + 'W0rd#9x', 'aB3/b+' + 'c9Xyz==', 'x9;Kq2' + '&Lm7|Zz', 'it(9)K' + 'q2[Lm]7', `postgres://u:${'Hq7Rt2' + 'Wn'}@h:5432/db?x=1`], A = 'APP=portal', B = 'LOG=info', D = 'DB_' + 'PASSWORD='
+  const ways: ((l: string) => string)[] = [
+    l => `${A}\n${l}\n${B}`, l => `--- a/x/.env\n+++ b/x/.env\n@@ -5,4 +5,4 @@ ${l}\n A=1`, l => [A, l, B].join(','), l => [A, l, B].join(', '), l => [A, l, B].join('|'), l => [l, B].join(','), l => [l, B].join(';'), l => `It was ${l}, and now it is gone.`, l => `The old one is ${l}.`, l => `(${l})`, l => `[${l}]`, l => `{${l}}`,
+    l => `the line \`${l}\` is gone`, l => `<code>${l}</code>`, l => `&quot;${l}&quot;`, l => `| 2 | ${l} | old |`, l => `ok ${JSON.stringify({ out: `${A}\n${l}\n${B}` })}`, l => [A, l].map(x => JSON.stringify(x)).join('\n'), l => `b'${A}\\n${l}\\n'`, l => `['${A}', '${l}']`, l => `docker run -e ${l} app`, l => `--${l}`, l => `x/${l}`,
+  ]
+  for (const isSure of [true, false]) for (const [i, way] of ways.entries()) for (const v of values) for (const q of ['', '"', "'"]) {
+    const printed = way(D + q + v + q)
+    // a shell takes one of these without quotes for more than a value, and python would write a `'` otherwise
+    if ((!q && /[;&|()#]/.test(v)) || (q === "'" && /^(?:b'|\[')/.test(printed))) continue
+    expect([i, printed, known(printed, isSure).includes(v)]).toEqual([i, printed, true])
+  }
+  // one that is cut off, as git does behind an `@@`, is known as far as it was printed
+  for (const [printed, v] of [[`+++ b/x/.env\n@@ -5,4 +5,4 @@ ${D}"${values[0]}`, values[0]], [`${A}\n${D}'${values[2]}`, values[2]]] as [string, string][]) expect([printed, [...new Set(known(printed, true))]]).toEqual([printed, [v]])
+  // but not the first line of a private key, whose lines a rule finds together
+  expect(known('SIGNING_KEY="-----BEGIN ' + 'PRIV' + 'ATE KEY-----\nabc', true)).toEqual([])
+})
+test('the lines of a long output are read in no time', () => {
+  for (const line of ['A="$( ', "A='a'b\"c\" ", 'A="a"b ', 'A=`', 'A=\\"x ', 'A=1,', '"A=1", ']) {
+    const t = Date.now()
+    printedValues(`x ${line.repeat(Math.floor(19_000 / line.length))}\n`.repeat(50), 'x/.env', () => [], true)
+    expect([line, Date.now() - t < 4000]).toEqual([line, true])
+  }
 })
 
 // Files that name an env file and are none, and a prompt that does. Every value in them has the look of a secret.

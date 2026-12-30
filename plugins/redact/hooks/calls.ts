@@ -1,4 +1,5 @@
 import { ENV_FILE, TEMPLATE, envValues, type EnvValue } from './env'
+import { commandsIn } from './words'
 
 // What a call can have read, told from its text alone: the files and folders a shell command names or looks through, the env
 // files a text names, the lines of one that were printed, and how near it came to redact's store. redact.tsx asks the file
@@ -22,103 +23,8 @@ export const openAt = (path: string) => path.search(/[*?[{$`]/)
 // the folder a path is in, as far as it says
 export const folderOf = (path: string) => { const at = openAt(path); return parent(at < 0 ? path : path.slice(0, at)) }
 
-// ---- The words of a shell command
+// ---- The paths a shell command can get to
 
-// an escaped character or joined lines, a quoted text, blanks, what ends a command, redirects, or plain characters
-const PIECE = /\\[\s\S]|\$'(?:[^'\\]|\\[\s\S])*'|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|[ \t\r]+|[\n;&|()`]|[<>]+|[^\s\\'"\n;&|()`<>]+|[\s\S]/y
-const HEREDOC = /<<(?!<)-?[ \t]*(?:\\?([\w.-]+)|'([^'\n]+)'|"([^"\n]+)")/y
-// the end of a heredoc's body that starts at `from`, and of what ends it: its name, on a line of its own or before a `)`
-const docEnd = (text: string, from: number, name: string) => {
-  const stop = new RegExp(`^\\t*${name.replace(/[^\w ]/g, '\\$&')}(?:$|(?=\\)))`, 'gm')
-  stop.lastIndex = from
-  return { end: stop.exec(text)?.index ?? text.length, to: stop.lastIndex || text.length }
-}
-// A text in double quotes, from the first one on: where it ends, and the commands in it. A `$(…)` has quotes, heredocs and
-// comments of its own, and a `case` in it a `)` that closes nothing; in backticks some characters have a backslash more.
-// Undefined where something in it is left open. `esac`: where the last one stands.
-const SPAN = /`((?:[^`\\]|\\[\s\S])*)`|\$'(?:[^'\\]|\\[\s\S])*'|'[^']*'/y
-// what has a meaning in either
-const MARK = /[\\"'`$()<\n#]|\b(?:case|esac)\b/g
-const unslashed = (s: string) => s.replace(/\\(?:(["\\$`])|\n)/g, '$1')
-const quotedAt = (text: string, start: number, esac: number): { to: number; inner: string[] } | undefined => {
-  const open = ['"'], inner: string[] = [], docs: string[] = []
-  let from = 0
-  for (let i = start + 1; ;) {
-    MARK.lastIndex = i
-    const c = MARK.exec(text)?.[0]
-    if (!c) return undefined
-    i = MARK.lastIndex
-    const at = i - c.length, isText = open.at(-1) === '"'
-    HEREDOC.lastIndex = SPAN.lastIndex = at
-    const doc = c === '<' && !isText ? HEREDOC.exec(text) : null
-    if (doc) { docs.push((doc[1] ?? doc[2] ?? doc[3])!); i = HEREDOC.lastIndex }
-    else if (c === '\\') i++
-    else if (c === '`' || (!isText && (c === "'" || text.startsWith("$'", at)))) {
-      const m = SPAN.exec(text)
-      if (!m) return undefined
-      if (open.length === 1) inner.push(unslashed(m[1]!))
-      i = SPAN.lastIndex
-    } else if (c === '"' && !isText) open.push(c)
-    else if (c === (isText ? '"' : ')')) {
-      if (open.at(-1) === 'case') continue
-      open.pop()
-      if (!open.length) return { to: i, inner }
-      if (open.length === 1) inner.push(text.slice(from, at))
-    } else if (isText ? text.startsWith('$(', at) : c === '(') {
-      if (isText) i++
-      if (open.length === 1) from = i
-      open.push('(')
-    } else if (isText) continue
-    else if (c === '\n') for (const name of docs.splice(0)) i = docEnd(text, i, name).to
-    else if (/[#ce]/.test(c[0]!) && /[\s;&|()]/.test(text[at - 1]!)) {
-      if (c === '#') { i = text.indexOf('\n', i); if (i < 0) return undefined }
-      else if (c === 'case' && at < esac) open.push(c)
-      else if (c === 'esac' && open.at(-1) === 'case') open.pop()
-    }
-  }
-}
-// The simple commands of a command, each as its words, their quotes and backslashes undone. One in a substitution is one too,
-// and so is each line of a heredoc, which another shell may run. A comment is none.
-export const commandsIn = (text: string, depth = 0): string[][] => {
-  const all: string[][] = [], docs: string[] = [], esac = text.lastIndexOf('esac')
-  // in a text that is no command, many quotes can have something left open, and each is looked at to the end
-  let words: string[] = [], word: string | undefined, tries = 5
-  const endWord = () => { if (word !== undefined) words.push(word); word = undefined }
-  const end = () => { endWord(); if (words.length) all.push(words); words = [] }
-  for (let i = 0; i < text.length;) {
-    if (text[i] === '#' && word === undefined) { const nl = text.indexOf('\n', i); i = nl < 0 ? text.length : nl; continue }
-    const quoted = text[i] === '"' && tries > 0 ? quotedAt(text, i, esac) : undefined
-    if (text[i] === '"' && !quoted) tries--
-    if (quoted) {
-      word = (word ?? '') + unslashed(text.slice(i + 1, quoted.to - 1))
-      if (depth < 3) for (const x of quoted.inner) all.push(...commandsIn(x, depth + 1))
-      i = quoted.to
-      continue
-    }
-    HEREDOC.lastIndex = PIECE.lastIndex = i
-    const doc = text[i] === '<' ? HEREDOC.exec(text) : null
-    if (doc) { endWord(); docs.push((doc[1] ?? doc[2] ?? doc[3])!); i = HEREDOC.lastIndex; continue }
-    const p = PIECE.exec(text)![0], c = p[0]!
-    i = PIECE.lastIndex
-    if (c === '\n' && docs.length) {
-      // each body up to the line that ends it, read on its own, as a quote in it may be an apostrophe
-      end()
-      for (const name of docs.splice(0)) {
-        const { end: stop, to } = docEnd(text, i, name)
-        if (depth < 3) all.push(...commandsIn(text.slice(i, stop), depth + 1))
-        i = to
-      }
-    } else if (p === '\\\n') continue
-    else if (/[ \t\r<>]/.test(c)) endWord()
-    else if (/[\n;&|()`]/.test(c)) end()
-    else {
-      word = (word ?? '') + (c === '\\' ? p.slice(1) : c === "'" ? p.slice(1, -1) : p.startsWith("$'") ? p.slice(2, -1).replace(/\\(['"\\])/g, '$1') : c === '"' ? unslashed(p.slice(1, -1)) : p)
-      if (c === '"' && depth < 3) for (const m of p.matchAll(/\$\(((?:[^()]|\([^()]*\))*)\)|`([^`]*)`/g)) all.push(...commandsIn(m[1] ?? m[2]!, depth + 1))
-    }
-  }
-  end()
-  return all
-}
 // What the variables of a command hold: one can hold several, as in a loop.
 export type Values = ReadonlyMap<string, readonly string[]>
 const MANY = 50
@@ -203,8 +109,8 @@ export const looksThrough = (command: string, paths?: readonly string[]): 'walks
 }
 // Whether a command may take a file away, or put another in its place, before it ends.
 export const removes = (command: string) => /(?:^|[\s;&|(`])(?:(?:rm|mv|unlink|shred|trash)\s|git\s+(?:\S+\s+){0,6}?(?:checkout|switch|stash|clean|reset|restore|rm|mv)\b)/.test(command)
-// Whether a command writes what it finds to a file rather than print it.
-export const savesOutput = (command: string) => /(?<![\d&>=-])>{1,2}(?![&>]|\s*\/dev\/null)|\btee\s/.test(command)
+// Whether a command writes what it finds to a file rather than print it: not its errors (`2>`), nor to another output (`>&2`).
+export const savesOutput = (command: string) => /(?<![>=-]|\$\d|(?:^|[\s;&|(])2)>{1,2}(?!>|&[\d-]|\s*\/dev\/null)|\btee\s/.test(command)
 // whether a glob for one name fits a name
 export const fitsGlob = (glob: string, name: string) =>
   (name[0] !== '.' || glob[0] === '.') && (glob.split('*').length > 6 || new RegExp(`^${glob.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\[[^\]]*\]?/g, '.').replace(/\*+/g, '.*').replace(/\?/g, '.')}$`).test(name))
@@ -258,8 +164,8 @@ const runs = (words: readonly string[]) => {
   // `isFed`: its files come from `xargs`
   return { word: words[i] ?? '', name: nameOf(words[i] ?? ''), args: words.slice(i + 1), isRoot: words.slice(0, i).some(w => /^(?:sudo|doas)$/.test(w)), isFed: words.slice(0, i).includes('xargs') }
 }
-// Commands that print nothing of a file they are given, and those that print it.
-const SILENT = /^(?:test|\[|\[\[|ls|ll|la|stat|echo|printf|touch|rm|rmdir|cp|mv|mkdir|chmod|chown|ln|install|which|type|export|set|unset|source|\.|cd|pushd|popd|wc|du|df|file|basename|dirname|realpath|readlink|sleep|read|trap|alias|declare|local|for|case|function|return|exit|true|false|:|code|vim?|nano|open|direnv|sha\d+sum|md5sum|shasum|cmp|find|fd|fdfind|scp|sftp|rsync|mktemp)$/
+// Commands that print nothing of a file they are given, the words that close a group or a loop with them, and those that print it.
+const SILENT = /^(?:\}|fi|done|esac|test|\[|\[\[|ls|ll|la|stat|echo|printf|touch|rm|rmdir|cp|mv|mkdir|chmod|chown|ln|install|which|type|export|set|unset|source|\.|cd|pushd|popd|wc|du|df|file|basename|dirname|realpath|readlink|sleep|read|trap|alias|declare|local|for|case|function|return|exit|true|false|:|code|vim?|nano|open|direnv|sha\d+sum|md5sum|shasum|cmp|find|fd|fdfind|scp|sftp|rsync|mktemp)$/
 const PRINTS = /^(?:cat|tac|nl|head|tail|less|more|bat|batcat|sed|g?awk|mawk|cut|sort|uniq|tr|paste|column|fold|fmt|rev|[ezf]?grep|rg|ag|ack|strings|xxd|hexdump|od|diff|colordiff|delta|jq|yq|tee)$/
 // Those that run a command elsewhere, on another machine or in a container; and those that decrypt, unpack or fetch what they print.
 const THERE = /^(?:ssh|sshpass|mosh|docker|docker-compose|podman|nerdctl|kubectl|oc|vagrant|multipass|lxc|wsl(?:\.exe)?|adb|ansible|su|runuser|chroot|heroku|fly(?:ctl)?|railway|gcloud|aws|az|gh)$/
@@ -269,9 +175,9 @@ const SEARCH = /^(?:[ezf]?grep|rg|ag|ack|sed|g?awk|mawk|jq|yq)$/
 const takes = (name: string, option: string) => (/awk$/.test(name) ? /^-[Fvf]$/ : name === 'sed' ? /^-[A-Za-z]*[efl]$/ : /^[jy]q$/.test(name) ? /^(?:--(?:arg|argjson|slurpfile|rawfile|indent|from-file)|-f)$/
   : SEARCH.test(name) ? /^(?:-[A-Za-z]*[ABCmefgtTjMdD]|--(?:regexp|file|include|exclude|exclude-dir|exclude-from|glob|iglob|type|type-not|max-count|max-depth|context|after-context|before-context))$/
   : name === 'curl' ? /^(?:-[dFT]|--(?:form|data(?:-\w+)?|upload-file))$/ : /^--(?:exclude|exclude-from|include|ignore|env-file)$/).test(option)
-// the words of a command that can be a file it prints: no option, nothing an option takes, and no pattern
+// the words of a command that can be a file it prints: no option or `-`, nothing an option takes, and no pattern
 const filesOf = (name: string, args: readonly string[]) => {
-  const all = args.filter((a, i) => !/^-./.test(a) && !takes(name, args[i - 1] ?? ''))
+  const all = args.filter((a, i) => !/^-/.test(a) && !takes(name, args[i - 1] ?? ''))
   return SEARCH.test(name) && !args.some(a => /^(?:-[A-Za-z]*[ef]|--(?:regexp|file|expression|from-file)(?:=.*)?)$/.test(a)) ? all.slice(1) : all
 }
 // What git prints of files: `show`, `diff` and the like do, `log` with its patches alone, and none asked for names or numbers.
@@ -318,12 +224,21 @@ export const printedBy = (command: string, vars: Values = new Map(), depth = 0):
   const isSwitched = all.some(c => c.name === 'git' && c.args.some(a => /^(?:checkout|switch|restore|stash|reset|pull|merge|rebase)$/.test(a)))
   // whether a filter stands behind a diff of git's
   const isFiltered = command.split(/[;&\n]|\|\|/).some(line => line.split('|').slice(0, -1).some(x => /\bgit\b/.test(x) && /\b(?:show|diff|log|stash|whatchanged)\b/.test(x)))
-  const passesOn = isPassedOn(command)
+  // a function that the command makes itself prints what the commands in it do
+  const passesOn = isPassedOn(command), functions = new Set([...command.matchAll(/([\w-]+)[ \t]*\(\)/g)].map(m => m[1]!))
   const put = (to: Set<string>, words: readonly string[]) => { for (const p of words.flatMap(w => envPathsIn(w, vars))) to.add(p) }
   for (const { word, name, args, isRoot, isFed: isGiven } of all) {
     const by = picksBy(name, args), had = away.size + here.size
     put(maybe, passesOn ? [...by.own, ...by.others] : by.own)
-    if (!name || SILENT.test(name)) continue
+    if (!name || SILENT.test(name) || functions.has(name)) continue
+    // a command handed to another shell of this machine
+    const script = name === 'eval' ? args.join(' ') : /^(?:ba|da|k|z)?sh$/.test(name) ? args[args.findIndex(a => /^-[a-z]*c$/.test(a)) + 1 || args.length] : undefined
+    if (script !== undefined && depth < 2) {
+      const x = printedBy(script, vars, depth + 1)
+      for (const [to, from] of [[away, x.away], [isRoot ? away : here, x.here], [maybe, x.maybe]] as const) for (const p of from) to.add(p)
+      isMixed ||= x.isMixed
+      continue
+    }
     // whether it prints something of its own, rather than filter what another prints
     let isSource = true
     if (name === 'git') { put(away, gitFiles(args, isFiltered)); isSource = gitFiles(args, true).length > 0 || args.some(a => /^(?:show|diff|-p)$/.test(a)) }
@@ -349,9 +264,18 @@ const shownLine = (line: string) => line.replace(/\x1b\[[\d;]*[mK]/g, '').replac
 // `git diff --word-diff` has a line as it was and as it is in one, `[-KEY=old-]{+KEY=new+}` or `KEY=[-old-]{+new+}`: both.
 const byWord = (line: string) => /\[-.*?-\]|\{\+.*?\+\}/.test(line) ? [line.replace(/\{\+.*?\+\}/g, '').replace(/\[-(.*?)-\]/g, '$1'), line.replace(/\[-.*?-\]/g, '').replace(/\{\+(.*?)\+\}/g, '$1')] : [line]
 const OWN = /^(?:export\s+)?[A-Za-z_][\w.-]*=/
-// A key wherever it stands on a line, but in a URL: `echo "it was $(git show …)"` has text before the first, `paste -sd,` puts a
-// comma between them, and a patch has a line from above the change in `@@ -9,7 +9,7 @@ KEY=value`.
-const ANY_KEY = /(?<![\w.?&\/-])(?:export\s+)?[A-Za-z_][\w.-]*=(?=\S)/g
+// A key wherever it stands on a line, but in a URL's query: `echo "it was $(git show …)"` has text before the first, `paste -sd,`
+// puts a comma between them, JSON a `\n`, and a patch has a line from above the change in `@@ -9,7 +9,7 @@ KEY=value`.
+const ANY_KEY = /(?:(?<![\w.?&\\])|(?<=\\[nrt]))(?:export\s+)?[A-Za-z_][\w.-]*=(?=\S)/g
+// A value without quotes, where other text can go on right behind it: up to a blank, a quote, a tag or an escape, or to a separator
+// with another key behind it, and without what closes a sentence or a bracket. Behind a quote that JSON or HTML escapes, up to
+// the next.
+const ESCAPED = /^(\\+["']|&(?:quot|apos|#\d+);)([\s\S]+?)\1/
+const UP_TO = /^[^\s"'`<\\]*?(?=[\s"'`<\\]|&(?:[a-z]+|#\w+);|[,;|&](?:export\s+)?[A-Za-z_][\w.-]*=|$)/
+const cuts = (text: string): string[] => {
+  const inner = ESCAPED.exec(text)?.[2], all = UP_TO.exec(text)![0]
+  return inner ? [inner] : [all, all.replace(/[.,:;!?)\]}>|]+$/, '')]
+}
 // what stands in a diff beside its lines
 const DIFF_LINE = /^(?:[-+ @\\]|index |(?:new|deleted|old) (?:file )?mode |similarity |(?:rename|copy) |Binary )/
 const HEADING = /^\s*(?:==> (.+) <==|(?:\+\+\+|---) (?:[ab]\/)?([^\t]+)|diff --git a\/.+ b\/(.+))/
@@ -364,7 +288,8 @@ const PATH_BEFORE = /^(.{1,400}?)([:-])(?:\d+\2)?(?=(?:export\s+)?[A-Za-z_][\w.-
 // heading `head` prints, as the output of the next command has none (`isHead`).
 export const printedValues = (printed: string, whole: string | undefined, stringsIn: (v: unknown) => string[], isSure = false) => {
   const found: (EnvValue & { file: string; line?: string; isHead?: boolean })[] = []
-  let texts = [printed]
+  // `left`: how much more to read behind other text, where each key is read with what follows it
+  let texts = [printed], left = 1_000_000
   if (/^\s*[[{"]/.test(printed)) try { texts = stringsIn(JSON.parse(printed)) } catch {}
   for (const s of texts) {
     // a line without its number, and without the mark of a diff
@@ -388,9 +313,13 @@ export const printedValues = (printed: string, whole: string | undefined, string
       if (path && isEnvPath(path[1]!)) { found.push(...envValues(line.slice(path[0].length)).map(x => ({ ...x, file: path[1]! }))); continue }
       if (from === undefined) continue
       for (const at of [...isOwn ? [-1] : [], ...[...rest.matchAll(ANY_KEY)].slice(0, 200).map(m => m.index)]) {
-        const own = rest.slice(Math.max(0, at))
+        // no more than it takes, but never up to the middle of a value
+        const more = at < 0 ? -1 : rest.slice(at + 4000).search(/\s/), own = at < 0 ? rest : rest.slice(at, more < 0 ? undefined : at + 4000 + more)
+        if (at >= 0 && (left -= own.length) < 0) break
         if (from === whole && !isFile && !isSure && !/^(?:export\s+)?[A-Z][A-Z0-9_]*=/.test(own)) continue
-        found.push(...envValues(own, at < 0 ? undefined : 1).map(x => ({ ...x, file: from!, line: from === whole || isHead ? own.trim() : undefined, isHead: isHead && from !== whole })))
+        const values = envValues(own, at < 0 ? undefined : 1), key = values[0]?.key
+        if (key !== undefined) for (const value of cuts(own.slice(own.indexOf('=') + 1))) if (value && !values.some(x => x.value === value)) values.push({ key, value })
+        found.push(...values.map(x => ({ ...x, file: from!, line: from === whole || isHead ? own.trim() : undefined, isHead: isHead && from !== whole })))
       }
     }
   }

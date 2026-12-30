@@ -1,5 +1,6 @@
 import { holdsPh } from './placeholder'
 import { ALNUM, EXAMPLES, strong } from './rules'
+import { noteAt, wordAt } from './words'
 
 // Env files: which files are, what values they hold, and which of those are secret.
 
@@ -32,13 +33,17 @@ export const composeEnvFiles = (text: string) => {
   })
   return out
 }
-// The keys and values of a line: `KEY=value`, `export` before it allowed, others behind it, and dotenv's `KEY: value`. An
-// unquoted value runs to a ` #` comment (`a#b` is one value). To a dotenv reader that is all of `A=1; B=2`, while a shell ends
-// it at a `;` or a blank with another key behind it. So the first counts both ways, but where an `export` behind it says that
-// a shell reads the line. A quoted one runs to its closing quote: the first with one of these after it and no backslash before
-// it, else, as dotenv reads `"a\"`, the first with one. A value with a line break in its quotes is skipped, not half read.
-// Read by hand, as one pattern for all of this took a minute on a crafted line; 200 at most, and past a quote that may close
-// it a better one is not looked for long. `isLiteral`: in quotes that keep a `$` or a backtick as it is, though it reads as REF.
+// The keys and values of a line: `KEY=value`, `export` before it allowed, others behind it, and dotenv's `KEY: value`. Readers
+// differ, so one key can have several values here, each as a program may get it:
+// - Without quotes, dotenv takes all of `A=1; B=2` up to a ` #`, or to any `#`, while a shell ends it at a `;` or a blank. With
+//   another key behind it both count, but where an `export` there says that a shell reads the line.
+// - In quotes it runs to its closing one: the first with a comment, the end or another key after it and no backslash before it,
+//   else, as dotenv reads `"a\"`, the first with one. Where text stands behind the first one, as in `"a"b`, node's own reader takes
+//   what is in those quotes, dotenv the whole text with them, and a shell the word that both make.
+// A value with a line break in its quotes is skipped, not half read: `isOpen` says whether a quote closes on a later line. One
+// that nothing closes was forgotten or cut off, and the value is the rest of the line. Read by hand, as one pattern for all of
+// this took a minute on a crafted line: 200 values at most, the end of each looked for at 300 quotes and not far past the first.
+// `isLiteral`: in quotes that keep a `$` or a backtick as it is, though it reads as REF.
 export type EnvValue = { key: string; value: string; isLiteral?: boolean }
 const KEY = /\s*(?:export\s+)?([A-Za-z_][\w.-]*)(?:\s*=\s*|:\s+)/y
 const AFTER = /\s*(?:$|[;#]|&&|\|\||(?<=\s)(?=(?:export\s+)?[A-Za-z_][\w.-]*=))/y
@@ -49,9 +54,16 @@ const MORE = /(?<!\s)\s*(?:(?:;|&&|\|\|)\s*|(?<=\s))(?=(?:export\s+)?[A-Za-z_][\
 const COMMENT = /\s*#/y
 // Dotenv's third quote. A shell runs what stands in it, so one with a blank, or with no digit, is a command.
 const TICKED = /`(?=[^`\s\d]*\d)[^`\s]*`/y
-const lineValues = (l: string, most = 200) => {
+// what a variable is where it has no value yet: `${DB_PASSWORD:-hunter2}`
+const DEFAULT = /^\$\{\w+:?[-=]([\s\S]*)\}$/
+const lineValues = (l: string, isOpen: (quote: string) => boolean, most = 200) => {
+  // no key stands in a comment, and a shell knows a `#` in quotes from one
+  const note = l.includes('#') ? noteAt(l) : l.length
+  let last = note ?? l.length
   const all: EnvValue[] = [], at = (re: RegExp, i: number) => { re.lastIndex = i; return re.test(l) }
-  for (let i = 0; all.length < most;) {
+  // until a quote is left open: no shell reads the rest as it stands
+  let isShell = true
+  for (let i = 0; i < last && all.length < most;) {
     if (at(COMMENT, i)) break
     KEY.lastIndex = i
     const key = KEY.exec(l)?.[1]
@@ -61,34 +73,62 @@ const lineValues = (l: string, most = 200) => {
       continue
     }
     // `$'…'` is a shell's quote too
-    const from = KEY.lastIndex + (l.startsWith("$'", KEY.lastIndex) ? 1 : 0), q = l[from]
+    const start = KEY.lastIndex, from = start + (l.startsWith("$'", start) ? 1 : 0), q = l[from]!, had = all.length
+    const put = (text: string, isLiteral = false) => {
+      const value = isLiteral ? text : DEFAULT.exec(text)?.[1] ?? text
+      if (!all.slice(had).some(x => x.value === value)) all.push({ key, value, ...isLiteral && { isLiteral } })
+    }
+    // as dotenv has it: up to a comment, at a ` #` or at any, and then without the quotes around all of it
+    const plain = (text: string) => { const hash = text.indexOf('#', 1); for (const x of hash < 0 ? [text] : [text, text.slice(0, hash).trimEnd()]) put(x.replace(/^(["'])([\s\S]*)\1$/, '$2')) }
+    // the same up to the end of the line, for its first key and where no shell reads it
+    const whole = (text: string) => { if (!had && !/[\s;&|]export\s+[A-Za-z_]\w*=/.test(text)) plain(text) }
+    const isAssigned = isShell && /\w=$/.test(l.slice(start - 2, start)), word = isAssigned ? wordAt(l, start) : undefined
+    if (isAssigned && !word) isShell = false
+    // a shell ends it at a `&` or a bracket too, but where nothing else in it is a shell's, as in a URL, that is no end
+    const shells = () => { if (word && !word.isRun && !(/[&|<>()]/.test(l[word.to] ?? '') && l.startsWith(word.value, start))) put(word.value, word.isKept && REF.test(word.value)) }
     if (q !== '"' && q !== "'" && !at(TICKED, from)) {
-      const text = l.slice(from), hash = q === '#' ? 0 : text.search(/\s#/), rest = (hash < 0 ? text : text.slice(0, hash)).trimEnd()
-      const stop = END.exec(rest), value = rest.slice(0, stop?.index), whole = rest.replace(/;$/, '')
-      i = from + (stop ? stop.index + stop[0].length : 0)
-      if (!all.length && whole !== value && !/^\s*export\s/.test(l.slice(i, i + 1000))) all.push({ key, value: whole })
-      all.push({ key, value })
-      if (!stop) break
+      const hash = q === '#' ? 0 : l.slice(from).search(/\s#/), rest = l.slice(from, hash < 0 ? undefined : from + hash).trimEnd()
+      if (hash >= 0 && note === undefined && !(word && word.to > from + hash)) last = from + hash
+      const stop = END.exec(rest)
+      whole(rest.replace(/;$/, ''))
+      plain(rest.slice(0, stop?.index))
+      shells()
+      if (word) i = word.to
+      else if (stop) i = from + stop.index + stop[0].length
+      else break
       continue
     }
-    let end = 0, isSlashed = false
-    for (let j = from + 1; j < l.length && !(end && j > end + 5000); j++) {
-      if (l[j] === '\\') { isSlashed = !isSlashed; continue }
-      if (l[j] === q && (!isSlashed || !end) && at(AFTER, j + 1)) { end = j; if (!isSlashed) break }
-      isSlashed = false
+    // the quote that may close it, and the first with no backslash before it
+    let end = 0, closing = 0, left = 300
+    for (let j = l.indexOf(q, from + 1); j >= 0 && left-- && !(end && j > end + 5000); j = l.indexOf(q, j + 1)) {
+      let k = j
+      while (k > from + 1 && l[k - 1] === '\\') k--
+      const isSlashed = (j - k) % 2 === 1
+      if (!isSlashed) closing ||= j
+      if ((!isSlashed || !end) && at(AFTER, j + 1)) { end = j; if (!isSlashed) break }
     }
-    if (!end) break
     // as a shell or most dotenv readers take it: an escaped quote or backslash is itself, a `\n` stays
-    const text = l.slice(from + 1, end), value = q === '"' ? text.replace(/\\(["\\$`])/g, '$1') : text.replaceAll("\\'", "'")
-    all.push({ key, value, ...q !== '"' && REF.test(value) && { isLiteral: true } })
-    at(NEXT, end + 1)
-    i = NEXT.lastIndex
+    const quoted = (to: number) => { const text = l.slice(from + 1, to), value = q === '"' ? text.replace(/\\(["\\$`])/g, '$1') : text.replaceAll("\\'", "'"); put(value, (q !== '"' || text[0] === '\\') && REF.test(value)) }
+    if (!end && !closing && !word) {
+      if (!isOpen(q) && !l.includes('-----BEGIN ', from)) { quoted(l.length); plain(l.slice(from + 1).trimEnd()) }
+      break
+    }
+    if (end) quoted(end)
+    if (!end || closing !== end) {
+      whole(l.slice(from, note).trimEnd())
+      if (closing) quoted(closing)
+    }
+    shells()
+    if (word) i = word.to
+    else { at(NEXT, (closing || end) + 1); i = NEXT.lastIndex }
   }
-  return all
+  // one that only has more backslashes before its symbols than another is found by that
+  return all.filter(x => { const bare = x.value.includes('\\') ? x.value.replace(/\\(?=\W)/g, '') : x.value; return bare === x.value || !all.some(y => y.key === x.key && y.value === bare) })
 }
 // A value that only names another (`${OTHER}`, `$OTHER`) or runs a command (`$(cat key)`, an `.envrc`'s) holds no secret of its
 // own. No name has a digit but at its end, or it is in capitals, so `$uperS3cret` is a value: a dotenv reader takes it as it is.
-const REF = /^\$(?:\{\w+\}|[A-Z_][A-Z0-9_]*|[A-Za-z_]+\d{0,2})$|^\$\(|^`/
+// So is what starts as a command, but neither ends as one nor has a word behind the first.
+const REF = /^\$(?:\{\w+\}|[A-Z_][A-Z0-9_]*|[A-Za-z_]+\d{0,2})$|^\$\((?:[\s\S]*\)|\S*\s)|^`(?:[^`]*`|\S*\s)/
 // The words of a key: DB_PASSWORD, db.password, dbPassword, and a number at a word's end apart (DB_PASSWORD2).
 const wordsOf = (key: string) => key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase().split(/[_.-]+/).flatMap(w => /^(?:BASE|B|SHA|MD|S|H|V)\d+$/.test(w) ? [w] : w.split(/(?<=[A-Z])(?=\d+$)/)).filter(Boolean)
 // What a key's last word says of its value; the words after it that say which one it is
@@ -207,7 +247,15 @@ export const isEnvSecret = (key: string, value: string, isLiteral = false) => {
   if (saysSecretPlace(words) && /^(?:[a-z][\w+.-]*:\/)?\/|^[\w.~-]+\/\S/i.test(value)) return true
   return looksSecret(words, value)
 }
-export const envValues = (text: string, most?: number) => text.split(/\r?\n/).flatMap(l => lineValues(l, most).filter(x => x.value))
+export const envValues = (text: string, most?: number) => {
+  const last = { '"': text.lastIndexOf('"'), "'": text.lastIndexOf("'"), '`': text.lastIndexOf('`') } as Record<string, number>
+  let next = 0
+  return text.split('\n').flatMap(l => {
+    next += l.length + 1
+    const later = next
+    return lineValues(l.replace(/\r$/, ''), q => last[q]! >= later, most).filter(x => x.value)
+  })
+}
 // The password in a URL, whatever parts its scheme has (`jdbc:mysql://`), in a DSN without one, or as
 // Oracle writes it (`jdbc:oracle:thin:user/password@…`). The user can be an email address, and the
 // password can hold a `/`, `?` or `#` that should have been encoded; a port and a path are none.

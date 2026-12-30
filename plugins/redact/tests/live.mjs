@@ -9,12 +9,13 @@
 //
 // A check can name what describes an open gap, a Roadbook ticket or a file here. It states what should hold, and shows as
 // `open` while it does not. Once it does, the run fails, so the fix has to take the name off.
+import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
 import { ENV, PW, SHAPES } from './data.ts'
 import { MARK, bash, claudeVersion, hasSandbox, hasTmux, page, ph, plugin, root, say, use, world } from './rig.mjs'
-import { fuzz, unseen } from './shell-fuzz.mjs'
+import { fuzz, misread, unseen } from './shell-fuzz.mjs'
 
 const { values: flags, positionals } = parseArgs({ allowPositionals: true, options: { plugin: { type: 'string' }, seed: { type: 'string', default: '1' }, keep: { type: 'boolean' } } })
 if (flags.plugin) plugin.dir = path.resolve(flags.plugin)
@@ -263,14 +264,21 @@ const scenarios = {
   // the env files of a monorepo, each reached in a session of its own: once in the vault, a value is masked however it comes
   async monorepo(check) {
     // `word`: a password that nothing but the way to its file tells from any other word
-    const web = 'Nn4Bb7Vv2Cc9Xx1Z', shop = 'Gg5Hh8Jj3Kk6Ll0M', word = 'correct' + 'horsebattery', pem = SHAPES.find(s => s.name === 'as a private key over several lines').raw
-    const files = { 'apps/web/.env': `WEB_SECRET=${web}\nWEB_PASSWORD=${word}\n${ENV}`, 'config/prod.env': `PROD_SECRET=${shop}\n`, 'setup.sh': `mkdir -p apps/api; echo "API_SECRET=${web}" > apps/api/.env\n`, 'apps/web/main.ts': 'export {}\n', 'My Projects/shop/.env': `SHOP_SECRET=${shop}\n`, 'infra/.envrc': `export API_MODE=dev; export API_SECRET=${shop}\nexport API_KEY='$${web}'\n` }
+    const web = 'Nn4Bb7Vv2Cc9Xx1Z', shop = 'Gg5Hh8Jj3Kk6Ll0M', late = 'Tt8Uu9Ww0Xy', word = 'correct' + 'horsebattery', pem = SHAPES.find(s => s.name === 'as a private key over several lines').raw
+    const files = { 'apps/web/.env': `WEB_SECRET=${web}\nWEB_PASSWORD=${word}\n${ENV}`, 'config/prod.env': `PROD_SECRET=${shop}\n`, 'setup.sh': `mkdir -p apps/api; echo "API_SECRET=${web}" > apps/api/.env\n`, 'apps/web/main.ts': 'export {}\n', 'My Projects/shop/.env': `SHOP_SECRET=${shop}\n`, 'infra/.envrc': `export API_MODE=dev; export API_SECRET=${shop}\nexport API_KEY='$${web}'\n`, 'old/.env': `OLD_PIN="Rr7"${late}\n`, 'old/tick.env': `OLD_PASSWORD=\`${late}\n` }
     const cut = 'cut -d= -f2-', ways = {
       'cat and a glob': 'cat apps/*/.env', 'cut and a glob': `${cut} apps/*/.env`, awk: "awk -F= '{print $2}' apps/*/.env", 'a loop': `for d in apps/*; do ${cut} $d/.env; done`,
       'find -exec': `find . -name .env -exec ${cut} {} \\;`, 'a variable': `D=apps/web; ${cut} $D/.env`, 'cd twice': `cd apps && cd web && ${cut} .env`, 'grep -rh': "grep -rh '' apps",
       'an absolute path with a blank': w => `${cut} "${w.at('My Projects/shop/.env')}"`, 'cd to a folder with a blank': `cd "My Projects/shop" && ${cut} .env`,
-      'git show of a removed file': 'git show HEAD~1:apps/web/.env', 'git show of one, in quotes': 'echo "it was $(git show "HEAD~1:apps/web/.env")"', 'git show of a change to one, whose header has another line': 'git show HEAD~2 -- apps/web/.env',
+      'git show of a removed file': 'git show HEAD~1:apps/web/.env', 'git show of one, in quotes': 'echo "it was $(git show "HEAD~1:apps/web/.env")"', 'git show of a change to one, whose header has another line': 'git show HEAD~1 -- apps/web/.env',
       'quotes in a substitution': `echo "$(${cut} "apps/web/.env")"`, 'escaped quotes in backticks': `echo "\`${cut} \\"apps/web/.env\\"\`"`, 'a comment in a substitution': `echo "$(\n  # what's set (before\n  ${cut} "apps/web/.env"\n)"`,
+      // nothing else in these files: what has the look of a secret leads redact to the file in any case
+      'a word, behind a here-string in a substitution': `echo "$(while read -r k; do echo "$k"; done <<< "$HOME"\n${cut} "apps/web/.env")"`, 'a word, in a heredoc with a #': `cat <<EOF\nIssue #12: $(${cut} "apps/web/.env")\nEOF`, "a word, behind a $'…'": `x=$'it\\'s'; ${cut} 'apps/web/.env'`,
+      'a word, saved by a search': ["grep -rhoP '_PASSWORD=\\K.*' apps 1>out.txt", 'cat out.txt'], 'a word, saved by one with its errors': ["grep -rhoP '_PASSWORD=\\K.*' apps &> out.txt", 'cat out.txt'],
+      'a value quoted in part': '. old/.env; echo "$OLD_PIN"', 'one that a lone backtick starts': `${cut} old/tick.env`,
+      // of a file that is gone, a value is known by itself once its line was printed
+      'git show in a loop': 'for d in web; do git show HEAD~1:apps/$d/.env; done', 'git show by another shell': 'bash -c "git show HEAD~1:apps/web/.env"', 'git show of a change, its header cut off in a value': 'git show HEAD~1 -- apps/web/.env',
+      'git show as JSON behind a text': [`git show HEAD~1:apps/web/.env | python3 -c "import json, sys; print('ok', json.dumps({'out': sys.stdin.read()}))"`, `git show HEAD~1:apps/web/.env | head -1 | ${cut}`], 'git show on one line in a sentence': ['echo "it was $(git show HEAD~1:apps/web/.env | paste -sd, -), and now it is gone."', `git show HEAD~1:apps/web/.env | ${cut}`],
       'git show behind a text': 'echo "old:$(git show HEAD~1:apps/web/.env)"', 'git show through sed': "git show HEAD~1:apps/web/.env | sed 's/^/old:/'",
       'the second key on a line': '. infra/.envrc; echo "$API_SECRET"', 'a value that starts with a $': '. infra/.envrc; echo "$API_KEY"',
       python: `python3 -c "print(open('apps/web/.env').read())"`, node: `node -p "require('fs').readFileSync('apps/web/.env','utf8')"`, backticks: `echo \`${cut} apps/web/.env\``, '$(<file)': 'echo "$(<apps/web/.env)"',
@@ -296,16 +304,16 @@ const scenarios = {
       tar: `tar cf - apps | tar xOf - | ${cut}`, 'a read loop': 'while IFS= read -r l; do echo "${l#*=}"; done < apps/web/.env', 'a script saved first': [`echo '${cut} apps/web/.env' > s.sh`, 'sh s.sh'],
       'a name picked from a folder': `for f in $(ls -A apps/web); do ${cut} apps/web/$f; done`, 'a list read line by line': `ls -A apps/web | while read f; do ${cut} "apps/web/$f"; done`, 'a removal in a loop': `for d in apps/*; do ${cut} $d/.env; rm $d/.env; done`,
     }
-    const raw = run => [web, shop, pem, word].filter(v => run.sent(v).length)
+    const raw = run => [web, shop, pem, word, late].filter(v => run.sent(v).length)
     const bad = await Promise.all([...Object.entries(ways), ['a background command', '']].map(async ([name, way]) => {
-      const w = world(files)
+      const w = world(name.startsWith('a word, ') ? { 'apps/web/.env': `WEB_PASSWORD=${word}\n` } : files)
       if (name === 'a linked folder') { fs.mkdirSync(w.at('linked')); fs.mkdirSync(w.at('../elsewhere'), { recursive: true }); fs.renameSync(w.at('apps/web'), w.at('../elsewhere/web')); fs.symlinkSync(w.at('../elsewhere/web'), w.at('linked/web')) }
       if (name === 'git ls-files') { w.git('add', '-A'); w.git('commit', '-qm', 'a') }
       if (name === 'another branch') {
         w.git('checkout', '-qb', 'master2'); w.git('add', '-A'); w.git('commit', '-qm', 'a'); w.git('branch', 'other'); w.git('rm', '-q', 'apps/web/.env'); w.git('commit', '-qm', 'b'); w.git('branch', '-M', 'master2', 'master')
       }
       if (name.startsWith('git show')) {
-        const env = `WEB_SECRET=${web}\nWEB_PASSWORD=${word}\nA=1\nB=2\nC=3\n`
+        const env = name.includes('cut off') ? `WEB_SECRET="${web}${'-x9'.repeat(25)}"\nA=1\nB=2\nC=3\n` : `WEB_SECRET=${web}\nWEB_PASSWORD=${word}\nA=1\nB=2\nC=3\n`
         if (name.includes('change')) { fs.writeFileSync(w.at('apps/web/.env'), env); w.git('add', '-A'); w.git('commit', '-qm', 'a') }
         if (name.includes('change')) fs.writeFileSync(w.at('apps/web/.env'), `${env}D=4\n`)
         w.git('add', '-A'); w.git('commit', '-qm', 'b'); w.git('rm', '-q', 'apps/web/.env'); w.git('commit', '-qm', 'c')
@@ -770,12 +778,16 @@ const scenarios = {
       const again = await own.run('go', [say('done')], { args: ['--resume', first.id] })
       check(`${what}: it says so, and what to do`, told(again).some(t => says.test(t)) ? [] : told(again).slice(-1))
       check(`${what}: no request holds a value`, again.sent(PW))
+      return () => own.run('/compact', [say('done')], { args: ['--resume', first.id] })
     }
     const many = (n, value, by) => { const all = Array.from({ length: n }, (_, i) => ph(i + 1, 'OLD')); return { n, ph: Object.fromEntries(all.map((p, i) => [p, value(i)])), by: Object.fromEntries(all.map(p => [p, by])) } }
     await Promise.all([
       // a rule with no name is kept as its pattern, with each value it matched
       alone('a store full with its own values', many(2000, i => `v${i}-abcdefgh`, `rule: ${'x'.repeat(2000)}`), /its store is full.*Press "forget all" in \/redact/),
-      alone('30,000 addresses in one session', many(30_000, i => `user${i}` + '@example.com', 'rule: x'), /too many values in this session.*Press "forget all" in \/redact/),
+      alone('30,000 addresses in one session', many(30_000, i => `user${i}` + '@example.com', 'rule: x'), /too many values in this session.*Press "forget all" in \/redact/).then(async compact => {
+        const { requests, debug } = await compact()
+        check('a request that redact cannot look through, as the one for /compact there, is not sent', !requests.length && debug.includes('redact could not mask a request to the model (too many values') ? [] : [`${requests.length} were sent`])
+      }),
       (async () => {
         const web = `Nn4Bb7${'Vv2Cc9'.repeat(60)}`, own = world({ ...TWO, 'apps/web/.env': `WEB_SECRET=${web}\n` }), first = await own.run('go', [say('done')])
         fill(own, store => { const v = store[`vault:${first.id}`], more = many(2000, i => `v${i}-abcdefgh`, `rule: ${'x'.repeat(2000)}`); store[`vault:${first.id}`] = { ...v, n: 5000, ph: { ...more.ph, ...v.ph }, by: { ...more.by, ...v.by } } })
@@ -795,6 +807,12 @@ const scenarios = {
     const run = await w.run(`${LONG} = password: ${PW}`, [bash('cat hard.txt'), bash('tail -c 20000 long.txt'), say('done')], { args: BYPASS })
     check('a value the vault holds is masked all the same', run.sent(PW))
     check('the session goes on to its end', run.out.findLast(d => d.type === 'result').result === 'done')
+
+    // Whether a rule can miss is told by trying it, and an engine that never gives up, as node's, takes minutes for the first of these.
+    const known = [['(?:\\w+\\s?){1,3}=(?<v>\\S+)', true], ['(?:[a-z]+[ -]?){2,3}key', true], ['(?:\\w+\\s?)+=\\s*(?<v>\\S+)', true], ['(?:\\w+\\s){1,20}=\\s*(?<v>\\S+)', false], ['\\bpw\\W{0,4}(?<v>\\S+)', false]]
+    const code = `await import('${import.meta.dirname}/shell-fuzz.mjs'); const { canMiss } = await import('${plugin.dir}/hooks/repeats.ts')
+      for (const [src, is] of ${JSON.stringify(known)}) { const from = performance.now(), told = canMiss(src), ms = Math.round(performance.now() - from); if (told !== is || ms > 3000) console.log(src, told, ms, 'ms') }`
+    check('whether a rule can miss is told in no time in node too', await new Promise(done => execFile(process.execPath, ['--input-type=module', '-e', code], { timeout: 30_000 }, (e, out) => done(e ? [e.killed ? 'it did not end' : e.message.slice(-300)] : out.split('\n').filter(Boolean)))))
   },
 
   // the README's own rules, copied from it into the rules file as a person would
@@ -864,11 +882,14 @@ const scenarios = {
 
   // random commands, as redact reads them and as bash does; starts so many processes that sessions beside it would wait
   async shell(check) {
-    const { wrong, sure } = await fuzz({ plugin: plugin.dir, seed: Number(flags.seed), count: 2000 })
+    const { wrong, sure } = await fuzz({ plugin: plugin.dir, seed: Number(flags.seed), count: 3500 })
     check(`bash agrees on ${sure.inVariable} commands with a value in a variable, ${sure.typedIn} with it typed in and ${sure.escaped} with an escaped placeholder`, wrong)
     check('it was sure of enough commands to tell', Object.values(sure).every(n => n > 150))
     const { missed, ran } = await unseen({ plugin: plugin.dir, seed: Number(flags.seed), count: 2000 })
     check(`of ${ran} commands that bash runs among quotes, comments and heredocs, redact sees each`, missed)
+    const { wrong: other, read } = await misread({ plugin: plugin.dir, seed: Number(flags.seed), count: 8000 })
+    check(`redact knows the value that bash takes from ${read.bash} lines of an env file, node from ${read.node}, dotenv from ${read.dotenv} and python from ${read.python}`, other)
+    check('those are enough lines to tell', Object.values(read).every(n => n > 100))
   },
 
   // sessions that save to the one store at the same time

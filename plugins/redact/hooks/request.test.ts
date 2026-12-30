@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { isSigned, outgoing } from './request'
+import { bodyOf, isSigned, leaving, outgoing } from './request'
 import { fresh, mask } from './redact'
 import { token } from './placeholder'
 
@@ -26,6 +26,8 @@ const masked: Record<string, object> = {
   'a message of the system': talk({ messages: [{ role: 'system', content: `the folder is /w/${BOTH}` }, row('system', text(`the folder is /w/${BOTH}`))] }),
   "an MCP tool's words and fields": talk({ tools: [TOOL, { name: 'mcp__crm__find', description: `finds ${BOTH}`, input_schema: { type: 'object', properties: { type: { type: 'string', description: `as at ${BOTH}`, enum: [NAME, 'other'] } } } }] }),
   'a --json-schema': talk({ tools: [TOOL, { name: 'StructuredOutput', description: 'd', input_schema: { type: 'object', properties: { a: { anyOf: [{ type: 'string', description: `the ${BOTH}` }] } } } }], output_config: { effort: 'high', format: { type: 'json_schema', schema: { type: 'object', description: BOTH } } } }),
+  // what stands under the name of a field is a schema again, whatever the name is, and a value in it is no word of the schema's
+  'what a schema says of fields that have the name of one of its words': talk({ tools: [TOOL, { name: 'mcp__a__b', description: 'd', input_schema: { type: 'object', properties: { type: { description: BOTH }, dependencies: { enum: [BOTH] }, properties: { description: BOTH }, required: { default: { type: BOTH, format: [BOTH] } } }, dependentSchemas: { a: { description: BOTH } }, dependencies: { a: { description: BOTH } }, $defs: { format: { description: BOTH } }, examples: [{ type: BOTH }], const: { required: [BOTH] } } }] }),
   "what a tool of Claude Code's own says of the settings": talk({ tools: [{ ...TOOL, description: `It reaches the hosts ${BOTH}` }] }),
   "the facts for auto mode's check": talk({ safeguards: [{ type: 'dangerous_tool_use', classifier_context: { v: 1, live_cwd: `/w/${NAME}`, git_state: { branch: `${NAME}-rollout`, visibility: { remotes: [{ remote: `github.com/${NAME}/x` }] } }, rules: { deny: [{ rule: `Bash(ssh ${BOTH}:*)`, source: 'userSettings' }] }, auto_mode: { environment: [`for ${BOTH}`] } } }] }),
   'a plan, as its file reads by then': talk({ messages: [row('assistant', { type: 'tool_use', id: 't', name: 'ExitPlanMode', input: { plan: `move ${BOTH}` } })] }),
@@ -54,6 +56,8 @@ const kept: Record<string, object> = {
   'what a rule finds in a part it does not know': talk({ later: { words: [RULED] }, note: RULED }),
   'names and ids': talk({ tools: [TOOL, { name: `mcp__${NAME}__find`, description: 'd', input_schema: { type: 'object', properties: { [NAME]: { type: 'string' } } } }], messages: [row('assistant', { type: 'tool_use', id: NAME, name: `mcp__${NAME}__find`, input: {} }), row('user', { type: 'tool_result', tool_use_id: NAME, content: [{ type: 'tool_reference', tool_name: `mcp__${NAME}__find` }] })] }),
   'the words of the API and of a schema': talk({ tools: [TOOL, { name: 'mcp__a__b', description: 'd', input_schema: { type: NAME, required: [NAME], properties: { a: { $ref: NAME, format: NAME, pattern: NAME } } } }], system: [{ ...text('a'), cache_control: { type: NAME, ttl: NAME, scope: NAME } }] }),
+  'the words of the schema of a field that is called default or enum': talk({ tools: [TOOL, { name: 'mcp__a__b', description: 'd', input_schema: { properties: { default: { type: NAME, required: [NAME] }, enum: { format: NAME, $ref: NAME } } } }] }),
+  'the names of fields that a schema has another field ask for': talk({ tools: [TOOL, { name: 'mcp__a__b', description: 'd', input_schema: { type: 'object', dependentRequired: { [NAME]: [NAME] }, dependencies: { a: [NAME], [NAME]: { type: 'object', required: [NAME] } }, dependentSchemas: { [NAME]: { required: [NAME] } }, patternProperties: { [NAME]: { type: 'string' } }, $defs: { [NAME]: { $ref: NAME } } } }], output_config: { format: { type: 'json_schema', schema: { dependentRequired: { a: [NAME] } } } } }),
   "the words among the check's facts": talk({ safeguards: [{ type: NAME, classifier_context: { v: 1, permission_mode: NAME, platform: NAME, rules: { deny: [{ rule: 'Bash(x)', source: NAME }] } } }] }),
   // it would go in the vault as a value otherwise
   'what a rule finds in what Claude wrote': talk({ messages: [row('assistant', text(`a made-up ${RULED}`), { type: 'tool_use', id: 't', name: 'Write', input: { content: RULED } })] }),
@@ -65,6 +69,32 @@ for (const [name, body] of Object.entries(kept)) test(`left as it is: ${name}`, 
 
 test('a body of another shape goes through', () => {
   for (const body of [{ messages: [] }, { messages: [null, { role: 'user' }, { role: 'user', content: [null, 'x', {}] }], tools: [null, {}], system: null, safeguards: [null, {}], output_config: { effort: 'high' } }]) expect(out(body) === body).toBe(true)
+})
+
+test('a request to a model is told by its messages or its address, and any other is left alone', () => {
+  const body = { messages: [] }, api = 'https://api.anthropic.com/v1/messages', other = 'https://api.anthropic.com/api/event_logging/batch'
+  expect([bodyOf(`${api}?beta=true`, JSON.stringify(body)), bodyOf(other, JSON.stringify(body)), bodyOf(`${api}/count_tokens?beta=true`, '{"tools":[]}'), bodyOf(`${api}/batches`, '{"requests":[]}')]).toEqual([body, body, { tools: [] }, { requests: [] }])
+  for (const [url, written] of [[other, '{"events":[]}'], [api, '{"model":"m"}'], [api, 'no JSON'], [api, undefined], [api, new Uint8Array([123, 125])], [`${api}/count_tokens`, 'null'], [`${api}/count_tokens`, '"x"']] as [string, unknown][]) expect([url, bodyOf(url, written)]).toEqual([url, undefined])
+})
+const API = 'https://api.anthropic.com/v1/messages', AWS = { 'x-amz-date': '[redacted]' }
+test('a request leaves as it was written where nothing in it is masked, signed or not', () => {
+  for (const headers of [undefined, {}, AWS]) for (const url of [API, `${API}/count_tokens`]) expect(leaving(url, headers, talk({}), () => [f, known], () => 0)).toBeUndefined()
+})
+test('a request with a value in it leaves with its placeholder', () => {
+  const sent = leaving(API, { 'x-api-key': '[redacted]' }, talk({ note: NAME, system: BOTH }), () => [f, known], () => 0)
+  expect(sent).toEqual({ body: JSON.stringify(talk({ note: '<known>', system: '<known> <ruled>' })) })
+})
+test('a value that is only found further on is masked in the text before it as well', () => {
+  // a rule finds it as `key: …`, and from then on it is known
+  const held = new Set<string>(), knows = (s: string) => [...held].reduce((t, v) => t.replaceAll(v, '<it>'), s), finds = (s: string) => { const v = /key: (\w+)/.exec(s)?.[1]; if (v) held.add(v); return knows(s) }
+  let looks = 0
+  const sent = leaving(API, undefined, talk({ system: 'about k3y9x2q7', messages: [row('user', text('key: k3y9x2q7'))] }), () => { looks++; return [finds, knows] }, () => held.size)
+  expect(sent).toEqual({ body: JSON.stringify(talk({ system: 'about <it>', messages: [row('user', text('key: <it>'))] })) })
+  expect(looks).toBe(2)
+})
+test('a signed request with a value in it can not be changed: it is told of, and one that only counts tokens is not sent', () => {
+  const body = talk({ system: BOTH }), of = (url: string) => leaving(url, AWS, body, () => [f, known], () => 0)
+  expect([of(API), of(`${API}/count_tokens?beta=true`), of(`${API}/count_tokens`)]).toEqual([{}, { deny: expect.stringContaining('counted') }, { deny: expect.stringContaining('counted') }])
 })
 
 test('a placeholder that the vault does not hold stays as Claude read it, so that a call with it is refused', () => {
