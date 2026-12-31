@@ -435,8 +435,9 @@ export const mask = (text: string, h: Held, patterns: readonly Pattern[], isKept
 const SLASHES = /\\+(?=[_\-.:@%+()\/])/g
 const ESCAPE = '(?<!\\\\)\\\\+(?:[bfnrt]|u[\\dA-Fa-f]{4})|%(?:25){0,3}[\\dA-Fa-f]{2}'
 // What stands around a short value where it is no part of a longer word: no letter, digit or `_`, but the end of an escape or of a colour
-// code, or a `_` that opens or closes italics. For most places in a text the last character before it tells, so that is looked at first.
-const BEFORE = `(?:(?<!\\w)|(?<=[bfnrt\\dA-Fa-f_])(?<=${ESCAPE}|(?:^|[^A-Za-z0-9_\\\\]|${ESCAPE})(?:\\\\*_)+)|(?<=[mGHJK])(?<=${COLOR}))`, BEHIND = '(?![A-Za-z0-9]|(?:\\\\*_)+[A-Za-z0-9])'
+// code, or a `_` that opens or closes italics; nine of those in a row are no part of a word, and to look further takes the square of a
+// long line of them. For most places in a text the last character before it tells, so that is looked at first.
+const BEFORE = `(?:(?<!\\w)|(?<=[bfnrt\\dA-Fa-f_])(?<=${ESCAPE}|(?:^|[^A-Za-z0-9_\\\\]|${ESCAPE})(?:\\\\*_){1,8}|(?:\\\\*_){9})|(?<=[mGHJK])(?<=${COLOR}))`, BEHIND = '(?![A-Za-z0-9]|(?:\\\\*_){1,8}[A-Za-z0-9])'
 const MARKS = `(${ESCAPE})(?=\\\\*\\w)|(?=[\\\\_])(?:(?<![A-Za-z0-9_\\\\])|(?<=${ESCAPE}))(?:\\\\*_)+|(?<![_\\\\])(?:\\\\*_)+(?!\\\\*_|[A-Za-z0-9])`
 // Whether a text has some, and what they are. The backslashes alone first, as a value can start with a `_` of its own.
 const WRITTEN: [RegExp, RegExp][] = [[new RegExp(SLASHES, ''), SLASHES], [new RegExp(MARKS), new RegExp(`${MARKS}|${SLASHES.source}`, 'g')]]

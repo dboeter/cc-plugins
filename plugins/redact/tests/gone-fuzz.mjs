@@ -41,6 +41,8 @@ case "$*" in bash|sh|'bash -s'|'bash -c bash'*) sed "s#/srv#$far/srv#g" | "$@";;
 const NOW = { 'apps/web/.env': 'PORT=3000\nLOG_LEVEL=info\nAPP_NAME=portal\nREGION=eu-west-1\n', 'apps/api/.env': 'PORT=4000\nLOG_LEVEL=debug\n' }
 
 const FIRST = ['', '', 'echo ---; ', 'echo "--- old ---"; ', 'echo "==> old <=="; ', 'echo "==> apps/old <=="; ', 'echo "=== old ==="; ', 'echo "+++ old"; ', 'git diff START HEAD -- README.md; ', 'git diff START HEAD -- README.md | head -7; echo "--- old ---"; ', 'head -3 README.md Makefile; ', 'head -3 apps/web/.env apps/api/.env; ', 'cat README.md; ', 'git log --oneline -3; ', 'diff -u README.md Makefile; ']
+// and what prints no other file
+const BESIDE = ['', '', '', 'hostname; ', 'npm --version; ', 'umask 077; shopt -s extglob; ', 'i=$((1+1)); echo "$((i+1)) files"; ', 'case x in x) true;; *) false;; esac; ', 'for ((i=0;i<1;i++)); do echo "== $i"; continue; done; ', "cat > n.txt <<'E2'\nsome text here, and more\nE2\n", 'git diff --cached --name-only; ', 'git cat-file -t HEAD; ', 'git show --stat -M HEAD; ', "sed -i 's/a/b/' n.txt 2>/dev/null; ", 'wc -l README.md; ', 'docker ps; ', '[ -n "$(head -1 README.md)" ] && ', 'y=$(cat Makefile); ']
 const each = (title, then = '') => `for f in $(git ls-tree -r --name-only START apps/old); do ${title}; git show "START:$f"${then}; done`
 // those that name one file, and print that alone
 const NAMED = ['git show START:apps/old/.env', 'git cat-file -p START:apps/old/.env', 'git show HEAD~1 -- apps/old/.env', 'git log -p -- apps/old/.env', 'git diff START HEAD -- apps/old/.env', 'git diff START HEAD -- apps/old/.env | tail -n +6', 'git blame START -- apps/old/.env', 'git blame -s START -- apps/old/.env', 'git archive START apps/old/.env | tar -xO', 'F=apps/old/.env; git show "START:$F"', 'show() { git show "START:$1"; }; show apps/old/.env', 'while read -r f; do git show "START:$f"; done <<< apps/old/.env',
@@ -86,7 +88,7 @@ export async function unlearnt({ plugin, seed, count }) {
     let printed = 0, words = 0, others = 0
     await inTurn(Array.from({ length: count }, (_, i) => {
       // a third names its file, and prints nothing else
-      const isAlone = !upTo(3), first = isAlone ? '' : pick(FIRST), show = pick(isAlone ? NAMED : SHOW), then = pick(THEN), isAll = first && upTo(2), all = isAll ? first + show : show
+      const isAlone = !upTo(3), first = pick(isAlone ? BESIDE : FIRST), show = pick(isAlone ? NAMED : SHOW), then = pick(THEN), isAll = first && upTo(2), all = isAll ? first + show : show
       const command = (isAll ? '' : first) + pick(ON)(all, then, `o.${i}`)
       return { command: command.replaceAll('START', start.slice(0, 9)).replaceAll('HASH', hash), isWhole: !then, isAlone }
     }), async ({ command, isWhole, isAlone }) => {

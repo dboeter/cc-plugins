@@ -31,9 +31,9 @@ const byWord = (line: string) => /\[-.*?-\]|\{\+.*?\+\}/.test(line) ? [line.repl
 const MIXED = /(?<!^|[\s="'`+-]|-\]|\+\})(?:\[-|\{\+)|(?:-\]|\+\})(?!\[-|\{\+|[\s"'`]|$)/
 const versionsOf = (line: string, isColoured: boolean) => MIXED.test(line) ? [...byWord(line), isColoured ? line.replace(/\[-|-\]|\{\+|\+\}/g, '') : line] : byWord(line)
 const OWN = /^(?:export\s+)?[A-Za-z_][\w.-]*=/
-// A key wherever it stands on a line, but in a URL's query: `echo "it was $(git show …)"` has text before the first, `paste -sd,`
-// puts a comma between them, JSON a `\n`, and a patch has a line from above the change in `@@ -9,7 +9,7 @@ KEY=value`.
-const ANY_KEY = /(?:(?<![\w.?&\\])|(?<=\\[nrt]))(?:export\s+)?[A-Za-z_][\w.-]*=(?=\S)/g
+// A key wherever it stands on a line: `echo "it was $(git show …)"` has text before the first, `paste -sd,` puts a comma between them,
+// JSON a `\n`, and a patch has a line from above the change in `@@ -9,7 +9,7 @@ KEY=value`.
+const ANY_KEY = /(?:(?<![\w.\\])|(?<=\\[nrt]))(?:export\s+)?[A-Za-z_][\w.-]*=(?=\S)/g
 const KEY_AFTER = /[\s;,|&](?:[+-] ?)?(?:export\s+)?[A-Z][A-Z0-9_]*=/
 // A value without quotes, where other text can go on right behind it: up to a blank (a tab can be `^I`, as `cat -A` has it), a quote,
 // a tag or an escape, or to a separator with another key behind it, and without what closes a sentence, a bracket or a change in
