@@ -895,6 +895,31 @@ test('a password with shell characters is quoted for where it stands, or stays o
   // in backticks a backslash means something else, so a value that needs one is not typed in
   expect(forms('a `b "' + p + '"`', 'x`y')).toEqual(['a `b "' + p + '"`', undefined])
 })
+test('a value is itself where bash could take it, or what it stands behind, for more', () => {
+  const p = ph('PW'), forms = (cmd: string, v: string) => [withVars(cmd, () => v, () => 'REDACT_1'), filledIn(cmd, () => v)]
+  // an escape in $'…' that could go on into it, or that has bash leave out the rest
+  for (const e of ['\\x', '\\x4', '\\x{4', '\\1', '\\04', '\\u12', '\\U0001f60', '\\c', '\\0', 'a\\0b', "\\'", '\\\\x4']) expect([e, ...forms(`a $'k${e}${p}'`, '41')]).toEqual([e, `a $'k${e}'"${p}"$''`, `a $'k${e}'$'41'`])
+  expect(forms(`a $'k\\n' $'${p}\\x4'`, '41')).toEqual([`a $'k\\n' $''"${p}"$'\\x4'`, "a $'k\\n' $'41\\x4'"])
+  // digits before a redirect, a name behind a `~`, and the end of a list
+  for (const [before, v, after] of [['a ', '1234', '>x'], ['a ', '0', '<x'], ['a 1', '2', '>>x'], ['a ', '12', '3>x'], ['a ~', 'root', ''], ['a ~ro', 'ot', '/x'], ['a x=~+', '1', ''], ['a {1..', '5', '}'], ['a {1..\\\n', '5', '}'], ['a {', '1', '..5}']] as const) expect([before, ...forms(before + p + after, v)]).toEqual([before, before + p + after, `${before}'${v}'${after}`])
+  for (const [before, v, after] of [['a ', '1234', ' >x'], ['a ', '12', '&>x'], ['a ', '12a', '>x'], ['a "~" ', 'root', '']] as const) expect([before, ...forms(before + p + after, v)]).toEqual([before, before + p + after, before + v + after])
+  expect(filledIn(`a \${x:-~ro${p}}`, () => 'ot')).toBe(undefined)
+  // behind the `=~` of `[[`, where a password is seldom a regex that finds itself
+  for (const [at, v, isText] of [['§', 'Pa$$w0rd', true], ['§', 'p(1', true], ['^§$', 'a+b', true], ['(b|§)', 'e.g', true], ['"x y"§', 'a^b', true], ["'x y'§", 'a^b', true], ['x\\ y§', 'a^b', true], ['§', 'sk-a_b:1', false]] as const) {
+    const of = (text: string) => `[[ $x =~ ${at.replace('§', () => text)} ]]`
+    expect([at, v, ...forms(of(p), v)]).toEqual([at, v, of(isText ? `"${p}"` : p), of(isText ? `'${v}'` : v)])
+  }
+  expect(forms(`[[ $x =~ y && ${p} ]]`, 'a+b')).toEqual([`[[ $x =~ y && ${p} ]]`, '[[ $x =~ y && a+b ]]'])
+  // in a pattern, and in what takes the place of what one finds: in quotes it is text
+  for (const at of ['${x/§/_}', '"${x/§/_}"', '"${x/y/§}"', '"${x#a§}"', '"${x%§}"', '"${x/"y"§/_}"']) for (const [v, isText] of [['p&q', true], ['p[1]s?', true], ['%p', true], ['#p', true], ['a\\b', true], ['W0rd', false]] as const) expect([at, v, ...forms(`a ${at.replace('§', () => p)}`, v)]).toEqual([at, v, `a ${at.replace('§', () => isText ? `"${p}"` : p)}`, undefined])
+  expect(forms(`a "\${x/"${p}"/_}"`, 'p&[q]')).toEqual([`a "\${x/"${p}"/_}"`, undefined])
+  expect(forms(`a "\${x/"${p}"/_}"`, 'W0rd')).toEqual([`a "\${x/"${p}"/_}"`, 'a "${x/"W0rd"/_}"'])
+  // where redact can't read the command, none of these is typed in, and a plain word only where it can be no more than that
+  for (const [at, v, isPlain] of [[`$'\\x4§'`, '1', false], ['§>x', '12', true], ['§2>x', '1', true], ['~ro§', 'ot', false], ['[[ $x =~ § ]]', 'a+b', true], ['{1..\\\n§}', '5', false]] as const) {
+    const cmd = `echo \`a \\$b\` ${at.replace('§', () => p)}`
+    expect([at, typedIn(cmd, () => v), typedIn(cmd, () => 'W0rd')]).toEqual([at, undefined, isPlain ? cmd.replace(p, 'W0rd') : undefined])
+  }
+})
 
 // Bash works out what stands in arithmetic or an array's index once it has the value, so what is no plain word there could be read as more.
 test('a value that is no plain word stays out of arithmetic and the index of an array', () => {

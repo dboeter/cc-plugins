@@ -2,7 +2,7 @@
 // no match, at once and with no error. A group with a repeat in it can split one text in many ways, `(?:\w+\s?)+` a `word` as
 // w-ord, wo-rd, w-o-rd and so on, and runs out behind 26 letters in a row. With something the inner repeat can't match between
 // its rounds, as the `\s` of `(?:\w+\s)+`, there is one way to split it, and only thousands of rounds in a row are too many. Such
-// a rule is found by its pattern (`search`), and by trying it: on a text made from the pattern itself, behind other text (`loses`).
+// a rule is found by its pattern (`splits`), and by trying it: on a text made from the pattern itself, behind other text (`loses`).
 
 // the ASCII characters a piece can match, and one place for all others
 type Chars = boolean[]
@@ -10,14 +10,13 @@ const ALL = 129
 const chars = (f: (c: string) => boolean, others: boolean): Chars => Array.from({ length: ALL }, (_, i) => i < 128 ? f(String.fromCharCode(i)) : others)
 const not = (a: Chars): Chars => a.map(x => !x)
 const both = (a: Chars, b: Chars): Chars => a.map((x, i) => x || b[i]!)
-const meets = (a: Chars, b: Chars) => a.some((x, i) => x && b[i])
 const NONE = chars(() => false, false)
 const WORD = chars(c => /\w/.test(c), false)
 const CLASSES: Record<string, Chars> = { w: WORD, d: chars(c => /\d/.test(c), false), s: chars(c => /\s/.test(c), true) }
 const classOf = (c: string): Chars | undefined => CLASSES[c] ?? (CLASSES[c.toLowerCase()] && not(CLASSES[c.toLowerCase()]!))
 
-// a piece of a pattern: characters or a group's alternatives, how often it repeats, a \b, or what a lookaround looks for
-type Piece = { set?: Chars; ways?: Piece[][]; min: number; max: number; edge?: true; look?: Piece[][]; isBehind?: boolean }
+// a piece of a pattern: characters or a group's alternatives, how often it repeats, a \b (1) or \B (2), or what a lookaround looks for
+type Piece = { set?: Chars; ways?: Piece[][]; min: number; max: number; edge?: 1 | 2; look?: Piece[][]; isBehind?: boolean }
 
 const parse = (src: string, isCaseless: boolean): Piece[][] => {
   let i = 0
@@ -72,7 +71,7 @@ const parse = (src: string, isCaseless: boolean): Piece[][] => {
         if (/[=!]$/.test(head)) { way.push({ min: 0, max: 1, look: inner, isBehind: head === '?<=' }); continue }
         piece.ways = inner
       } else if (c === '\\') {
-        if (src[i] === 'b' || src[i] === 'B') { i++; way.push({ min: 1, max: 1, edge: true }); continue }
+        if (src[i] === 'b' || src[i] === 'B') { way.push({ min: 1, max: 1, edge: src[i++] === 'b' ? 1 : 2 }); continue }
         // a backreference, of any text; `\k` is one where the pattern has a group of that name, and else the letter
         const back = /^(?:[1-9]|k<([^>]*)>)/.exec(src.slice(i))
         if (back && (back[1] === undefined || src.includes(`(?<${back[1]}>`))) { i += back[0].length; piece.set = NONE; piece.min = 0 }
@@ -93,33 +92,82 @@ const parse = (src: string, isCaseless: boolean): Piece[][] => {
   return alternatives()
 }
 
-// every character a piece can hold
-const holds = (p: Piece): Chars => p.edge || p.look ? NONE : p.set ?? p.ways!.flat().reduce((a, x) => both(a, holds(x)), NONE)
-// whether a piece can be no more than characters of `set`
-const within = (p: Piece, set: Chars): boolean => p.min === 0 || (p.edge ? !(meets(set, WORD) && !meets(set, not(WORD))) : p.set ? meets(p.set, set) : p.ways!.some(w => w.every(x => within(x, set))))
-// Whether rounds of these alternatives can split one text in more ways than one: a repeat in one with nothing around it
-// that it can't match itself, or two that both match the same single character.
-const isLoose = (group: Piece[][]): boolean => { const ways = group.flatMap(inlined); return ways.some(way => way.some((p, i) => p.max > 1 && p.max > p.min && way.every((q, j) => j === i || within(q, holds(p)))))
-  || ways.some((a, i) => ways.some((b, j) => j > i && [a, b].every(w => w.filter(p => p.min > 0).length === 1) && meets(holds(a.find(p => p.min > 0)!), holds(b.find(p => p.min > 0)!)) && [a, b].every(w => w.every(p => !p.edge && !p.ways)))) }
-const search = (ways: Piece[][], least: number): boolean => ways.flat().some(p => (!!p.ways && ((p.max >= least && isLoose(p.ways)) || search(p.ways, least))) || (!!p.look && search(p.look, least)))
-// an alternative without the groups in it that stand once, each of their alternatives in its place: `(\w+)\s?` is `\w+\s?`
-const inlined = (way: Piece[]): Piece[][] => way.reduce<Piece[][]>((all, p) => {
-  const inner = p.ways && p.min === 1 && p.max === 1 ? p.ways.flatMap(inlined) : [[p]]
-  return all.length * inner.length > 64 ? all.map(a => [...a, p]) : all.flatMap(a => inner.map(x => [...a, ...x]))
-}, [[]])
+// ---- By the pattern
+
+// A part of a pattern, as the places in it that take a character: the ones it can start and end with, each with what has to be true between
+// it and what stands next to it (a \b or \B), and that alone for each way through the part that takes no text.
+type Way = [place: number, edge: number]
+type Part = { first: Way[]; last: Way[]; empty: number[] }
+const NOTHING: Part = { first: [], last: [], empty: [0] }
+// a place reached in more than two ways tells no more than one reached in two
+const few = <T,>(ways: T[]) => { const seen = new Map<string, number>(); return ways.filter(w => { const id = String(w), n = seen.get(id) ?? 0; seen.set(id, n + 1); return n < 2 }) }
+const bits = (set: Chars) => BigInt(`0b${set.map(Number).join('')}`)
+const WORDS = bits(WORD)
+
+// Whether a text can be split in more and more ways the longer it is: where two ways through a group that repeats part at one place, take
+// the same characters, and come together again, every round doubles how many there are. A group that repeats `least` times or more
+// counts as one that goes on for ever. A pattern with more than 300 places is not told like this, as that would take long.
+const splits = (pattern: Piece[][], hasEdge: boolean, least: number): boolean => {
+  // the characters of each place, and the places that can come next, once for each way there
+  const sets: bigint[] = [], next: number[][] = []
+  const link = (last: readonly Way[], first: readonly Way[]) => {
+    for (const [p, e] of last) for (const [q, f] of first) if (!(e | f) || (e | f) === (!(sets[p]! & WORDS) === !(sets[q]! & WORDS) ? 2 : 1)) next[p]!.push(q)
+  }
+  const then = (a: Part, b: Part): Part => {
+    link(a.last, b.first)
+    const past = (ways: Way[], empty: number[]) => empty.flatMap(e => ways.map(([p, f]): Way => [p, e | f]))
+    return { first: few([...a.first, ...past(b.first, a.empty)]), last: few([...b.last, ...past(a.last, b.empty)]), empty: few(a.empty.flatMap(e => b.empty.map(f => e | f))) }
+  }
+  const line = (way: Piece[]) => way.map(times).reduce(then, NOTHING)
+  const either = (parts: Part[]): Part => ({ first: few(parts.flatMap(p => p.first)), last: few(parts.flatMap(p => p.last)), empty: few(parts.flatMap(p => p.empty)) })
+  const once = (p: Piece): Part => {
+    if (sets.length > 300) return NOTHING
+    if (p.ways) return either(p.ways.map(line))
+    // letters and other characters each in a place of their own, where a \b can tell them apart
+    const all = bits(p.set!), ways = (hasEdge ? [all & WORDS, all & ~WORDS] : [all]).filter(Boolean).map((set): Way => { sets.push(set); next.push([]); return [sets.length - 1, 0] })
+    return { first: ways, last: ways, empty: [] }
+  }
+  const times = (p: Piece): Part => {
+    if (p.edge) return { first: [], last: [], empty: [p.edge] }
+    // what a lookaround looks for is a pattern of its own
+    if (p.look) { p.look.forEach(line); return NOTHING }
+    const isLoop = p.max >= (p.ways ? least : 40) && !(p.set && p.max === p.min), most = Math.min(p.max, 60), min = Math.min(p.min, p.ways && isLoop ? 1 : 60)
+    const all = Array.from({ length: isLoop ? Math.max(min, 1) : min }, () => once(p))
+    if (isLoop) { const end = all.at(-1)!; link(end.last, end.first); if (!min) all[0] = { ...end, empty: [0] } }
+    // a round more than it has to have is never an empty one
+    let more = NOTHING
+    if (!isLoop) for (let i = min; i < most; i++) more = { ...then({ ...once(p), empty: [] }, more), empty: [0] }
+    return [...all, more].reduce(then, NOTHING)
+  }
+  pattern.forEach(line)
+  if (sets.length > 300) return false
+  // where a place leads to in the end, and the ways from it that lead back to it
+  const ends = next.map(to => { const all = new Set(to); for (const q of all) for (const r of next[q]!) all.add(r); return all })
+  const round = next.map((to, p) => to.filter(q => ends[q]!.has(p)))
+  // from each place on, two ways side by side
+  const seen = new Set<number>(), pairs = next.map((_, p) => [p, p] as const)
+  for (const [a, b] of pairs) for (const [i, x] of round[a]!.entries()) for (const y of a === b ? round[b]!.slice(i + 1) : round[b]!) {
+    if (!(sets[x]! & sets[y]!)) continue
+    if (x === y) return true
+    const id = x * sets.length + y
+    if (!seen.has(id)) { seen.add(id); pairs.push([x, y]) }
+  }
+  return false
+}
 
 // ---- Trying it
 
-// A text a pattern matches: of each piece `times` rounds where it may repeat, and the `nth` of its alternatives and characters.
+// A text a pattern matches: of each piece `times` rounds where it may repeat, and the `nth` of its alternatives and characters. It is
+// cut off after some 5000 characters.
 const LETTERS = [...'aB1x_-. /:=@,;"\'\t\n'].map(c => c.charCodeAt(0))
-const sample = (ways: Piece[][], times: number, nth: number): string => {
+const sample = (ways: Piece[][], times: number, nth: number, room = { left: 5000 }): string => {
   const way = ways[nth % ways.length] ?? []
   return way.map(p => {
-    if (p.look) return p.isBehind ? sample(p.look, times, nth) : ''
-    if (p.edge) return ''
+    if (p.look) return p.isBehind ? sample(p.look, times, nth, room) : ''
+    if (p.edge || (room.left -= p.set ? 1 : 0) < 0) return ''
     const rounds = Math.min(p.max, Math.max(p.min, p.min === 0 && nth % 2 ? 0 : p.max > 1 ? times : 1), 200)
     const fits = p.set ? LETTERS.filter(c => p.set![c]) : [], c = p.set ? fits[nth % 3] ?? fits[0] ?? p.set.findIndex(Boolean) : 0
-    return Array.from({ length: rounds }, () => p.set ? (c >= 0 && c < 128 ? String.fromCharCode(c) : c === 128 ? 'é' : '') : sample(p.ways!, times, nth)).join('')
+    return Array.from({ length: rounds }, () => p.set ? (c >= 0 && c < 128 ? String.fromCharCode(c) : c === 128 ? 'é' : '') : room.left > 0 ? sample(p.ways!, times, nth, room) : '').join('')
   }).join('')
 }
 // ordinary text to stand in front, and what a repeated group of the pattern itself matches, again and again
@@ -129,17 +177,26 @@ const groups = (ways: Piece[][]): Piece[] => ways.flat().flatMap(p => [...p.ways
 // up. One that does not takes some 15 ms for this, and hours for others. The quickest of three, as anything can take long once.
 let quick: boolean | undefined
 const isQuick = () => quick ??= [0, 0, 0].some(() => { const at = Date.now(); /(?:\w+\s?)+=/.test(`${'a'.repeat(21)}! a=`); return Date.now() - at < 3 })
-// Whether the pattern does not find a match of its own any more once other text stands before it. One that needs what stands
-// before it, as `^KEY=`, does not find it behind a short text either, and tells nothing.
+// Whether the engine reports no match in a text made from the pattern itself, behind other text, where the pattern does match if it is
+// tried at that very place.
 const loses = (src: string, ways: Piece[][], isCaseless: boolean): boolean => {
-  const re = new RegExp(src, isCaseless ? 'gdi' : 'gd'), repeated = groups(ways)
+  const [re, here] = ['g', 'y'].map(f => new RegExp(src, isCaseless ? `${f}i` : f)) as [RegExp, RegExp], repeated = groups(ways)
   if (!repeated.length) return false
-  const ends = (text: string, end: number) => { re.lastIndex = 0; for (let m, left = 50; left-- && (m = re.exec(text));) { if (m.index + m[0].length >= end) return true; if (!m[0]) re.lastIndex++ } return false }
+  // `at`: where the match of its own starts
+  const isLost = (text: string, at: number) => {
+    let from = 0
+    for (let left = 50; left-- && from <= at;) {
+      re.lastIndex = from
+      const m = re.exec(text)
+      if (!m) { here.lastIndex = at; return here.test(text) }
+      from = m.index + (m[0].length || 1)
+    }
+    return false
+  }
   const own = repeated.slice(0, 6).flatMap(p => [0, 1, 2].flatMap(nth => [2, 4].map(times => { const one = sample(p.ways!, times, nth); return one ? one.repeat(Math.ceil(160 / one.length)) : '' }))).filter(Boolean)
   for (const times of [1, 3]) for (let nth = 0; nth < 4; nth++) {
-    const text = sample(ways, times, nth)
-    if (!text || !ends(text, text.length)) continue
-    for (const gap of ['! ', '\n']) if (ends(`x${gap}${text}`, 1 + gap.length + text.length)) for (const before of [...BEFORE, ...own]) if (!ends(before + gap + text, before.length + gap.length + text.length)) return true
+    const text = sample(ways, times, nth), start = text.search(re)
+    if (start >= 0) for (const gap of ['! ', '\n']) for (const before of [...BEFORE, ...own]) if (isLost(before + gap + text, before.length + gap.length + start)) return true
   }
   return false
 }
@@ -150,7 +207,7 @@ export const canMiss = (src: string, isCaseless = false): boolean => {
   const id = `${isCaseless} ${src}`, was = told.get(id)
   if (was !== undefined) return was
   let is = false
-  try { const ways = parse(src, isCaseless); is = search(ways, 4) || (isQuick() ? loses(src, ways, isCaseless) : search(ways, 2)) } catch {}
+  try { const ways = parse(src, isCaseless), hasEdge = /\\b/i.test(src); is = splits(ways, hasEdge, 4) || (isQuick() ? loses(src, ways, isCaseless) : splits(ways, hasEdge, 2)) } catch {}
   if (told.size > 500) told.clear()
   told.set(id, is)
   return is

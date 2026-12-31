@@ -16,13 +16,13 @@ registerHooks({ resolve: (name, context, next) => next(/^\.\/[\w-]+$/.test(name)
 
 const PH = '${' + 'REDACT_7:?KEY}', ESC = '${!' + 'REDACT_7:?KEY}'
 // values that mean something to bash, or run on into what stands before them
-const VALUES = ['W0rd-9x', "it's-4Secret", 'Pa$$w0rd9x', 'ab$HOME-12cd', 'ab"cd-12ef', 'ab\\\\cd-12ef', 'x$(echo RAN)9a', 'x$(kill -9 $$)9a', 'x[$(kill -9 $$)]', 'x`kill -9 $$`9a', 'x`kill -9 $$ #', '1)) ; echo RAN; ((1', 'a`echo RAN`b', `it's"$x`, 'a b  c', '*', '[a-z]*', 'x;y&z|a>b<c(d)', '#x y', '{a,b}', '~', 'E', 'a\nE\necho RAN\nb', 'X\necho RAN', 'echo RAN\nE', 'E) ; echo RAN; (true', 'X) ; echo RAN; (true', 'E \\\nX\necho RAN', 'a\\\nb', 'x\\', '-x\t1', '!!']
+const VALUES = ['W0rd-9x', "it's-4Secret", 'Pa$$w0rd9x', 'ab$HOME-12cd', 'ab"cd-12ef', 'ab\\\\cd-12ef', 'x$(echo RAN)9a', 'x$(kill -9 $$)9a', 'x[$(kill -9 $$)]', 'x`kill -9 $$`9a', 'x`kill -9 $$ #', '1)) ; echo RAN; ((1', 'a`echo RAN`b', `it's"$x`, 'a b  c', '*', '[a-z]*', 'x;y&z|a>b<c(d)', '#x y', '{a,b}', '~', 'E', 'a\nE\necho RAN\nb', 'X\necho RAN', 'echo RAN\nE', 'E) ; echo RAN; (true', 'X) ; echo RAN; (true', 'E \\\nX\necho RAN', 'a\\\nb', 'x\\', '-x\t1', '!!', '41', '5', 'ot', 'a.b+c', 'p(1|^x$', 'p&q', '%p[1]s?']
 // The word in a value's place, a dot in front so bash reads none of it as part of the `$x`, `$$` or `~` before it. Behind a
 // backslash it has a `$` in front, as the placeholder has: outside single quotes the backslash goes with it.
 const WORD = '.WORD.', BEHIND = '$.BEHIND.'
 const typed = (cmd, p) => cmd.split(p).reduce((a, b) => a + (/\\*$/.exec(a)[0].length % 2 ? BEHIND : WORD) + b)
 const swapped = (out, v) => out.replaceAll(BEHIND, () => v).replaceAll(WORD, () => v)
-const WORDS = ['a', 'b1', '-x', '=', 'k:', '#', 'a#b', '', ' ', '\\ ', '\\$', '\\\\', '\\"', "\\'", '\\\n', '$', '$$', '$x', '${x}', '${x:-"d e"}', "${x:-'d'}", '${x:-${HOME}}', '${HOME//\\//_}', "${x:-it's}", '$((1+2))', '$((1 << 4))', '\\', '{a,b}', '~', '%s', '\t', '!', 'E', 'X']
+const WORDS = ['a', 'b1', '-x', '=', 'k:', '#', 'a#b', '', ' ', '\\ ', '\\$', '\\\\', '\\"', "\\'", '\\\n', '$', '$$', '$x', '${x}', '${x:-"d e"}', "${x:-'d'}", '${x:-${HOME}}', '${HOME//\\//_}', "${x:-it's}", '$((1+2))', '$((1 << 4))', '\\', '{a,b}', '~', '%s', '\t', '!', 'E', 'X', '\\x4', '\\u12', '{1..', '~ro']
 
 // a linear congruential generator, so a seed gives the same commands every time
 export const random = seed => {
@@ -55,6 +55,11 @@ const maker = seed => {
         return `; cat <<${dash}${word}\n${pick(['', '\t', 'E', 'E\\\n', 'E \\\n'])}${upTo(3) ? some(p, 3) : `a $(echo ${part(p, depth + 1)}) b`}${pick(['', '', 'X'])}\n${dash && upTo(2) ? '\t' : ''}${end}\necho `
       },
       () => ` ${word()} `,
+      () => ` ${pick(['', '1', word()])}${p}${pick(['', '2'])}${pick(['>', '>>'])}/dev/stdout `,
+      // in a pattern, and in what takes the place of what one finds
+      () => `; y=a${p}Q; echo "\${y/${p}/_} \${y#a${p}} \${y%"${p}"Q} \${y/Q/${p}}"; echo `,
+      // a value is text behind `=~` too, so it matches itself
+      () => `; [[ "a${p}b" =~ ${pick(['', 'a', '^a'])}${p}${pick(['', 'b', 'b$'])} ]] && echo same || echo other; echo `,
       () => whole ? `"\`echo ${part(p, 3)}\`"` : `\`echo ${part(p, 3)}\``,
       // as the word of another expansion, which bash uses or leaves out
       () => { const of = pick([p, `a${p}`, `${p}b`, `"${p}"`, `"${some(p, 2).replaceAll('"', '')}"`, `\${y:-${p}}`, `"$(echo ${part(p, 3)})"`]), use = `\${${pick(['x:-', 'x-', whole ? 'x:-' : 'y:=', 'HOME:+', 'HOME:-'])}${of}}`; return upTo(2) ? `"${use}"` : use },
@@ -103,12 +108,12 @@ export async function fuzz({ plugin, seed, count }) {
   const checks = []
   for (let i = 0; i < count; i++) {
     const p = i % 4 === 3 ? ESC : PH, v = VALUES[i % VALUES.length], cmd = make(p, /[\s*?[\]]/.test(v))
-    // a break put in the middle of a placeholder leaves another expansion of its variable
-    if (!cmd.includes(p) || cmd.replaceAll(p, '').includes('REDACT_7')) continue
+    // a break or a backslash put in the middle of a placeholder leaves another expansion of its variable
+    if (!cmd.includes(p) || cmd.replaceAll(p, '').replaceAll('\\', '').includes('REDACT_7')) continue
     // bash 5.3 splits what a substitution prints otherwise with a bare `$` after it in the same word, as the plain word has it
     if (/[)`]\S*\$\$+\{!?REDACT/.test(cmd)) continue
-    // a value is the same behind a backslash as elsewhere, which a `case` can tell, while the plain word is not
-    if (cmd.includes('; case ') && typed(cmd, p).includes(BEHIND)) continue
+    // a value is the same behind a backslash as elsewhere, which a `case` and a pattern can tell, while the plain word is not
+    if (/; case |=~ |; y=/.test(cmd) && typed(cmd, p).includes(BEHIND)) continue
     if (p === ESC) {
       const text = asText(cmd)
       // `${x@P}` and an index are there to have bash expand a text
@@ -123,11 +128,11 @@ export async function fuzz({ plugin, seed, count }) {
     for (const how of Object.keys(forms)) if (forms[how] !== undefined) sure[how]++
     if (Object.values(forms).every(f => f === undefined)) continue
     // In arithmetic, as an array's index, the plain word is worked out as another text than the value. The command as it is written
-    // tells there what a value gives, where bash expands each placeholder and does not split it, and else only that nothing in it runs.
-    const isSum = /\bsum\b[^]*REDACT|(?:[ ;{]a\[|=\(\[|\$\[|\[\[ |let "n=|-i n=)[^\]\n]*REDACT|\$\(\((?:1\+[^)\n]*|[(]?(?:echo|cat)[^]*)REDACT/.test(cmd)
+    // tells there what a value gives, where redact runs it like that, and else only that nothing in it runs.
+    const isSum = /\bsum\b[^]*REDACT|(?:[ ;{]a\[|=\(\[|\$\[|\[\[ (?![^\]\n]*=~)|let "n=|-i n=)[^\]\n]*REDACT|\$\(\((?:1\+[^)\n]*|[(]?(?:echo|cat)[^]*)REDACT/.test(cmd)
     if (isSum) {
       checks.push(async () => {
-        const want = expands(cmd) && !/[\s*?[\]\\]|[@+!]\(/.test(v) ? await run(cmd, v) : undefined, all = await Promise.all(Object.entries(forms).filter(([, f]) => f !== undefined).map(async ([how, f]) => ({ how, f, ...await run(f, how === 'inVariable' ? v : 'NOT HERE') })))
+        const want = forms.inVariable === cmd ? await run(cmd, v) : undefined, all = await Promise.all(Object.entries(forms).filter(([, f]) => f !== undefined).map(async ([how, f]) => ({ how, f, ...await run(f, how === 'inVariable' ? v : 'NOT HERE') })))
         return all.filter(g => g.code === 'SIGKILL' || /^RAN$|xRAN9a/m.test(g.out) || (want && (g.out !== want.out || g.code !== want.code))).map(g => ({ cmd, value: v, [g.how]: g.f, got: g.out, code: g.code, want: want?.out }))
       })
       continue

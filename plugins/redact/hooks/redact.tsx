@@ -432,7 +432,7 @@ export const mask = (text: string, h: Held, patterns: readonly Pattern[], isKept
 // What keeps a pattern from knowing a value, as JSON, a URL, markdown or a regex writes the text around it: a backslash before a symbol
 // of keys, addresses, hosts and phone numbers (`sk\_live`, `db\.internal`), an escape that ends right before a word (`\nhunter2`,
 // `%3Dhunter2`), and a `_` on each side of words in italics.
-const SLASHES = /\\+(?=[_\-.:@%+()\/])/g
+const SLASHES = /(?<!\\)\\+(?=[_\-.:@%+()\/])/g
 const ESCAPE = '(?<!\\\\)\\\\+(?:[bfnrt]|u[\\dA-Fa-f]{4})|%(?:25){0,3}[\\dA-Fa-f]{2}'
 // What stands around a short value where it is no part of a longer word: no letter, digit or `_`, but the end of an escape or of a colour
 // code, or a `_` that opens or closes italics; nine of those in a row are no part of a word, and to look further takes the square of a

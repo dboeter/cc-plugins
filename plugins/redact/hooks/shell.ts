@@ -150,9 +150,12 @@ const spots = (cmd: string): Spot[] | undefined => {
     return to
   }
   const quoted = (i: number, end: number): number => {
+    // in quotes of its own a value is text, in a pattern too
+    const was = nest
+    if (nest === 'part') nest = 'word'
     for (; i < end; i++) {
       const c = cmd[i]!
-      if (c === '"') return i
+      if (c === '"') { nest = was; return i }
       if (c === '\\') i = slash(i, 'dq')
       else if (c === '`') i = ticks(i, end)
       else if (c === '$') i = dollar(i, end, 'dq')
@@ -304,6 +307,14 @@ const nameBefore = (s: string) => /(?<![\\$])(?:\\[\\$]|\$(?:\$|(?=\\)))*\$([A-Z
 // a text with each line that ends in a backslash joined with the next
 const joined = (s: string) => s.replace(/(?<!\\)((?:\\\\)*)\\\n/g, '$1')
 const word = (v: string) => !v.includes("'") ? `'${v}'` : !LIVE.test(v) ? `"${v}"` : `'${v.replaceAll("'", "'\\''")}'`
+// a word that starts with a `~`, which a value could make a person's folder
+const TILDE = /~[\w.+-]*$/
+// Behind the `=~` of `[[` bash reads what has no quotes as a regex, and a password with a `$` or a `(` in it is one that does not match itself.
+// A value is text there too, as everywhere.
+const BEHIND_MATCH = /=~\s+(?:\\[^]|'[^']*'|"(?:[^"\\]|\\[^])*"|[^\s\\'"])*$/
+const isRegex = (near: string, v: string) => /[^\w\/:@%=-]/.test(v) && BEHIND_MATCH.test(near)
+// digits right before a `<` or `>` are the number of a file, in `echo 12>x`; `next`: what stands behind the value
+const isFileNumber = (v: string, next: string) => /^\d+[<>]/.test(v + next.slice(0, 20))
 
 // A command with each escaped placeholder as the text it stands for, quoted so bash prints it, and each live one as `live`
 // has it: undefined where that can't be written there.
@@ -361,12 +372,13 @@ export const withVars = (cmd: string, held: (p: string) => string | undefined, n
       { from: d.from, to: d.to, text: (d.joins ? joined(cmd.slice(d.from, d.to)) : cmd.slice(d.from, d.to)).split(PH_SPLIT).map((t, i) => i % 2 ? t : t.replace(/[$`\\]/g, '\\$&')).join('') }]))
     all = spots(cmd)
   }
-  return all && render(cmd, all, (s, p) => {
+  return all && render(cmd, all, (s, p, before) => {
     const v = held(p), n = name(p)
     if (v === undefined || n === undefined || (s.nest === 'sum' && !INERT.test(v))) return undefined
     const ref = `\${${n}:?${labelOf(p)}}`
-    // bare, bash splits a value at its blanks and matches it against file names
-    if (s.how === 'sh') return { text: /[\s*?[\]\\]|[@+!]\(/.test(v) ? `"${ref}"` : ref }
+    // Bare, bash splits a value at its blanks and matches it against file names. In `${x/a/b}` and its kin it is a pattern, one that starts
+    // with a `%` or a `#` for an end of the text alone, or is put in with what was found in place of each `&`.
+    if (s.nest === 'part' ? !INERT.test(v) || v[0] === '%' : s.how === 'sh' && (/[\s*?[\]\\]|[@+!]\(/.test(v) || isRegex(before.slice(-500), v))) return { text: `"${ref}"` }
     if (s.how === 'ansi') return { text: `'"${ref}"$'` }
     if (s.how !== 'sq') return { text: ref }
     // out of the single quotes, and none left empty
@@ -384,15 +396,18 @@ export const filledIn = (cmd: string, held: (p: string) => string | undefined): 
     if (v === undefined || (s.nest === 'sum' && !INERT.test(v)) || s.docs.some(d => d.tabs && v.includes('\t'))) return undefined
     if (s.how === 'raw') return { text: v }
     if (s.how === 'sq') return { text: v.replaceAll("'", "'\\''") }
-    if (s.how === 'ansi') return { text: v.replace(/[\\']/g, '\\$&') }
-    const near = before.slice(-500), name = nameBefore(near)
-    if (name !== nameBefore(joined(near))) return undefined
-    if (s.nest) return s.nest !== 'part' && INERT.test(v) && !name && !near.endsWith('~') ? { text: v } : undefined
+    // an escape before it could go on into the value, as `\x4` does, or have bash leave out all that follows, as `\0` does: the value
+    // gets quotes of its own there
+    if (s.how === 'ansi') return { text: (before.slice(before.lastIndexOf("$'")).includes('\\') ? "'$'" : '') + v.replace(/[\\']/g, '\\$&') }
+    const near = joined(before.slice(-500)), name = nameBefore(near)
+    if (name !== nameBefore(before.slice(-500))) return undefined
+    const isInert = INERT.test(v) && !name && !TILDE.test(near) && !isRegex(near, v)
+    if (s.nest) return s.nest !== 'part' && isInert ? { text: v } : undefined
     if (s.how === 'doc') {
       const text = v.replace(/[$`\\]/g, '\\$&')
       return name ? { text: `{${name}}${text}`, from: before.length - name.length } : { text }
     }
-    if (s.how === 'sh') return { text: INERT.test(v) && !name && !/~$|\{\S*$/.test(near) ? v : word(v) }
+    if (s.how === 'sh') return { text: isInert && !/\{\S*$/.test(near) && !isFileNumber(v, cmd.slice(s.to)) ? v : word(v) }
     if (!LIVE.test(v) && !name) return { text: v }
     return { text: v.includes("'") ? `${name ? '""' : ''}${v.replace(/[$`"\\]/g, '\\$&')}` : `"'${v}'"` }
   })
@@ -407,7 +422,7 @@ export const typedIn = (cmd: string, held: (p: string) => string | undefined): s
   let isInert = true
   const out = cmd.replace(PLAIN_PH, (p, _n, _label, at: number) => {
     const v = held(p) ?? '', near = joined(cmd.slice(Math.max(0, at - 500), at))
-    isInert &&= INERT.test(v) && !/[$~\\]$|\$\w+$|(?<!\$)\{\S*$|\$\{(?!\w+:?[-=+?])[^}]*$/.test(near)
+    isInert &&= INERT.test(v) && !/[$\\]$|\$\w+$|(?<!\$)\{\S*$|\$\{(?!\w+:?[-=+?])[^}]*$|\\(?:x\{?[\dA-Fa-f]*|[0-7]{1,3}|[uU][\dA-Fa-f]*|c)$/.test(near) && !TILDE.test(near) && !isRegex(near, v) && !isFileNumber(v, cmd.slice(at + p.length))
     return v
   })
   const ends = [...new Set([...cmd.matchAll(DELIMITER)].map(m => m[1]!.replace(/\\(.)|['"]/g, '$1')))]
