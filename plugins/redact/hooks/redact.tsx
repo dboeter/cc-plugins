@@ -1,5 +1,5 @@
 import type { AgentInfo, EngineInterface, Register, ToolCallResult } from 'claude-code'
-import { basesOf, envPathsIn, fitsGlob, folderOf, isEnvPath, isPlain, isSurelyEnv, join, looksThrough, mayBeEnv, openAt, parent, pathsIn, placed, printedBy, quotedPaths, reachOf, readings, removes, savedIds, savesOutput, type Reach, type Values } from './calls'
+import { basesOf, envPathsIn, fitsGlob, folderOf, getsFar, isEnvPath, isPatch, isPlain, isSurelyEnv, join, looksThrough, mayBeEnv, openAt, parent, pathsIn, placed, printedBy, quotedPaths, reachOf, readings, removes, savedIds, savesOutput, type Reach, type Values } from './calls'
 import { COMPOSE, ENV_FILE, TEMPLATE, composeEnvFiles, envValues, isEnvSecret, partsOf, type EnvValue } from './env'
 import { THEIRS, finder, holdsEntry, spellings, withhold, type Finder, type Judge } from './others'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, STAMPED, baseOf, holdsPh, labelOf, numberOf, stampOf, token } from './placeholder'
@@ -618,13 +618,13 @@ export const migrate = (t: string) => {
 // `rewritten` and `asked` name the shell calls now running whose command redact changed, and those a permission rule asks
 // about with their values in them; `reach` says how near a call came to the store, until its row is kept, `recorded` names
 // the calls whose row is made of a masked record, `tasks` has the command of an output that comes back later, by its id,
-// and `calls` what tool.call knew of a call now running. `again` has the folders whose env files are to be read again after
-// "forget all". `preamble` has the shell commands of a skill that is loading, by its name. `plans` has the plan files
-// Claude Code named, each with its time and size once settled. `allowed` are the permission rules as the settings were read
-// last. `unread` are the env files the person was told do not read, `pipes` those that are named pipes, `deaf` the ones of
-// these that gave no answer in time. `start` is the folder the session started in. `withheld` is why the person was last told
-// that a row was left out. `isWarned`: they were told that a signed request holds a value. `looked` has the texts of the last
-// request as they were masked.
+// `far` the files that hold what git, an archive or another machine printed, and `calls` what tool.call knew of a call now
+// running. `again` has the folders whose env files are to be read again after "forget all". `preamble` has the shell commands
+// of a skill that is loading, by its name. `plans` has the plan files Claude Code named, each with its time and size once
+// settled. `allowed` are the permission rules as the settings were read last. `unread` are the env files the person was told
+// do not read, `pipes` those that are named pipes, `deaf` the ones of these that gave no answer in time. `start` is the
+// folder the session started in. `withheld` is why the person was last told that a row was left out. `isWarned`: they were
+// told that a signed request holds a value. `looked` has the texts of the last request as they were masked.
 type Tab = 'session' | 'rules'
 // help and guide open Session with its help shown: the Help tab became a toggle on each tab
 const TABS: Record<string, Tab> = { '': 'session', show: 'session', session: 'session', rules: 'rules', patterns: 'rules', test: 'rules', guide: 'session', help: 'session' }
@@ -633,7 +633,7 @@ type Val = { text: string; label: string; ci: boolean; at: number }
 // The folders of the project that hold an env file, as last looked for, when to look again, and the files as last read
 type Waiting = { id: string; next: number; seen: Seen; dirs: string[] }
 type Kept = { rules: unknown[]; compiled: Pattern[]; loose: number[]; warned: Set<string>; broken?: string; last?: string; sig?: string; file?: Promise<string>; seeded?: boolean; note: string; extra: number
-  vault?: { id: string; held: Promise<Held> }; before?: Promise<Held>; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; isLate: boolean; done: Promise<void> }; bang?: string; again?: string[]; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; calls: Map<string, { source?: Source; isCarrying: boolean; isFilled: boolean; at: number }>; preamble: Map<string, string>; plans: Map<string, string>; allowed?: Set<string>; unread: Set<string>; pipes: Map<string, Pipe>; deaf: Set<string>; isWarned?: boolean; looked?: { known: Known | null; compiled: Pattern[]; all: Map<string, string>[] }; isStuck?: boolean; start?: string; waiting?: Waiting; homes?: Promise<Homes>; others?: Others; withheld?: string; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
+  vault?: { id: string; held: Promise<Held> }; before?: Promise<Held>; env?: { id: string; seen: Seen }; envLoad?: { id: string; isDone: boolean; isLate: boolean; done: Promise<void> }; bang?: string; again?: string[]; envOn?: boolean; envSkip: string[]; values: Val[]; rawValues: unknown[]; valuesAt?: string; saving: Promise<unknown>; vars: Vars; rewritten: Set<string>; asked: Set<string>; reach: Map<string, Reach>; recorded: Set<string>; tasks: Map<string, string>; far: Set<string>; calls: Map<string, { source?: Source; isCarrying: boolean; isFilled: boolean; at: number }>; preamble: Map<string, string>; plans: Map<string, string>; allowed?: Set<string>; unread: Set<string>; pipes: Map<string, Pipe>; deaf: Set<string>; isWarned?: boolean; looked?: { known: Known | null; compiled: Pattern[]; all: Map<string, string>[] }; isStuck?: boolean; start?: string; waiting?: Waiting; homes?: Promise<Homes>; others?: Others; withheld?: string; raw: boolean; skipped: string[]; shown?: string; revealed: Set<string>; peek?: { p: string; timer: { cancel: () => void } }; cursor?: string; ruleAt?: number; arm?: string; opened?: boolean; tab: Tab; sample: string; help?: boolean; draft?: Draft }
 // CLAUDE_CONFIG_DIR, else ~/.claude; USERPROFILE is Windows' HOME
 const place = ($: EngineInterface, k: Kept) => k.file ??= (async () => {
   const dir = await $.env.get('CLAUDE_CONFIG_DIR') || `${await $.env.get('HOME') || await $.env.get('USERPROFILE') || '~'}/.claude`
@@ -1438,8 +1438,9 @@ const rowSource = (k: Kept, s: string): { source: Source; printed?: string } => 
 // through. That takes no more than time, as only a file that is there puts something in the vault. A script that is written
 // counts as such a call, as running it names nothing. Where redact can't read a file as it was, on another machine, in
 // another commit or as another user, the lines that were printed go in, but for those that stand in another file the
-// command names. Nothing looks for such files before that. A prompt or a hook's text that names one leads to the files next to
-// it, and to no other folder; what a hook printed is held against the project's by envShown.
+// command names. What such a command saved is remembered, as a later call can read it under any name. Nothing looks for such
+// files before that. A prompt or a hook's text that names one leads to the files next to it, and to no other folder; what a
+// hook printed is held against the project's by envShown.
 // `printed` is absent before a call runs, as its command can remove what it prints. A failure is logged, never thrown, as
 // in seedHere.
 const envTouched = async ($: EngineInterface, k: Kept, s: Source, printed?: string, since?: number) => {
@@ -1448,7 +1449,9 @@ const envTouched = async ($: EngineInterface, k: Kept, s: Source, printed?: stri
   // what a command writes to a file can be read later
   const isSaved = command !== undefined && savesOutput(command), isOut = printed !== undefined && (isSaved || !!printed.trim())
   const how = command !== undefined && isOut ? looksThrough(command) : undefined
-  if (!shown.length && !how && !texts.some(n => envPathsIn(n).length) && !(command !== undefined && (/[*?[{]/.test(command) || (isOut && (isSaved || /\w=\S/.test(printed)) && printedBy(command).isAny)))) return
+  // what git, an archive or another machine holds, or a file has that such a call wrote; one that prints nothing can write one
+  const isFar = printed !== undefined && (command !== undefined && getsFar(command) || texts.some(t => /\.(?:diff|patch)(?![\w.])/i.test(t) || [...k.far].some(p => t.includes(p.slice(p.lastIndexOf('/') + 1)))))
+  if (!shown.length && !how && !isFar && !texts.some(n => envPathsIn(n).length) && !(command !== undefined && /[*?[{]/.test(command))) return
   const isWaiting = s.isCall || s.isRun
   if (!await canSeed($, k) || (!isWaiting && k.isStuck)) return
   const run = envGotTo($, k, s, how, isSaved, isOut, shown, printed, since)
@@ -1472,6 +1475,8 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
     if (how) how = looksThrough(text, paths)
     const isAny = async (p: string, f: (at: string) => Promise<unknown>) => (await Promise.all(bases.map(b => f(join(b, p)).then(x => x !== false, () => false)))).some(Boolean)
     const isHere = (p: string) => isAny(p, at => $.fs.exists(at))
+    // whether a file here has what a call printed of files that redact can't read, so that its lines can be an env file's
+    const isKept = (p: string) => isPatch(p) || bases.some(b => k.far.has(join(b, p)))
     const dirs = new Set<string>(), roots = new Set<string>()
     const go = (p: string) => { for (const b of bases) { const at = join(b, p); if (openAt(at) < 0) dirs.add(parent(at)); else roots.add(folderOf(at)) } }
     // as the text has it, and as the shell's words, quotes in the middle of one undone
@@ -1513,11 +1518,18 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
       let whole = s.whole ?? by?.away[0], isSure = !by?.isMixed
       // One of this machine: where it is there and does not read, where the command may have taken it away, or where only the
       // shell knows the folder. One that is not there printed nothing.
-      for (const p of whole || !by ? [] : by.here) if (!whole && (/[$`]/.test(p) || (openAt(p) < 0 && (await isHere(p) ? !await isAny(p, at => $.fs.read(at, { length: 1 })) : removes(command!))))) whole = p
+      for (const p of whole || !by ? [] : by.here) if (!whole && (/[$`]/.test(p) || (await isHere(p) ? !await isAny(p, at => $.fs.read(at, { length: 1 })) : removes(command!)))) whole = p
       for (const p of whole || !by ? [] : by.maybe) if (!whole && (openAt(p) >= 0 || !p.includes('/') || !await isHere(p))) { whole = p; isSure = false }
+      // code that gets at such a file says no more than its name
+      const coded = by?.isCoded ? envPathsIn(text, vars).find(p => openAt(p) < 0 && p.includes('/')) : undefined
+      whole ??= coded
       // what the command saved in a file it names counts as printed, and that file spares no line
-      const saved = isSaved && since !== undefined ? await writtenSince($, paths, bases, since) : new Map<string, string>()
-      const found = [printed, ...saved.values()].flatMap((t, i) => printedValues(t, { whole, isSure, isAny: by?.isAny, isRun: command !== undefined, isHere: p => there.has(p) }, textsIn).map(x => i ? { ...x, line: undefined } : x)), others = found.some(x => x.line) ? await textsOf($, [...paths.slice(0, 40), ...filesNamed(printed)], bases, saved) : [], own: typeof found = []
+      const isFar = by?.isAny || [...texts, ...paths].some(isKept), saved = by && (isSaved || isFar) && since !== undefined ? await writtenSince($, text, by, bases, since) : new Map<string, string>()
+      if (isFar) for (const at of saved.keys()) k.far.add(at)
+      const from = { whole, isSure: isSure && whole !== coded, isLikely: coded !== undefined, isAny: isFar, isRun: command !== undefined, isHere: (p: string) => there.has(p), isKept }
+      const found = [printed, ...saved.values()].flatMap(t => printedValues(t, from, textsIn)), others = found.some(x => x.line) ? await textsOf($, [...paths.slice(0, 40), ...filesNamed(printed)].filter(p => !isKept(p)), bases, saved) : [], own: typeof found = []
+      // a copy of a file that is here has the lines of that one
+      for (const [at, held] of saved) if (held && others.includes(held)) k.far.delete(at)
       for (const x of found) {
         // Where the line can be from another file, one that a named file has is, and any other counts by the shape of its value
         // alone: `STATE_KEY=prod/terraform.tfstate` is no secret for its key.
@@ -1533,13 +1545,16 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
     if (added) told($, `redact: masked ${added} value${added > 1 ? 's' : ''} from ${files.size === 1 ? [...files][0] : `${files.size} env files`} (/redact)`)
   } catch (err) { $.ui.log(`redact: env files a call named not read: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
 }
-// The files a command names that changed since it began, a megabyte at most, with what is in them.
-const writtenSince = async ($: EngineInterface, paths: readonly string[], bases: readonly string[], since: number) => {
-  const all = new Map<string, string>()
-  for (const at of new Set(paths.slice(0, 40).flatMap(p => openAt(p) < 0 ? bases.slice(0, 10).map(b => join(b, p)) : []))) {
+// The files a command can have saved something in that changed since it began, with what is in them where that is a megabyte at
+// most. One whose text stands in the command, as in `echo A=b > x`, has nothing from elsewhere.
+const writtenSince = async ($: EngineInterface, text: string, { into, taken }: ReturnType<typeof printedBy>, bases: readonly string[], since: number) => {
+  const all = new Map<string, string>(), places = (paths: readonly string[]) => paths.slice(0, 40).flatMap(p => openAt(p) < 0 ? bases.slice(0, 10).map(b => join(b, p)) : []), first = new Set(places(into))
+  for (const at of new Set([...first, ...places(taken)])) {
     const st = await $.fs.stat(at).catch(() => undefined)
-    // a file's time can lie a moment before the clock's
-    if (st?.kind === 'file' && st.mtimeMs >= since - 50 && st.size < 1_000_000) all.set(at, await $.fs.read(at).then(String, () => ''))
+    // one that a command in the background writes is not there yet; a file's time can lie a moment before the clock's
+    if (st ? st.kind !== 'file' || st.mtimeMs < since - 50 : !first.has(at)) continue
+    const held = st && st.size < 1_000_000 ? await $.fs.read(at).then(String, () => '') : ''
+    if (!held.trim() || !text.includes(held.trim())) all.set(at, held)
   }
   return all
 }
@@ -1853,7 +1868,7 @@ export const register: Register = (on, options) => {
   const fromSettings = compile(settings.flatMap(line => lineFault(line) ? [] : [read(line)]), 'pattern from settings')
   const skipped = settings.flatMap((src, i) => lineFault(src) ? [`#${i + 1}`] : [])
   // note: the pane's answer to its last add, remove or forget
-  const kept: Kept = { rules: [], compiled: [], loose: [], warned: new Set(), note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), reach: new Map(), recorded: new Set(), tasks: new Map(), calls: new Map(), preamble: new Map(), plans: new Map(), unread: new Set(), pipes: new Map(), deaf: new Set(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
+  const kept: Kept = { rules: [], compiled: [], loose: [], warned: new Set(), note: '', extra: fromSettings.length, envSkip: [], values: [], rawValues: [], saving: Promise.resolve(), vars: { out: new Map(), queue: Promise.resolve() }, rewritten: new Set(), asked: new Set(), reach: new Map(), recorded: new Set(), tasks: new Map(), far: new Set(), calls: new Map(), preamble: new Map(), plans: new Map(), unread: new Set(), pipes: new Map(), deaf: new Set(), raw: false, skipped, revealed: new Set(), tab: 'session', sample: '' }
   // The tamper guard is off while redact is being developed (it refuses the work on its own
   // files); the tests turn it on with this undeclared option. Default it back to on before release.
   const guarded = options.guard === true
@@ -1932,7 +1947,7 @@ export const register: Register = (on, options) => {
     const r = await next(e), command = kept.preamble.get(e.skill)
     kept.preamble.delete(e.skill)
     const source: Source | undefined = command === undefined ? undefined : { names: [command], command, isRun: true }
-    if (source) { await envTouched($, kept, source, r.text); await envShown($, kept, r.text, true) }
+    if (source) { await envShown($, kept, r.text, true); await envTouched($, kept, source, r.text) }
     const { h, m, done } = await masker($, kept, fromSettings, r.text)
     const text = (source ? await covering($, kept, h, m, await reached($, kept, source, r.text), true, r.text) : m)(r.text)
     await done()
@@ -2160,8 +2175,9 @@ export const register: Register = (on, options) => {
     const printed = r.deny ?? r.text ?? textsIn(r.result).join('\n')
     let reach: Reach
     if (source) {
-      await envTouched($, kept, source, printed, call?.at || undefined)
+      // first by the files that are here, so that a value has the name of its own
       await envShown($, kept, printed, true)
+      await envTouched($, kept, source, printed, call?.at || undefined)
       reach = await reached($, kept, source, printed)
       if (source.command) for (const x of [(r.result as any)?.taskId, (r.result as any)?.backgroundTaskId, ...savedIds(printed)]) if (typeof x === 'string') note(kept.tasks, x, source.command)
       if (reach && id) note(kept.reach, id, reach)

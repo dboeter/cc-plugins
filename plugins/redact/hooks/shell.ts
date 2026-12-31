@@ -52,6 +52,8 @@ const spots = (cmd: string): Spot[] | undefined => {
   // the heredoc whose body is being read
   let around: Doc | undefined
   const at = (re: RegExp, i: number) => { re.lastIndex = i; return re.test(cmd) }
+  // where an `esac` stands, looked for once
+  const esacs = [...cmd.matchAll(/\besac\b/g)].map(m => m.index)
   const lineEnd = (from: number, end: number) => { const nl = cmd.indexOf('\n', from); return nl < 0 || nl > end ? end : nl }
   // the length of the placeholder at i, 0 when none is there
   const phAt = (i: number) => cmd[i] === '$' ? PH_START.exec(cmd.slice(i))?.[0].length ?? 0 : 0
@@ -194,7 +196,7 @@ const spots = (cmd: string): Spot[] | undefined => {
     // whether a word would start at i; only bash's own blanks count, not a \r
     const fresh = (i: number) => i === start || (lit !== i - 1 && /[ \t\n;&|(]/.test(cmd[i - 1]!))
     // whether bash looks for a keyword at i: a command starts there
-    const isFirst = (i: number) => /(?:^|[;&|(){\n]|(?:^|[\s;&|(){}])(?:then|do|else|elif|if|while|until|!|time))$/.test(cmd.slice(start, i).replace(/(?:[ \t]|\\\n)+$/, ''))
+    const isFirst = (i: number) => /(?:^|[;&|(){\n]|(?:^|[\s;&|(){}])(?:then|do|else|elif|if|while|until|!|time))$/.test(cmd.slice(Math.max(start, i - 1000), i).replace(/(?:[ \t]|\\\n)+$/, ''))
     let docs: Doc[] = []
     // How many brackets are open in the index of an array, in `a[…]=x`, `a=([…]=x)` or a word like it. Bash reads all of it as one
     // and works it out as arithmetic, in which a `$(…)` runs whatever quotes are around it: no placeholder can be in those.
@@ -247,7 +249,7 @@ const spots = (cmd: string): Spot[] | undefined => {
         const word = cmd.slice(i, KEYWORD.lastIndex)
         if (word === 'case') {
           if (isFirst(i)) cases.push({ waits: 'in', at: i + 4 })
-          else if (/\besac\b/.test(cmd.slice(i, end))) unsure()
+          else if (esacs.some(x => x > i && x < end)) unsure()
         } else if (word === 'in' && open?.waits === 'in' && cmd.slice(open.at, i).trim()) { open.waits = ')'; open.at = i + 2 }
         else if (word === 'esac' && open && open.waits !== 'in' && (open.waits === ')' || isFirst(i))) cases.pop()
         i += word.length - 1
@@ -288,9 +290,9 @@ const INERT = /^[\w./:@%+-][\w./:@%+=-]*$/
 const RUNS = /\$[({]|`[^]*`/
 const WORKS_OUT = new RegExp([
   // arithmetic, but of numbers alone, and an index that is no number
-  /\(\((?![\d\s+*\/%<>=!&|^~?:(),-]{0,60}\)\))|\$\[(?![\d\s+*\/%<>=!&|^~?:(),-]{0,60}\])|\w\[(?![\d@*]+\])|=\((?:[^]{0,2000}?\s)?\[(?!\s*\d+\s*\])[^\n]{0,300}?\]\+?=/,
+  /\(\((?![\d\s+*\/%<>=!&|^~?:(),-]{0,60}\)\))|\$\[(?![\d\s+*\/%<>=!&|^~?:(),-]{0,60}\])|\w\[(?!(?:-?\d+|[@*])\])|=\((?:[^]{0,2000}?\s)?\[(?!\s*\d+\s*\])[^\n]{0,300}?\]\+?=/,
   // a part of a text from a place on, the variable that another one names, and a prompt
-  /\$\{(?:!(?!REDACT_\d+[a-z]*:\?[A-Z])|[\w@*]+(?:\[[@*]\])?:(?![-=+?]|[\d: -]+\}))|@P\}/,
+  /\$\{(?:!(?!REDACT_\d+[a-z]*:\?[A-Z])|(?:\w+|[@*#?$-])(?:\[[^\]\n]{0,300}\])?:(?![-=+?]|[\d: -]+\}))|@P\}/,
   // numbers that `[[` compares, and what `-v` and `-p` name
   /\s-(?:eq|ne|[gl][te])\s|(?:\[|\b(?:test|printf))\s[^\n;]{0,300}?-v|\bwait\s[^\n;]{0,300}?-\w*p/,
   // builtins that take a name, and variables of bash's own that hold a number or are read as a text is

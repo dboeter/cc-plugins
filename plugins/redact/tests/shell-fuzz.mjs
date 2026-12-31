@@ -67,7 +67,7 @@ const maker = seed => {
       () => {
         const n = pick([`a[${pick([p, `x${p}`, `1+${p}`, `${p}${p}`, '$x'])}]`, p])
         return `; : sum sum; x=${part(p, 3)}; ${pick([`unset "${n}"`, `read -r "${n}" <<< 1`, `printf -v "${n}" %s 1`, `declare "${n}=1"`, `f() { local "${n}=1"; }; f`, `[ -v "${n}" ]`, `[[ ! -v ${n} ]]`, `wait -n -p "${n}"`, `n="${n}"; echo "\${!n}"`, `n="${n}"; echo $((n))`, `declare -n r="${n}"; echo "$r"`,
-          'echo $((x))', 'a=([$x]=1)', 'a=([ $x ]=1)', 'a+=(b [$x]=1)', 'echo "${a[$x]}"', 'echo "${HOME:x}"', 'echo "${x@P}"', 'for ((i=x; i<1; i++)); do :; done', 'OPTIND=$x', 'PS4=$x; set -x; :; set +x', 'compgen -W "$x" z'])}; echo `
+          'echo $((x))', 'a=([$x]=1)', 'a=([ $x ]=1)', 'a+=(b [$x]=1)', 'echo "${a[$x]}"', `a=(1 2); echo "\${${pick(['HOME', 'a[0]', 'a[@]', 'a[-1]', '1', '@', '*', '#', '?', '$', '-', '_'])}${pick([':x', ':0:x', ': -x', ':$x'])}}"`, 'echo "${x@P}"', 'for ((i=x; i<1; i++)); do :; done', 'OPTIND=$x', 'PS4=$x; set -x; :; set +x', 'compgen -W "$x" z'])}; echo `
       },
       () => { const q = whole ? '"' : ''; return pick([`${q}$((echo ${part(p, 3)}) | cat)${q}`, `; ((echo ${part(p, 3)}) | cat); echo `, `${q}$((cat <<E\n${some(p, 2)}\nE\n) | cat)${q}`]) },
     ]
@@ -180,7 +180,7 @@ export async function unseen({ plugin, seed, count }) {
   const make = catter(seed), missed = []
   let ran = 0
   await inTurn(Array.from({ length: count }, make), async cmd => {
-    const files = await got(cmd), seen = new Set(commandsIn(cmd).filter(words => words.includes('cat')).flat()), not = files.filter(f => !seen.has(f))
+    const files = await got(cmd), seen = new Set(commandsIn(cmd).filter(c => c.words.includes('cat')).flatMap(c => c.words)), not = files.filter(f => !seen.has(f))
     ran += files.length
     // of one with an error in it, bash runs what it still can, as if the rest had ended
     if (not.length && await isValid(cmd)) missed.push(JSON.stringify({ cmd, not }))

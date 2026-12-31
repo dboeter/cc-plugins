@@ -1,5 +1,5 @@
 import { ENV_FILE, TEMPLATE } from './env'
-import { commandsIn } from './words'
+import { commandsIn, type Command } from './words'
 
 // What a call can have read, told from its text alone: the files and folders a shell command names or looks through, the env
 // files a text names or a command prints, and how near it came to redact's store. What was printed of them is in printed.ts,
@@ -7,7 +7,7 @@ import { commandsIn } from './words'
 
 // ---- Paths, with / throughout
 
-const nameOf = (path: string) => path.replace(/^.*[\\/]/, '')
+const nameOf = (path: string) => path.replace(/^.*[\\/]/, ''), programOf = (path: string) => nameOf(path).replace(/\.exe$/i, '')
 // A path as seen from a folder, its `.` and `..` worked out. A backslash parts folders on Windows alone, where a drive says so.
 export const join = (folder: string, path: string) => {
   const isAlone = /^(?:\/|[A-Za-z]:[\\/])/.test(path), all = isAlone ? path : `${folder}/${path}`, drive = /^[A-Za-z]:/.exec(all)?.[0] ?? '', parts: string[] = []
@@ -49,7 +49,7 @@ export const readings = (word: string, vars: Values): string[] => {
   let all = word.length > 2000 || !word.includes('{') ? [word] : braced(word)
   if (/^~(?=[\\/]|$)/.test(word)) all = all.map(w => (vars.get('HOME')?.[0] ?? '~') + w.slice(1))
   // a variable at a time, and what one holds is not read again
-  const VAR = /\$(?:(\w+|[@*])|\{(\w+|[@*])(?::?-([^{}]*))?\})/
+  const VAR = /\$(?:(\w+|[@*])|\{(\w+|[@*])(?:\[[^\]{}]*\])?(?::?-([^{}]*))?\})/
   return all.flatMap(w => {
     let done = [['', w]]
     for (let left = 8; left && done.some(([, rest]) => VAR.test(rest!)); left--) done = done.flatMap(([head, rest]) => {
@@ -68,9 +68,9 @@ export const placed = (command: string, cwd: string, root: string) => command.re
 export const pathsIn = (command: string, known: Values, depth = 0): { paths: string[]; moves: string[][]; vars: Map<string, readonly string[]> } => {
   const vars = new Map(known), paths = new Set<string>(), moves: string[][] = []
   const set = (name: string, values: readonly string[]) => { if (values.every(v => v.length < 500)) vars.set(name, values.slice(0, MANY)) }
-  for (const words of commandsIn(command)) {
-    words.forEach((raw, i) => {
-      const all = readings(raw, vars), before = words[i - 1] ?? '', own = /^([A-Za-z_]\w*)=/.exec(raw)
+  for (const { words, into, fed } of commandsIn(command)) {
+    [...words, ...into, ...fed].forEach((raw, i) => {
+      const all = readings(raw, vars), before = i < words.length ? words[i - 1] ?? '' : '', own = /^([A-Za-z_]\w*)=/.exec(raw)
       if (own) set(own[1]!, readings(raw.slice(own[0].length), vars))
       if (/^(?:-C|--(?:cwd|prefix|directory|dir|chdir|project-directory))$/.test(before)) moves.push(all)
       else if (/^--(?:cwd|prefix|directory|dir|chdir|project-directory)=/.test(raw)) moves.push(all.map(w => w.replace(/^[^=]*=/, '')))
@@ -110,7 +110,7 @@ export const looksThrough = (command: string, paths?: readonly string[]): 'walks
   return isPicking ? 'picks' : WALKS.test(command) ? 'walks' : undefined
 }
 // Whether a command may take a file away, or put another in its place, before it ends.
-export const removes = (command: string) => /(?:^|[\s;&|(`])(?:(?:rm|mv|unlink|shred|trash)\s|git\s+(?:\S+\s+){0,6}?(?:checkout|switch|stash|clean|reset|restore|rm|mv)\b)/.test(command)
+export const removes = (command: string) => /(?:^|[\s;&|(`'"\/])(?:(?:rm|mv|unlink|shred|trash)\s|git\s+(?:\S+\s+){0,6}?(?:checkout|switch|stash|clean|reset|restore|rm|mv|worktree)\b)|\s-delete\b/.test(command)
 // Whether a command writes what it finds to a file rather than print it: not its errors (`2>`), nor to another output (`>&2`).
 export const savesOutput = (command: string) => /(?<![>=-]|\$\d|(?:^|[\s;&|(])2)>{1,2}(?!>|&[\d-]|\s*\/dev\/null)|\btee\s/.test(command)
 // whether a glob for one name fits a name
@@ -159,54 +159,82 @@ export const envPathsIn = (text: string, vars: Values = new Map()): string[] => 
 
 // what may stand before the command a simple one runs: an assignment, a word of the shell's, a command that runs another
 const BEFORE = /^(?:[A-Za-z_]\w*\+?=[\s\S]*|if|then|else|elif|do|while|until|!|\{|time|command|builtin|exec|nohup|env|sudo|doas|nice|stdbuf|xargs|watch|timeout|unbuffer)$/
-const runs = (words: readonly string[]) => {
-  let i = 0
+// `isTaking`: `xargs` runs it
+type Run = Omit<Command, 'words'> & { word: string; name: string; args: string[]; isRoot: boolean; isTaking: boolean }
+const runs = ({ words, ...more }: Command): Run => {
+  let i = words[0] === 'function' ? 2 : 0
   // its options, a number, and the name after `sudo -u`
   while (i < words.length && (BEFORE.test(words[i]!) || (i > 0 && (/^(?:-.*|\d+[smh]?|\{\})$/.test(words[i]!) || /^-[ugI]$/.test(words[i - 1]!))))) i++
-  // `isFed`: its files come from `xargs`
-  return { word: words[i] ?? '', name: nameOf(words[i] ?? ''), args: words.slice(i + 1), isRoot: words.slice(0, i).some(w => /^(?:sudo|doas)$/.test(w)), isFed: words.slice(0, i).includes('xargs') }
+  // `env` with no command behind it prints what it has
+  if (i === words.length && words[i - 1] === 'env') i--
+  // what `xargs` takes in stands where its `-I` says, or behind the rest
+  const before = words.slice(0, i), from = before.indexOf('xargs'), at = before.findIndex((w, n) => n > from && /^-I/.test(w)), mark = at < 0 ? '' : before[at]!.slice(2) || before[at + 1] || ''
+  const args = words.slice(i + 1).map(a => from >= 0 && mark ? a.replaceAll(mark, TAKEN) : a)
+  return { ...more, word: words[i] ?? '', name: programOf(words[i] ?? ''), args: from >= 0 && !mark ? [...args, TAKEN] : args, isRoot: before.some(w => /^(?:sudo|doas)$/.test(w)), isTaking: from >= 0 }
 }
+// stands for what `xargs` takes in
+const TAKEN = '${_taken}'
 // Commands that print nothing of a file they are given, the words that close a group or a loop with them, and those that print it.
-const SILENT = /^(?:\}|fi|done|esac|test|\[|\[\[|ls|ll|la|stat|echo|printf|touch|rm|rmdir|cp|mv|mkdir|chmod|chown|ln|install|which|type|export|set|unset|source|\.|cd|pushd|popd|wc|du|df|file|basename|dirname|realpath|readlink|sleep|read|trap|alias|declare|local|for|case|function|return|exit|true|false|:|code|vim?|nano|open|direnv|sha\d+sum|md5sum|shasum|cmp|find|fd|fdfind|scp|sftp|rsync|mktemp)$/
+const SILENT = /^(?:\}|fi|done|esac|test|\[|\[\[|ls|ll|la|stat|echo|printf|touch|rm|rmdir|cp|mv|mkdir|chmod|chown|ln|install|which|type|export|set|unset|source|\.|cd|pushd|popd|wc|du|df|file|basename|dirname|realpath|readlink|sleep|read|mapfile|readarray|trap|alias|declare|local|for|case|function|return|exit|true|false|:|code|vim?|nano|open|direnv|sha\d+sum|md5sum|shasum|cmp|find|fd|fdfind|scp|sftp|rsync|mktemp)$/
+// but what prints all variables, and what runs another command for each file it finds
+const PRINTS_YET = /^(?:set|export|declare|typeset)(?: -\w*p\b.*)?$|^(?:find|fd|fdfind) (?:.* )?-(?:exec|execdir|ok|okdir|x|X|-exec|-exec-batch) /
 const PRINTS = /^(?:cat|tac|nl|head|tail|less|more|bat|batcat|sed|g?awk|mawk|cut|sort|uniq|tr|paste|comm|join|column|fold|fmt|rev|[ezf]?grep|rg|ag|ack|strings|xxd|hexdump|od|diff|colordiff|delta|jq|yq|tee)$/
-// Those that run a command elsewhere, on another machine or in a container; and those that decrypt, unpack or fetch what they print.
-const THERE = /^(?:ssh|sshpass|mosh|docker|docker-compose|podman|nerdctl|kubectl|oc|vagrant|multipass|lxc|wsl(?:\.exe)?|adb|ansible|su|runuser|chroot|heroku|fly(?:ctl)?|railway|gcloud|aws|az|gh)$/
-const OPENS = /^(?:sops|gpg2?|age|rage|openssl|ansible-vault|dotenvx|op|vault|doppler|vercel|netlify|kubectl|oc|curl|wget|https?|xh|rclone|gsutil|gcloud|aws|az|gh|glab|tar|bsdtar|unzip|7z|zcat|gunzip|gzip|bzcat|xzcat|zstdcat)$/
+// What gets at files that redact can't read: a program that runs a command elsewhere, on another machine, in a container or as another
+// user; one that decrypts, unpacks or fetches; and git, but for what prints no line of a file. A text can have such a name anywhere,
+// as in `x=$(git log -p)` or in a script of another language: `FAR`.
+const ELSEWHERE = 'ssh|sshpass|mosh|docker|docker-compose|podman|nerdctl|kubectl|oc|vagrant|multipass|lxc|incus|wsl|adb|ansible|su|runuser|chroot|nsenter|heroku|fly(?:ctl)?|railway|gcloud|aws|az|gh'
+const OPENED = 'sops|gpg2?|age|rage|openssl|ansible-vault|dotenvx|op|vault|doppler|vercel|netlify|curl|wget|https?|xh|rclone|gsutil|glab|tar|bsdtar|unzip|7z|zcat|gunzip|gzip|bzcat|xzcat|zstdcat|scp|sftp|rsync|hg|svn|jj'
+const LINELESS = '(?:status|commit|add)(?![^\\n;&|]{0,300}?\\s-(?:\\w*[pv]|-patch|-verbose))|push|fetch|branch|tag|remote|config|rev-parse|rev-list|ls-files|ls-tree|ls-remote|init|mv|rm|clean|help|version|describe|shortlog|gc|prune|fsck|check-ignore|check-attr|symbolic-ref|update-index|write-tree|hash-object|for-each-ref|name-rev|merge-base|count-objects|credential|lfs'
+const THERE = new RegExp(`^(?:${ELSEWHERE})$`), OPENS = new RegExp(`^(?:${OPENED}|kubectl|oc|gcloud|aws|az|gh)$`)
+// those of the second kind that are asked for a file by its name, not for what one of any name has in it
+const FETCHES = /^(?:(?:bsd)?tar|unzip|7z|curl|wget|https?|xh|rclone|gsutil|glab|hg|svn|jj)$/
+const QUIET = new RegExp(`^(?:-[Cc] \\S+ |-\\S+ ){0,8}(?:${LINELESS})(?![\\w-])`)
+const FAR = new RegExp(`(?<![\\w.-])(?:sudo|doas|${ELSEWHERE}|${OPENED}|git(?!(?:\\.exe)?(?:\\s+(?:-[Cc]\\s+(?!-)\\S+|-\\S+)){0,8}\\s+(?:${LINELESS})(?![\\w-])))(?:\\.exe)?(?![\\w./:-])`, 'g')
+export const getsFar = (command: string) => command.search(FAR) >= 0
+const TAR = /^(?:bsd)?tar$/
 // those of the first kind whose first word that is no option, or what one takes, is a pattern or a program, not a file
 const SEARCH = /^(?:[ezf]?grep|rg|ag|ack|sed|g?awk|mawk|jq|yq)$/
 const takes = (name: string, option: string) => (/awk$/.test(name) ? /^-[Fvf]$/ : name === 'sed' ? /^-[A-Za-z]*[efl]$/ : /^[jy]q$/.test(name) ? /^(?:--(?:arg|argjson|slurpfile|rawfile|indent|from-file)|-f)$/
   : SEARCH.test(name) ? /^(?:-[A-Za-z]*[ABCmefgtTjMdD]|--(?:regexp|file|include|exclude|exclude-dir|exclude-from|glob|iglob|type|type-not|max-count|max-depth|context|after-context|before-context))$/
-  : name === 'curl' ? /^(?:-[dFT]|--(?:form|data(?:-\w+)?|upload-file))$/ : /^--(?:exclude|exclude-from|include|ignore|env-file)$/).test(option)
-// the words of a command that can be a file it prints: no option or `-`, nothing an option takes, and no pattern
+  : name === 'curl' ? /^(?:-[dFT]|--(?:form|data(?:-\w+)?|upload-file))$/ : name === 'git' ? /^-[OSGn]$/ : /^(?:head|tail)$/.test(name) ? /^-[nc]$/ : name === 'nl' ? /^-b$/ : TAR.test(name) ? /^(?:-[A-Za-z]*[fTXC]|--(?:file|files-from|exclude-from|directory))$/ : /^--(?:exclude|exclude-from|include|ignore|env-file)$/).test(option)
+// The words of a command that can be a file it prints: no option or `-`, nothing an option takes, and no pattern. Those of a filter
+// have a letter, a dot or a slash: `tail -n +5`, `cut -d = -f 2`.
 const filesOf = (name: string, args: readonly string[]) => {
   const all = args.filter((a, i) => !/^-/.test(a) && !takes(name, args[i - 1] ?? ''))
-  return SEARCH.test(name) && !args.some(a => /^(?:-[A-Za-z]*[ef]|--(?:regexp|file|expression|from-file)(?:=.*)?)$/.test(a)) ? all.slice(1) : all
+  if (!SEARCH.test(name)) return PRINTS.test(name) ? all.filter(a => /[A-Za-z.\/$*]/.test(a)) : all
+  return args.some(a => /^(?:-[A-Za-z]*[ef]|--(?:regexp|file|expression|from-file)(?:=.*)?)$/.test(a)) ? all : all.slice(1)
 }
-// whether a path is a file's with a name of its own, no env file's and no folder's
-export const isOtherFile = (path: string) => /[^\/]\.[A-Za-z]\w*$/.test(path) && !isEnvPath(path)
-// What git prints of files: `show`, `diff` and the like do, `log` with its patches alone, and none asked for names or numbers.
-// `isAll`: whether it prints those of a commit or a folder, whatever they are.
-const gitFiles = (args: readonly string[], isFiltered: boolean): { files: string[]; isAll: boolean } => {
-  const at = args.findIndex(a => /^(?:show|diff(?:-tree|-index|-files)?|log|stash|blame|annotate|cat-file|grep|whatchanged|format-patch|archive)$/.test(a)), rest = args.slice(at + 1)
-  if (at < 0) return { files: [], isAll: false }
-  const names = filesOf(args[at] === 'grep' ? 'grep' : 'git', rest)
-  // a diff has its files in headings, unless something filters it; `HEAD:.env` and `blame` have none
-  const isBare = /^(?:blame|annotate|cat-file|grep|archive)$/.test(args[at]!), files = isBare || isFiltered ? names : names.filter(a => a.includes(':'))
-  const isPatch = rest.some(a => /^(?:-p|-u|--patch|--patch-with-stat|-U\d+|--unified(?:=\d+)?|--cc|-L.*)$/.test(a))
-  const isShort = /^(?:log|stash|whatchanged)$/.test(args[at]!) || rest.some(a => /^(?:--(?:stat|shortstat|numstat|dirstat|summary|name-only|name-status|no-patch|quiet|check)(?:=.*)?)$/.test(a) || (a === '-s' && !/^(?:blame|annotate)$/.test(args[at]!)))
-  if (!isPatch && isShort) return { files: [], isAll: false }
-  // `HEAD:x.sh` is a file, `:!dist` is what to leave out, and behind `--` stand paths alone. A hash can be a file's text.
-  const only = rest.includes('--') ? rest.slice(rest.indexOf('--') + 1) : /^(?:archive|grep)$/.test(args[at]!) ? names.slice(args[at] === 'grep' ? 0 : 1) : []
-  const isUnsaid = args[at] === 'grep' ? names.length > 0 && rest.some(a => /^(?:-[A-Za-z]*h[A-Za-z]*|--no-filename)$/.test(a)) : /^(?:archive|show|cat-file)$/.test(args[at]!) || (isFiltered && !isBare)
-  return { files, isAll: isUnsaid && !names.some(a => /^[^:(!]*:[^:(!]/.test(a)) && !(only.length > 0 && only.every(isOtherFile)) }
+// what can hold the lines of any file: a patch, an archive, or something encrypted
+export const isPatch = (path: string) => /\.(?:diff|patch)$/i.test(path)
+const HOLDS = /\.(?:t[gbx]z\d?|tar|zip|7z|jar|gz|xz|bz2|zst|gpg|pgp|asc|age|enc|aes)$/i
+// whether a path is a file's that has no env file's lines, as its name says
+export const isOtherFile = (path: string) => /[^\/]\.[A-Za-z]\w*$/.test(path) && !HOLDS.test(path) && !isEnvPath(path)
+// Options of git with which it prints no line of a file, and those that say which commits it lists and how. Any other may print lines.
+const LINES_NOT = /^(?:-s|--(?:stat|shortstat|numstat|dirstat|summary|compact-summary|name-only|name-status|no-patch|raw|quiet)(?:=.*)?)$/
+const LOOKS = /^(?:-\d+|-[nSGiEFPqz].*|--(?:oneline|format|pretty|graph|all|branches|tags|remotes|since|after|until|before|author|committer|grep|max-count|skip|reverse|date|date-order|topo-order|author-date-order|decorate|no-decorate|abbrev|abbrev-commit|no-abbrev-commit|merges|no-merges|first-parent|follow|no-renames|find-renames|color|no-color|left-right|source|notes|no-notes|show-signature|invert-grep|all-match|regexp-ignore-case|extended-regexp|fixed-strings|diff-filter|full-history|simplify-merges|simplify-by-decoration|boundary|not|pickaxe-all)(?:=.*)?)$/
+// What git is asked for, commits too (`names`), and whether it prints lines of files (`isSource`): `show`, `diff` and the like do,
+// `log` with its patches alone, and none asked for names or numbers. `isElse`: whether no line it prints can be an env file's.
+const gitFiles = (args: readonly string[]): { names: string[]; isSource: boolean; isElse: boolean } => {
+  const at = args.findIndex(a => /^(?:show|diff(?:-tree|-index|-files)?|log|reflog|stash|blame|annotate|cat-file|grep|whatchanged|format-patch|archive)$/.test(a)), kind = args[at] ?? '', rest = args.slice(at + 1)
+  if (at < 0) return { names: [], isSource: false, isElse: false }
+  const dashes = rest.indexOf('--'), before = dashes < 0 ? rest : rest.slice(0, dashes), options = before.filter(a => a[0] === '-')
+  // `log` prints lines with an option for it alone, `show` and `diff` without one, `stash show` with any but a few, and these always
+  const isList = kind === 'stash' ? before.find(a => a[0] !== '-') !== 'show' : /^(?:log|reflog|whatchanged)$/.test(kind), isAlways = /^(?:format-patch|blame|annotate|cat-file|archive)$/.test(kind)
+  const isShort = kind === 'grep' ? options.some(a => /^(?:-\w*[lLcq]|--(?:files-with|name-only|count|quiet))/.test(a)) : !isAlways && options.every(a => LINES_NOT.test(a) || LOOKS.test(a)) && (isList || options.some(a => LINES_NOT.test(a)) || (kind === 'stash' && !options.length))
+  if (isShort) return { names: [], isSource: false, isElse: true }
+  // Behind `--` stand paths alone. `HEAD:x.sh` is a file, `HEAD~2` a commit, and any other name can be a branch or a folder. Without
+  // a commit `git grep` looks in the files that are here.
+  const names = filesOf(kind === 'grep' ? 'grep' : 'git', rest), isCommit = (a: string) => /^\d{1,6}$|^(?:HEAD|@|[0-9a-f]{7,40})?(?:[~^]\d*|@\{[^}]*\})*$|\.\./.test(a)
+  const paths = dashes < 0 ? names.filter(a => !isCommit(a)) : rest.slice(dashes + 1).filter(a => !/^:[!^(]/.test(a))
+  return { names, isSource: true, isElse: (kind === 'grep' && !options.includes('--cached') && (dashes < 0 ? names : before.filter(a => a[0] !== '-').slice(1)).length === 0) || (paths.length > 0 && paths.every(isOtherFile)) }
 }
 // whether what unpacks an archive prints the files in it, rather than save them
-const isUnpacked = (name: string, args: readonly string[]) => args.some(a => (name === 'unzip' ? /^-[A-Za-z]*[pc]/ : /^-?[A-Za-z]*O[A-Za-z]*$|^--to-(?:stdout|command)/).test(a))
+const isUnpacked = ({ name, args }: Run) => args.some(a => (name === 'unzip' ? /^-[A-Za-z]*[pc]/ : /^-?[A-Za-z]*O[A-Za-z]*$|^--to-(?:stdout|command)/).test(a))
 // Whether the names a command picks go on to another that prints the files: from within a substitution, through `xargs` or
 // `read`, or by `find -exec`, as the text around the name says.
 const isPassedOn = (command: string) => [...command.matchAll(ENV_NAME)].slice(0, 100).some(m => {
   const before = command.slice(0, m.index), after = command.slice(m.index, m.index + 1000)
-  return before.lastIndexOf('$(') > before.lastIndexOf(')') || (before.match(/`/g)?.length ?? 0) % 2 === 1 || /^[^;&\n]*?(?:\|[^;&\n]*\b(?:xargs|read|mapfile|readarray)\b|\s-(?:exec|execdir|ok|okdir|x|X)\s)/.test(after)
+  return before.lastIndexOf('$(') > before.lastIndexOf(')') || (before.match(/`/g)?.length ?? 0) % 2 === 1 || /^[^;&\n]*?(?:\|[^;&\n]*\b(?:xargs|read)\b|\s-(?:exec|execdir|ok|okdir|x|X)\s)/.test(after)
 })
 // What a command picks files by, for itself or another to print, when that is a name: `find -name`, a grep that filters a
 // list, `grep -r --include`. Not what it leaves out, nor what it looks for in a file.
@@ -222,82 +250,106 @@ const picksBy = (name: string, args: readonly string[]) => {
 // Whether a command holds nothing that can lead it to a file other than by the name it gives: no code, no quotes, and no
 // program that may work in a folder of its own, as `pnpm --filter web exec cat .env` does.
 export const isPlain = (command: string) => /^[\w\s./~@%+,:=|;&>-]*$/.test(command) && commandsIn(command).map(runs).every(c => !c.name || c.name === 'git' || [PRINTS, SILENT, THERE, OPENS].some(k => k.test(c.name)))
-// the variables of a function or a script with what it is given: `$1`, `$2` and all of them, `$@`
-const withArgs = (vars: Values, calls: readonly (readonly string[])[]): Values => {
-  const all = new Map(vars), add = (name: string, words: readonly string[]) => { all.set(name, [...new Set([...all.get(name) ?? [], ...words])].slice(0, MANY)) }
-  for (const args of calls.slice(0, MANY)) for (const [i, a] of args.slice(0, MANY).entries()) for (const name of [String(i + 1), '@', '*']) add(name, readings(a, vars))
-  return all
+// The variables of a command with what it gives its own functions and scripts, `$1`, `$2` and all of them, `$@`, and with what
+// `read` and `xargs` take in from a `<<<` or from an `echo` before them.
+const withGiven = (known: Values, calls: readonly (readonly string[])[], all: readonly Run[]): Values => {
+  const vars = new Map(known), add = (name: string, words: readonly string[]) => { vars.set(name, [...new Set([...vars.get(name) ?? [], ...words])].slice(0, MANY)) }
+  for (const args of calls.slice(0, MANY)) for (const [i, a] of args.slice(0, MANY).entries()) for (const name of [String(i + 1), '@', '*']) add(name, readings(a, known))
+  const loops = all.filter(c => /^(?:done|\})$/.test(c.name)).flatMap(c => c.fed)
+  for (const [i, c] of all.entries()) {
+    const names = /^(?:read|mapfile|readarray)$/.test(c.name) ? c.args.filter(a => /^[A-Za-z_]\w*$/.test(a)) : c.isTaking ? ['_taken'] : [], from = all[i - 1]
+    if (!names.length) continue
+    const texts = !c.isPiped ? [...c.fed, ...loops] : from && /^(?:echo|printf)$/.test(from.name) ? from.args.filter(a => !/^-|%/.test(a)) : []
+    const words = texts.flatMap(t => t.split(/\s+|\\n/)).filter(Boolean).slice(0, MANY)
+    for (const name of names) for (const w of words) add(name, readings(w, known))
+  }
+  return vars
 }
 // The env files a command prints. `away`: where redact can't read them: on another machine, as another user, or as they were
 // while git had other files in place. `here`: by a path of this machine, which redact may be able to read. Only one that a
 // command which prints files is given: not one that a search looks for or leaves out, nor one that is only named. `maybe`: one
 // that may be printed beside other files, as it is picked by name or given to a program redact does not know. `isMixed`: whether
-// the command prints something else too, so that a line can be from there. `isOpen`: whether it prints a file whose name only the
-// shell knows, from a variable, a substitution or `xargs`: that can be any that a function, a loop or another shell is given.
-// `isAny`: whether that file is one redact can't read, or the command prints all of a commit's changes behind a filter, or of an
-// archive's files: any of them can be an env file, and nothing names it.
-type Printed = { away: string[]; here: string[]; maybe: string[]; isMixed: boolean; isOpen: boolean; isAny: boolean }
-export const printedBy = (command: string, known: Values = new Map(), depth = 0, isPiped = false): Printed => {
-  const away = new Set<string>(), here = new Set<string>(), maybe = new Set<string>(), all = commandsIn(command).map(runs), given: string[] = []
+// the command prints something else too, so that a line can be from there. `isOpen`: whether it prints a file that it does not
+// say is another's than an env file. `isAny`: whether that can be one redact can't read. `isCoded`: it is code that gets at that,
+// which names no more than files. `into`: the files it writes what it prints to. `taken`: those it gives to a command that takes in
+// what another prints, copies a file or gets one from elsewhere.
+type Printed = { away: string[]; here: string[]; maybe: string[]; isMixed: boolean; isOpen: boolean; isAny: boolean; isCoded: boolean; into: string[]; taken: string[] }
+export const printedBy = (command: string, known: Values = new Map(), depth = 0, seen = new Set<string>()): Printed => {
+  const away = new Set<string>(), here = new Set<string>(), maybe = new Set<string>(), all = commandsIn(command).map(runs)
   let isMixed = false, isOpen = false, isAny = false
   // a function that the command makes itself prints what the commands in it do, with `$1` and `$@` as it is called
-  const functions = new Set([...command.matchAll(/([\w-]+)[ \t]*\(\)/g)].map(m => m[1]!)), calls = all.flatMap(c => functions.has(c.name) && c.args.length ? [c.args] : c.name === 'set' && c.args[0] === '--' ? [c.args.slice(1)] : [])
-  // a script within the command has variables of its own
-  const vars = depth || calls.length ? pathsIn(command, withArgs(known, calls)).vars : known
+  const functions = new Set([...command.matchAll(/\bfunction[ \t]+([\w-]+)|(?<![\w-])([\w-]+)[ \t]*\(\)/g)].map(m => m[1] ?? m[2]!)), calls = all.flatMap(c => functions.has(c.name) && c.args.length ? [c.args] : c.name === 'set' && c.args[0] === '--' ? [c.args.slice(1)] : [])
+  const given = withGiven(known, calls, all), vars = depth || given.size > known.size ? pathsIn(command, given).vars : known
   // a script handed to `ssh host <<EOF` runs there
   const isFed = command.includes('<<') && all.some(c => THERE.test(c.name))
   const isSwitched = all.some(c => c.name === 'git' && c.args.some(a => /^(?:checkout|switch|restore|stash|reset|pull|merge|rebase)$/.test(a)))
-  // whether a filter stands behind a diff of git's, or behind the group, the loop or the script it is in
-  const isDiff = (x: string) => /\b(?:git|gh)\b/.test(x) && /\b(?:show|diff|log|stash|whatchanged|format-patch)\b/.test(x), closed = [...command.matchAll(/(?:[})]|\b(?:done|fi|esac))[ \t]*(?:2>&1[ \t]*)?\|(?!\|)/g)].at(-1)?.index ?? 0
-  const isFiltered = isPiped || isDiff(command.slice(0, closed)) || command.split(/[;&\n]|\|\|/).some(line => line.split('|').slice(0, -1).some(isDiff))
-  const passesOn = isPassedOn(command)
-  // one that can stand for an env file and for another prints both
-  const named = (words: readonly string[]) => words.flatMap(w => { const of = readings(w, vars).map(r => envPathsIn(r, vars)); if (of.some(p => p.length) && of.some(p => !p.length)) isMixed = true; return of.flat() })
+  // what the command wrote itself is no other file
+  const written = new Set(all.flatMap(c => c.name === 'tee' ? [...c.into, ...c.args] : c.into)), passesOn = isPassedOn(command)
+  const paths = (words: readonly string[]) => words.flatMap(w => readings(w.replace(/^-*\w[\w-]*=/, ''), vars)), into = paths([...written])
+  const taken = paths(all.flatMap(c => c.isPiped || /^(?:cp|mv|install|dd)$/.test(c.name) || THERE.test(c.name) || OPENS.test(c.name) ? c.args : c.args.filter(a => a.startsWith('--output='))))
+  const isElse = (files: readonly string[]) => files.length > 0 && files.every(w => readings(w, vars).every(isOtherFile))
+  // One that can stand for an env file and for another prints both, and so does a command that is given both.
+  const named = (words: readonly string[]) => {
+    const each = words.map(w => readings(w, vars).map(r => ({ r, paths: envPathsIn(r, vars) }))), all = each.flat()
+    if (each.some(of => of.some(x => x.paths.length) && of.some(x => !x.paths.length)) || (all.some(x => x.paths.length) && all.some(x => !x.paths.length && isOtherFile(x.r)))) isMixed = true
+    return all.flatMap(x => x.paths)
+  }
   // how many env files there are among these, with one that a command before it prints too
   const put = (to: Set<string>, words: readonly string[]) => { const all = named(words); for (const p of all) to.add(p); return all.length }
-  for (const { word, name, args, isRoot, isFed: isGiven } of all) {
+  const take = (x: Printed, isAway: boolean) => {
+    for (const [to, from] of [[away, x.away], [isAway ? away : here, x.here], [maybe, x.maybe]] as const) for (const p of from) to.add(p)
+    isMixed ||= x.isMixed; isOpen ||= x.isOpen; isAny ||= x.isAny || (isAway && x.isOpen)
+    into.push(...x.into); taken.push(...x.taken)
+  }
+  for (const c of all) {
+    const { word, name, args, isRoot, isPiped } = c
     const by = picksBy(name, args)
     put(maybe, passesOn ? [...by.own, ...by.others] : by.own)
-    if (functions.has(name) || /^(?:\}|fi|done|esac|set)$/.test(name)) given.push(...args)
-    if (!name || SILENT.test(name) || functions.has(name) || (name === 'git' && args.includes('archive') && !all.some(c => /^(?:bsd)?tar$/.test(c.name) && isUnpacked(c.name, c.args)))) continue
+    if (!name || functions.has(name)) continue
+    const isThere = THERE.test(name), isFar = isThere || (name === 'git' ? !QUIET.test(args.join(' ')) : OPENS.test(name))
+    // a command can be read twice, as the text of a heredoc is
+    if (isFar || isRoot) for (const kind of [...isFar ? [name] : [], ...isRoot ? ['sudo'] : []]) seen.add([kind, word, ...args].join(' '))
     // a command handed to another shell of this machine
-    const at = name === 'eval' ? 0 : /^(?:ba|da|k|z)?sh$/.test(name) ? args.findIndex(a => /^-[a-z]*c$/.test(a)) + 1 || args.length : args.length
+    const isShell = /^(?:ba|da|k|z)?sh$/.test(name), at = name === 'eval' ? 0 : isShell ? args.findIndex(a => /^-[a-z]*c$/.test(a)) + 1 || args.length : args.length
     if (at < args.length && depth < 2) {
-      const script = name === 'eval' ? args.join(' ') : args[at]!
       const more = name === 'eval' ? [] : args.slice(at + 1)
-      given.push(...more)
-      const x = printedBy(script, more.length ? withArgs(new Map([...vars, ['0', readings(more[0]!, vars)]]), [more.slice(1)]) : vars, depth + 1, isFiltered)
-      for (const [to, from] of [[away, x.away], [isRoot ? away : here, x.here], [maybe, x.maybe]] as const) for (const p of from) to.add(p)
-      isMixed ||= x.isMixed; isOpen ||= isGiven || x.isOpen; isAny ||= x.isAny
+      take(printedBy(name === 'eval' ? args.join(' ') : args[at]!, more.length ? withGiven(new Map([...vars, ['0', readings(more[0]!, vars)]]), [more.slice(1)], []) : vars, depth + 1, seen), isRoot)
       continue
     }
-    // whether it prints something of its own, rather than filter what another prints, and the files it does that redact can't read
-    let isSource = true, own = 0, far: readonly string[] = []
-    const isUnknown = (w: string) => readings(w, vars).some(x => /[$`]/.test(x))
-    if (name === 'git') { const { files, isAll } = gitFiles(args, isFiltered); own = put(away, far = files); isAny ||= isAll && !own; isSource = gitFiles(args, true).files.length > 0 || args.some(a => /^(?:show|diff|-p)$/.test(a)) }
-    else if (PRINTS.test(name)) { const files = filesOf(name, args); own = put(isRoot || isFed || isSwitched ? away : here, files); isSource = isGiven || (files.length > 0 && !/^(?:tee|tr)$/.test(name)) }
-    else if (THERE.test(name) || OPENS.test(name)) {
+    // `isSource`: it prints something of its own, rather than filter what another prints. `isNone`: no line of an env file.
+    let isSource = true, isNone = false, own = 0
+    if (SILENT.test(name)) { isSource = PRINTS_YET.test([name, ...args].join(' ')); isNone = !isFar && !isSource }
+    else if (name === 'git' && !isFar) { isSource = false; isNone = true }
+    else if (name === 'git') { const x = gitFiles(args); own = put(away, x.names); isSource = x.isSource && (!args.includes('archive') || all.some(t => TAR.test(t.name) && isUnpacked(t))); isNone = x.isElse }
+    else if (PRINTS.test(name)) {
+      const files = filesOf(name, args), isWalk = !isPiped && (/^(?:rg|ag|ack)$/.test(name) || (/grep$/.test(name) && args.some(a => /^(?:-[A-Za-z]*[rR]|--(?:dereference-)?recursive$)/.test(a)))), isFilter = (!files.length && !isWalk) || name === 'tr'
+      own = put(isRoot || isFed || isSwitched ? away : here, files)
+      isSource = !isFilter && !(files.length && files.every(f => written.has(f))); isNone = isFilter || isElse(files)
+    } else if (isThere || OPENS.test(name)) {
       // the command it runs there: a word of its own, or the words from the first that prints files
-      const at = args.findIndex(a => PRINTS.test(nameOf(a)))
-      if (THERE.test(name)) own = put(away, far = at < 0 ? [] : filesOf(nameOf(args[at]!), args.slice(at + 1)))
-      if (THERE.test(name) && depth < 2) for (const a of args) if (/\s/.test(a)) { const x = printedBy(a.replace(/^--?[\w-]+=/, ''), vars, depth + 1, isFiltered); for (const p of [...x.away, ...x.here, ...x.maybe]) { away.add(p); own++ } isMixed ||= x.isMixed; isOpen ||= x.isOpen; isAny ||= x.isAny || x.isOpen }
-      const isTar = /^(?:bsd)?tar$/.test(name), isSaved = (isTar || name === 'unzip') && !isUnpacked(name, args)
+      const at = args.findIndex(a => PRINTS.test(nameOf(a))), there = isThere && at >= 0 ? filesOf(nameOf(args[at]!), args.slice(at + 1)) : [], scripts = isThere && depth < 2 ? args.filter(a => /\s/.test(a)) : []
+      own = put(away, there)
+      const said = scripts.map(a => printedBy(a.replace(/^--?[\w-]+=/, ''), vars, depth + 1, seen))
+      for (const x of said) { const all = [...x.away, ...x.here, ...x.maybe]; own += all.length; take({ ...x, away: all, here: [], maybe: [] }, true) }
+      const isTar = TAR.test(name), isSaved = (isTar || name === 'unzip') && !isUnpacked(c)
       // the first word of `tar xOf -` is no file
-      const files = filesOf(name, args).filter((a, i) => !/^@|=@/.test(a) && !(isTar && i === 0 && /^[A-Za-z]+$/.test(a)))
-      if (OPENS.test(name) && !isSaved) own += put(away, far = [...far, ...files])
-      // all that is in an archive, or in a folder of it
-      const inside = files.filter(a => !/\.(?:t[gbx]z\d?|tar|zip|7z|jar|gz|xz|bz2|zst)$/i.test(a))
-      isAny ||= (isTar || /^(?:unzip|7z)$/.test(name)) && !isSaved && files.length > inside.length && !inside.some(isOtherFile) && !own
-      if (name === 'gh' && args[0] === 'pr' && args[1] === 'diff') isAny ||= isFiltered
+      const files = filesOf(name, isTar && /^[A-Za-z]+$/.test(args[0] ?? '') ? [`-${args[0]}`, ...args.slice(1)] : args).filter(a => !/^@|=@/.test(a)), inside = name === 'unzip' ? files.slice(1) : name === '7z' ? files.slice(2) : files
+      if (OPENS.test(name) && !isSaved) own += put(away, files)
       // one that is given no file reads what another prints, and one that saves its files prints nothing
-      isSource = !isSaved && (THERE.test(name) || files.length > 0)
+      isSource = !isSaved && (isThere ? !(isFed && !there.length && !scripts.length) : files.length > 0 || !isPiped)
+      // `tar czf` and `tar tf` take no file out
+      isNone = (said.length > 0 && !said.some(x => x.isOpen)) || isElse(there) || (!isThere && FETCHES.test(name) && isElse(inside)) || (isTar && /^-?[A-Za-z]*[ct]/.test(args.find(a => /^-?[A-Za-z]+$/.test(a)) ?? ''))
+    } else {
       // a program redact does not know: a file it names by its folder, as `/.env` alone is what code puts behind one
-    } else for (const p of named([word, ...args])) if (openAt(p) < 0 && /[^\/]\/[^\/]+$/.test(p)) maybe.add(p)
+      for (const p of named([word, ...args])) if (openAt(p) < 0 && /[^\/]\/[^\/]+$/.test(p)) maybe.add(p)
+      isSource = isShell ? args.some(a => a[0] !== '-') : !isPiped || args.some(isOtherFile)
+    }
     if (isSource && !own) isMixed = true
-    if (!own) { isOpen ||= isGiven || args.some(isUnknown); isAny ||= (isGiven && (name === 'git' || THERE.test(name))) || far.some(a => isUnknown(a.replace(/^[^:]*:/, ''))) }
+    isOpen ||= !isNone; isAny ||= (isFar || isRoot) && !isNone
   }
-  if (isOpen) put(maybe, given)
-  return { away: [...away], here: [...here], maybe: [...maybe], isMixed, isOpen, isAny }
+  // more of them in the text than were seen: in code, or in a part that is no command
+  const isCoded = [...command.matchAll(FAR)].length > seen.size
+  return { away: [...away], here: [...here], maybe: [...maybe], isMixed, isOpen, isAny: isAny || isCoded, isCoded, into, taken }
 }
 
 // ---- How near a call came to redact's store, which holds every session's values

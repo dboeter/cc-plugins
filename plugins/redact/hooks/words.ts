@@ -1,8 +1,8 @@
 // How a shell reads a text: its words, with their quotes and backslashes undone, and the commands they are. This is no bash
 // parser. It has to find every command that can run, also in a text it can't read to the end; one too many does no harm.
 
-// an escaped character or joined lines, a quoted text, blanks, what ends a command, redirects, or plain characters
-const PIECE = /\\[\s\S]|\$'(?:[^'\\]|\\[\s\S])*'|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|[ \t\r]+|[\n;&|()`]|[<>]+|(?:[^\s\\'"\n;&|()`<>$]|\$(?!['"(]|\{[\s|]))+|[\s\S]/y
+// an escaped character or joined lines, a quoted text, blanks, what ends a command, or plain characters
+const PIECE = /\\[\s\S]|\$'(?:[^'\\]|\\[\s\S])*'|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|[ \t\r]+|[\n;&|()`]|(?:[^\s\\'"\n;&|()`<>$]|\$(?!['"(]|\{[\s|]))+|[\s\S]/y
 // in double quotes, and in a heredoc a shell expands, where a `"` keeps its backslash
 const unslashed = (s: string) => s.replace(/\\(?:(["\\$`])|\n)/g, '$1')
 const ESCAPES: Record<string, string> = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' }
@@ -93,32 +93,47 @@ const inside = (text: string, start: number, all: About, isPaired: boolean): Ins
   }
 }
 
-// The simple commands of a command, each as its words, their quotes and backslashes undone. One in a substitution is one too,
-// and so is each line of a heredoc, which another shell may run. A comment is none.
-export const commandsIn = (text: string, depth = 0): string[][] => {
-  const all: string[][] = [], docs: Doc[] = [], own = about(text)
+// A simple command: its words, their quotes and backslashes undone, the files it writes to (`into`) and the texts it is given by
+// `<<<` (`fed`). `isPiped`: it reads what another prints.
+export type Command = { words: string[]; into: string[]; fed: string[]; isPiped: boolean }
+// a redirect, with what it goes to where that is a number: `2>&1`
+const REDIRECT = /<<<|[<>]+(?:&(?:\d+-?|-)|[&|])?/y
+const fresh = (isPiped = false): Command => ({ words: [], into: [], fed: [], isPiped })
+// The simple commands of a command. One in a substitution is one too, and so is each line of a heredoc, which another shell may
+// run. A list, `a=(b c)`, is read as a loop over it, `for a in b c`. A comment is none.
+export const commandsIn = (text: string, depth = 0): Command[] => {
+  const all: Command[] = [], docs: Doc[] = [], own = about(text)
   // in a text that is no command, many quotes can have something left open, and each is looked at to the end
-  let words: string[] = [], word: string | undefined, tries = 5, endless = 5
-  const endWord = () => { if (word !== undefined) words.push(word); word = undefined }
-  const end = () => { endWord(); if (words.length) all.push(words); words = [] }
+  let now = fresh(), to = now.words, read: string[] = [], word: string | undefined, tries = 5, endless = 5, isList = false
+  const endWord = () => { if (word !== undefined) { to.push(word); to = now.words } word = undefined }
+  const end = (isPipe = false) => {
+    endWord()
+    // the files it reads by `<` are given to it, and `$(<x)` prints one
+    if (read.length) { now.words.push(...now.words.length ? [] : ['cat'], ...read); read = [] }
+    if (now.words.length || now.into.length || now.fed.length) { all.push(now); now = fresh(isPipe) } else now.isPiped ||= isPipe
+    to = now.words
+    isList = false
+  }
   const inner = (texts: readonly string[]) => { if (depth < 3) for (const x of texts) for (const c of commandsIn(x, depth + 1)) all.push(c) }
   for (let i = 0; i < text.length;) {
     if (text[i] === '#' && word === undefined) { const nl = text.indexOf('\n', i); i = nl < 0 ? text.length : nl; continue }
     const quoted = text[i] === '"' && tries > 0 ? within(text, i, own) : undefined
     if (text[i] === '"' && !quoted) tries--
     if (quoted) {
-      word = (word ?? '') + unslashed(text.slice(i + 1, quoted.to - 1))
+      // what a command in it prints is `$_`, as only the shell knows it; no path is longer than this
+      const said = text.slice(i + 1, quoted.to - 1)
+      word = (word ?? '') + unslashed(said.length > 2000 ? said : quoted.inner.reduce((t, x) => t.replace(`$(${x})`, () => '$_').replace(`\`${x}\``, () => '$_'), said))
       inner(quoted.inner)
       i = quoted.to
       continue
     }
-    // One without quotes is a part of its word, `$_` here as only the shell knows it, and `<(…)` is a word that names no file.
+    // one without quotes is a part of its word too, and `<(…)` is a word that names no file
     const isPart = /^(?:\$\(|`)/.test(text.slice(i, i + 2)), bare = depth < 3 && tries > 0 && (isPart || /^[<>]\(/.test(text.slice(i, i + 2)))
     if (bare) {
       SPAN.lastIndex = i
       const m = text[i] === '`' ? SPAN.exec(text) : null, x = m ? { to: SPAN.lastIndex, inner: [unslashed(m[1]!)] } : text[i] === '`' ? undefined : within(text, i, own)
       if (x) {
-        if (isPart) word = (word ?? '') + '$_'; else { endWord(); words.push('-') }
+        if (isPart) word = (word ?? '') + '$_'; else { endWord(); to.push('-'); to = now.words }
         inner(x.inner)
         i = x.to
         continue
@@ -129,10 +144,23 @@ export const commandsIn = (text: string, depth = 0): string[][] => {
     if (doc) { endWord(); docs.push(doc); i = doc.to; continue }
     // one that nothing ends has all the rest as its body: that is read on as commands, and here for those in a text
     if (endless > 0 && text.startsWith('<<', i) && text[i + 2] !== '<') { endless--; inner(within(text.slice(i), -1, own)!.inner) }
+    REDIRECT.lastIndex = i
+    const redirect = REDIRECT.exec(text)?.[0]
+    if (redirect) {
+      // the number before one is no word
+      if (/^\d+$/.test(word ?? '')) word = undefined
+      endWord()
+      if (!/[\d-]$/.test(redirect)) to = redirect === '<<<' ? now.fed : redirect[0] === '<' ? read : now.into
+      i = REDIRECT.lastIndex
+      continue
+    }
     PIECE.lastIndex = i
     const p = PIECE.exec(text)![0], c = p[0]!
     i = PIECE.lastIndex
-    if (c === '\n' && docs.length) {
+    const list = c === '(' ? /^([A-Za-z_]\w*)(\+?)=$/.exec(word ?? '') : null
+    if (list) { word = undefined; end(); now.words.push('for', list[1]!, 'in', ...list[2] ? [`\${${list[1]}[@]}`] : []); isList = true }
+    else if (isList && c === '\n') endWord()
+    else if (c === '\n' && docs.length) {
       // Each body up to the line that ends it, read on its own, as a quote in it may be an apostrophe. Where the shell expands it,
       // the commands in it stand in a text, whose `#` is no comment.
       end()
@@ -143,8 +171,9 @@ export const commandsIn = (text: string, depth = 0): string[][] => {
       }
     } else if (p === '\\\n' || (p === '$' && text[i] === '"')) continue
     else if (p === '$' && text[i] === '{') { end(); i++ }
-    else if (/[ \t\r<>]/.test(c)) endWord()
-    else if (/[\n;&|()`]/.test(c)) end()
+    else if (/[ \t\r]/.test(c)) endWord()
+    else if (c === '|') { end(text[i] !== '|'); if (text[i] === '|') i++ }
+    else if (/[\n;&()`]/.test(c)) end()
     else {
       word = (word ?? '') + (c === '\\' ? p.slice(1) : c === "'" ? p.slice(1, -1) : p.startsWith("$'") ? unansi(p.slice(2, -1)) : c === '"' ? unslashed(p.slice(1, -1)) : p)
       if (c === '"') inner([...p.matchAll(/\$\(((?:[^()]|\([^()]*\))*)\)|`([^`]*)`/g)].map(m => m[1] ?? m[2]!))

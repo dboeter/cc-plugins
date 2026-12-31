@@ -540,7 +540,7 @@ const world = (on: any, entries: Record<string, unknown> = {}, given: Record<str
   const mtimes = new Map<string, number>(), reads = new Map<string, number>(), kinds = new Map<string, string>()
   on('fs.read', async (_$: any, e: any) => { await ops.read?.(e.path); reads.set(e.path, (reads.get(e.path) ?? 0) + 1); if (!files.has(e.path)) throw new Error(`ENOENT ${e.path}`); return { value: files.get(e.path) } })
   on('fs.write', (_$: any, e: any) => { files.set(e.path, e.text); return { value: undefined } })
-  on('fs.stat', (_$: any, e: any) => ({ value: { kind: kinds.get(e.path) ?? 'file', size: files.get(e.path)?.length ?? 0, mtimeMs: mtimes.get(e.path) ?? 0, isLink: e.path in links, realPath: links[e.path] ?? e.path } }))
+  on('fs.stat', (_$: any, e: any) => (files.has(e.path) || kinds.has(e.path) || e.path in links ? { value: { kind: kinds.get(e.path) ?? 'file', size: files.get(e.path)?.length ?? 0, mtimeMs: mtimes.get(e.path) ?? 0, isLink: e.path in links, realPath: links[e.path] ?? e.path } } : { deny: `ENOENT ${e.path}` }) as any)
   on('prompt.submit', (_$: any, e: any) => { last = e.text; return { text: e.text } })
   const entered = async ($: any, text: string) => { await $.prompt.submit({ text, origin: { kind: 'composer' } }); return last }
   return { store, files, entered, mtimes, reads, kinds, clock, ops, session }
@@ -913,7 +913,7 @@ test('a value with a command in it goes into no command where bash works a text 
   const p = ph('PW'), q = ph('PIN', 2), forms = (cmd: string, v: string, w = v) => { const held = (x: string) => x === q ? w : v; return [withVars(cmd, held, x => x === q ? 'REDACT_2' : 'REDACT_1'), filledIn(cmd, held)] }
   const CODES = ['x$(touch PWNED)9a', 'x[$(touch PWNED)]', 'x`touch PWNED`', 'x${y@P}', 'x[${ touch PWNED; }]']
   const names = [`unset "a[${p}]"`, `x="${p}"; unset "a[$x]"`, `read -r "a[${p}]" <<< 1`, `while IFS= read -r l; do b "$l" "${p}"; done`, `printf -v "a[${p}]" x`, `printf -v "${p}" x`, `declare "a[${p}]=1"`, `declare -i n="${p}"`, `typeset -i n; n="${p}"`, `f() { local -r -i n; n="${p}"; }`, `test -v "a[${p}]"`, `test -v "${p}"`, `[ -v "${p}" ]`, `[[ -v ${p} ]]`, `[[ ! -v "${p}" ]]`, `wait -n -p "a[${p}]"`, `wait -np "${p}"`, `declare -n r="${p}"; b "$r"`, `n="${p}"; b "\${!n}"`, `let "n=${p}"`, `compgen -W "${p}"`]
-  const numbers = [`x="${p}"; b $((x))`, `x="${p}"; ((x))`, `x="${p}"; for ((i=x; i<1; i++)); do b; done`, `x="${p}"; b $[x]`, `x="${p}"; b "\${a[x]}"`, `x="${p}"; a[$x]=1`, `x="${p}"; a=([$x]=1)`, `x="${p}"; a=([0]=1 ["$x"]+=1)`, `x="${p}"; a=([ $x ]=1)`, `x="${p}"; a=(\n  [$x]=1\n)`, `x="${p}"; a+=(b [$x]=1)`, `x="${p}"; b "\${s:x}"`, `x="${p}"; b "\${@:x}"`, `x="${p}"; b "\${a[@]:x}"`, `x="${p}"; b $((1+x))`, `x="${p}"; b $[1+x]`, `[[ "${p}" -eq 1 ]]`, `[[ 1 -lt ${p} ]]`, `x="${p}"; [[ x -ge 1 ]]`, `x="${p}"; b "\${x@P}"`, `OPTIND="${p}"`, `RANDOM="${p}"`, `PS4="${p}"; set -x`, `BASH_ENV="${p}" b`, `x="${p}"; un\\\nset "$x"`]
+  const numbers = [`x="${p}"; b $((x))`, `x="${p}"; ((x))`, `x="${p}"; for ((i=x; i<1; i++)); do b; done`, `x="${p}"; b $[x]`, `x="${p}"; b "\${a[x]}"`, `x="${p}"; a[$x]=1`, `x="${p}"; a=([$x]=1)`, `x="${p}"; a=([0]=1 ["$x"]+=1)`, `x="${p}"; a=([ $x ]=1)`, `x="${p}"; a=(\n  [$x]=1\n)`, `x="${p}"; a+=(b [$x]=1)`, `x="${p}"; b "\${s:x}"`, `x="${p}"; b "\${@:x}"`, `x="${p}"; b "\${a[@]:x}"`, `x="${p}"; a=(y); b "\${a[0]:x}"`, `x="${p}"; b "\${a[-1]: -x}"`, `x="${p}"; b "\${a[0]:0:x}"`, `x="${p}"; b "\${?:x}"`, `x="${p}"; b "\${#:x}"`, `x="${p}"; b $((1+x))`, `x="${p}"; b $[1+x]`, `[[ "${p}" -eq 1 ]]`, `[[ 1 -lt ${p} ]]`, `x="${p}"; [[ x -ge 1 ]]`, `x="${p}"; b "\${x@P}"`, `OPTIND="${p}"`, `RANDOM="${p}"`, `PS4="${p}"; set -x`, `BASH_ENV="${p}" b`, `x="${p}"; un\\\nset "$x"`]
   for (const cmd of [...names, ...numbers]) {
     for (const v of CODES) expect([cmd, v, ...forms(cmd, v)]).toEqual([cmd, v, undefined, undefined])
     // any other goes in, but where it stands in arithmetic or an index itself
@@ -925,7 +925,7 @@ test('a value with a command in it goes into no command where bash works a text 
   // where nothing is worked out it goes in as ever, also where a word only looks like one of these
   for (const cmd of [`a "${p}"`, `[[ "${p}" == a* ]]`, `[ "${p}" != x ]`, `printf '%s' "${p}"`, `curl -v -H "${p}"`, `b "${p}"; wait`, `echo outlet "${p}"`, `/usr/local/bin/b --read-only "${p}"`, `b ~/.local/x "${p}"`, `mount -o ro,local=1 "${p}"`, `git config --local a.b "${p}"`, `cat <<< "${p}"`, `case "${p}" in a) b;; esac`, `x="${p}"; b "\${x:-c}" "\${#x}"`,
     // numbers alone are worked out without a look at any text
-    `b $((1 << 4)) "${p}"`, `if ((1 << 2 > 3)); then b "${p}"; fi`, `b $[1+2] "${p}"`, `b -u "x:${p}" | jq '.items[0].id'`, `x="${p}"; b "\${x:0:5}" "\${x: -4}"`, `a=(x "${p}"); b "\${a[@]}" "\${a[1]}" "\${#a[*]}"`, `a[0]="${p}"`, `a=([1]="${p}" [ 2 ]=x)`, `if [ -f x ]; then b "${p}"; fi`, `[ -f x ] && a[0]="${p}"`, `a=(x y); [ -f x ] && b "${p}"`, `[[ -n "${p}" ]] && b`, `b '\${!REDACT_1:?PW}' "${p}"`]) for (const v of CODES) expect([cmd, v, ...forms(cmd, v).map(x => x !== undefined)]).toEqual([cmd, v, true, true])
+    `b $((1 << 4)) "${p}"`, `if ((1 << 2 > 3)); then b "${p}"; fi`, `b $[1+2] "${p}"`, `b -u "x:${p}" | jq '.items[0].id'`, `x="${p}"; b "\${x:0:5}" "\${x: -4}"`, `a=(x "${p}"); b "\${a[@]}" "\${a[1]}" "\${#a[*]}"`, `a=(x "${p}"); b "\${a[-1]}" "\${a[@]:1}" "\${a[1]:0:5}" "\${a[1]: -4}" "\${a[2]:-x}" "\${?:-x}" "\${#:-0}"`, `a[0]="${p}"`, `a=([1]="${p}" [ 2 ]=x)`, `if [ -f x ]; then b "${p}"; fi`, `[ -f x ] && a[0]="${p}"`, `a=(x y); [ -f x ] && b "${p}"`, `[[ -n "${p}" ]] && b`, `b '\${!REDACT_1:?PW}' "${p}"`]) for (const v of CODES) expect([cmd, v, ...forms(cmd, v).map(x => x !== undefined)]).toEqual([cmd, v, true, true])
 })
 test('a placeholder shortened to a plain variable gets no value that would run where the command has a number or an index', async ($, on) => {
   world(on, { 'vault:s1': { at: 39 * DAY, n: 2, ph: { [ph('API_KEY')]: 'x[$(touch PWNED)]', [ph('PIN', 2)]: 'W0rd-9x' } } })
@@ -2474,7 +2474,7 @@ test('a quote in "$(…)", or in a heredoc there, ends no text around it', () =>
   // the second command is one of its own
   expect(paths(`git commit -m "$(cat <<'EOF'\nfix: a 5" screen isn't wide (yet\nEOF\n)" && cat "x/.env"`).filter(p => p.includes('&&'))).toEqual([])
 })
-for (const text of ['"$(" '.repeat(60_000), '"$('.repeat(60_000), '"`a'.repeat(80_000), '"$(cat <<A\n'.repeat(20_000), 'print("cost: $(" + x + ")")\n'.repeat(10_000), '"$(case '.repeat(20_000) + 'esac', '"$(case x in a) '.repeat(20_000), "$'\\'".repeat(60_000), '"${x:-'.repeat(50_000), '"${ { '.repeat(50_000), `"\${x:-'$("`.repeat(40_000), 'cat <<A '.repeat(20_000) + '\nA\n'.repeat(20_000), 'cat <<E\n' + '$('.repeat(60_000) + '\nE', '((1<<2 '.repeat(40_000)]) test(`the commands in a long text are found in no time: ${JSON.stringify(text.slice(0, 16))}`, () => {
+for (const text of [`"${'$(a)'.repeat(40_000)}"`, '"$(" '.repeat(60_000), '"$('.repeat(60_000), '"`a'.repeat(80_000), '"$(cat <<A\n'.repeat(20_000), 'print("cost: $(" + x + ")")\n'.repeat(10_000), '"$(case '.repeat(20_000) + 'esac', '"$(case x in a) '.repeat(20_000), "$'\\'".repeat(60_000), '"${x:-'.repeat(50_000), '"${ { '.repeat(50_000), `"\${x:-'$("`.repeat(40_000), 'cat <<A '.repeat(20_000) + '\nA\n'.repeat(20_000), 'cat <<E\n' + '$('.repeat(60_000) + '\nE', '((1<<2 '.repeat(40_000)]) test(`the commands in a long text are found in no time: ${JSON.stringify(text.slice(0, 16))}`, () => {
   const t = Date.now()
   pathsIn(text, new Map())
   expect(Date.now() - t).toBeLessThan(3000)
@@ -2633,14 +2633,105 @@ test('a folder called vendor or build is looked in too, after the others', async
 })
 
 test('what a command saves of an env file elsewhere counts as printed, and its own copy spares no line of it', async ($, on) => {
-  const { files, run, mtimes, clock } = await monorepo($, on), v = (n: number) => `k3y${'S'.repeat(8)}${n}`, saves = (path: string, text: string) => { files.set(path, text); mtimes.set(path, 40 * DAY + 5) }
-  void clock
-  saves('/p/before.txt', `NEW_TOKEN=${v(1)}`)
-  expect(await run({ tool: 'Bash', command: 'git show HEAD~1:apps/old/.env | tee before.txt' }, `NEW_TOKEN=${v(1)}`)).toMatch(/^NEW_TOKEN=\$\{REDACT_\d+:\?NEW_TOKEN\}$/)
+  const { files, run, mtimes } = await monorepo($, on), v = (n: number) => `k3y${'S'.repeat(8)}${n}`, saves = (path: string, text: string) => { files.set(path, text); mtimes.set(path, 40 * DAY + 5) }
+  // of another commit, and in a folder that only the shell knows
+  for (const [i, command] of ['git show HEAD~1:apps/old/.env | tee 0.txt', 'cat "$(./where)/.env" | tee 1.txt', 'cat "`dirname $0`/.env" | tee 2.txt', 'cat "$(dirname "$(readlink -f x)")/.env" | tee 3.txt'].entries()) {
+    saves(`/p/${i}.txt`, `NEW_TOKEN=${v(i + 3)}`)
+    expect([command, await run({ tool: 'Bash', command }, `NEW_TOKEN=${v(i + 3)}`)]).toEqual([command, expect.stringMatching(/^NEW_TOKEN=\$\{REDACT_\d+:\?NEW_TOKEN\}$/)])
+  }
   // nothing printed, and read by its own name later
   saves('/p/prod.txt', `PROD_TOKEN=${v(2)}`)
   await run({ tool: 'Bash', command: 'ssh web cat /srv/app/.env > prod.txt' }, '')
+  mtimes.set('/p/prod.txt', 39 * DAY)
   expect(await run({ tool: 'Bash', command: 'cut -d= -f2 prod.txt' }, v(2))).toMatch(/:\?PROD_TOKEN\}$/)
+})
+
+test('a value that git prints and an env file here has too goes by the name of that file', async ($, on) => {
+  const x = `k3y${'N'.repeat(8)}1`, toasts = toasted(on), { run } = await monorepo($, on, { '/p/apps/api/.env': `API_TOKEN=${x}` })
+  await run({ tool: 'Bash', command: 'git log -p | grep TOKEN' }, `+API_TOKEN=${x}`)
+  expect(toasts.at(-1)).toBe('redact: masked 1 value from apps/api/.env (/redact)')
+})
+test('a file with what git or another machine printed can hold lines of an env file that is gone, whatever it is called', async ($, on) => {
+  const { files, run, mtimes } = await monorepo($, on, { '/p/old.patch': '', '/p/notes.txt': '' }), one = (s: string) => s.replace(/REDACT_\d+/g, 'REDACT_1')
+  let n = 0
+  const v = () => `k3y${'P'.repeat(6)}${++n}`, saves = (path: string, text: string) => { files.set(path, text); mtimes.set(path, 40 * DAY + 5) }, T = ph('NEW_TOKEN')
+  // read as it is saved: a hunk names its file, so that a word counts too
+  const x = v(), word = 'staple' + 'horselantern', diff = `diff --git a/apps/old/.env b/apps/old/.env\ndeleted file mode 100644\n--- a/apps/old/.env\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-NEW_TOKEN=${x}\n-OLD_PASSWORD=${word}\n`
+  saves('/p/pr.txt', diff)
+  await run({ tool: 'Bash', command: 'git diff HEAD~1 HEAD > pr.txt' }, '')
+  mtimes.set('/p/pr.txt', 39 * DAY)
+  expect(one(await run({ tool: 'Bash', command: 'tail -2 pr.txt' }, `-NEW_TOKEN=${x}\n-OLD_PASSWORD=${word}`))).toBe(`-NEW_TOKEN=${T}\n-OLD_PASSWORD=${ph('OLD_PASSWORD')}`)
+  // one too long to read counts as a commit does, for each tool, and so does a copy from another machine
+  for (const [command, name] of [['git log -p > all.txt', 'all.txt'], ['git log -p &> out/all.log', 'out/all.log'], ['scp web:/srv/app/settings s.txt', 's.txt'], ['git log -p | sort -o sorted.txt', 'sorted.txt'], ["bash -c 'git log -p > b.txt'", 'b.txt'], ["sudo sh -c 'cat /srv/app/settings > r.txt'", 'r.txt'], ['gpg --output=out.txt -d prod.gpg', 'out.txt'], ['git diff --output=d.txt HEAD~1', 'd.txt']] as const) {
+    saves(`/p/${name}`, 'x'.repeat(1_000_001))
+    await run({ tool: 'Bash', command }, '')
+    for (const [call, print] of [[{ tool: 'Bash', command: `grep TOKEN ${name}` }, y => `-NEW_TOKEN=${y}`], [{ tool: 'Read', file_path: `/p/${name}`, offset: 900 }, y => `900\t-NEW_TOKEN=${y}`], [{ tool: 'Grep', pattern: 'TOKEN', path: name }, y => `${name}:900:NEW_TOKEN=${y}`]] as [object, (y: string) => string][]) { const y = v(); expect([command, call, one(await run(call, print(y)))]).toEqual([command, call, print(T)]) }
+  }
+  // one that is not there yet, as a command in the background writes it, and a copy of one
+  await run({ tool: 'Bash', command: 'git log -p > later.txt', run_in_background: true }, '')
+  saves('/p/copy.txt', 'x'.repeat(1_000_001))
+  await run({ tool: 'Bash', command: 'cp all.txt copy.txt' }, '')
+  for (const name of ['later.txt', 'copy.txt']) { const y = v(); expect([name, one(await run({ tool: 'Bash', command: `grep TOKEN ${name}` }, `-NEW_TOKEN=${y}`))]).toEqual([name, `-NEW_TOKEN=${T}`]) }
+  // a patch says so by its name, and any other file here is what it is
+  for (const [call, print] of [[{ tool: 'Bash', command: 'grep TOKEN old.patch | head' }, y => `-NEW_TOKEN=${y}`], [{ tool: 'Read', file_path: '/p/old.patch', offset: 40 }, y => `40\t-NEW_TOKEN=${y}`]] as [object, (y: string) => string][]) { const y = v(); expect([call, one(await run(call, print(y)))]).toEqual([call, print(T)]) }
+  for (const call of [{ tool: 'Bash', command: 'grep TOKEN notes.txt' }, { tool: 'Read', file_path: '/p/notes.txt' }]) { const y = `NEW_TOKEN=${v()}`; expect([call, await run(call, y)]).toEqual([call, y]) }
+  // So is one that a command beside git writes itself, changes or copies, then and later.
+  for (const [i, write] of [(x: string) => `echo "${x}" > 0.sh`, (x: string) => `cat > 1.sh <<'EOF'\n${x}\nEOF`, (x: string) => `echo "${x}" | tee 2.sh`, () => `sed -i 's/^#//' 3.sh`, () => 'cp notes.txt 4.sh'].entries()) {
+    const y = `NEW_TOKEN=${v()}`, command = `${write(y)}; git add -A; git diff --cached | cat`, name = `${i}.sh`
+    saves(`/p/${name}`, `${y}\n`); files.set('/p/notes.txt', i === 4 ? `${y}\n` : '')
+    expect([command, await run({ tool: 'Bash', command }, `+${y}`)]).toEqual([command, `+${y}`])
+    mtimes.set(`/p/${name}`, 39 * DAY)
+    expect([command, await run({ tool: 'Bash', command: `cat ${name}` }, y)]).toEqual([command, y])
+  }
+  // and one with nothing from elsewhere in it
+  const y = `NEW_TOKEN=${v()}`
+  saves('/p/all.md', `${y}\n`)
+  await run({ tool: 'Bash', command: 'cat *.sh > all.md' }, '')
+  mtimes.set('/p/all.md', 39 * DAY)
+  expect(await run({ tool: 'Bash', command: 'grep TOKEN all.md' }, y)).toBe(y)
+})
+// a commit, an env file that is gone behind it, and what prints that; and git as Python runs it
+const GONE = ['HEAD~1', 'apps/old/.env', 'git show HEAD~1:apps/old/.env'] as const
+const python = (code: string) => `python3 - <<'EOF'\nimport os, subprocess\nshow = lambda f: print(subprocess.run(['git', 'show', f'HEAD~1:{f}'], capture_output=True, text=True).stdout)\n${code}\nEOF`
+test('the lines of an env file that git or another machine prints are known whatever they go through', async ($, on) => {
+  const { run } = await monorepo($, on), one = (s: string) => s.replace(/REDACT_\d+/g, 'REDACT_1'), G = 'grep TOKEN', [R, old] = GONE
+  let n = 0
+  // nothing names the file, but a value that is a secret by itself counts
+  for (const command of [
+    `git log -p 2>&1 | ${G}`, `git log -p |& ${G}`, `git log -p \\\n  | ${G}`, `git log -p | grep 'TOKEN;\\|TOKEN&\\|TOKEN'`, `${G} <(git log -p)`, `x=$(git log -p); echo "$x" | ${G}`, `x=\`git log -p\`\n${G} <<< "$x"`, `${G} <<< "$(git diff ${R} HEAD)"`, `git log -p > a.txt; ${G} a.txt; rm a.txt`, `mapfile -t L < <(git log -p); printf '%s\\n' "\${L[@]}" | ${G}`, `bash <<'EOF'\ngit log -p | ${G}\nEOF`, `f() { git log -p; }; f | ${G}`, `find . -name x -exec git show ${R} \\; | ${G}`,
+    `git grep TOKEN ${R} | cut -d: -f3-`, `git log -p -- ':!package-lock.json' | ${G}`, `git reflog -p | ${G}`, `git fast-export HEAD | ${G}`, `git --no-pager -c color.ui=false log -p | ${G}`, `git -C ../app diff ${R} | ${G}`, `git commit --dry-run -v | ${G}`, `/usr/bin/git log -p | ${G}`, `git.exe log -p | ${G}`, `git log -c | ${G}`, `git log --dd | ${G}`, `git stash show -w | ${G}`, `git stash show --no-renames | ${G}`, `git diff --check | ${G}`, `git diff -O order.txt ${R} | ${G}`, `git format-patch --stdout --stat ${R} | ${G}`, `git grep --cached TOKEN | cut -d: -f2-`, `git show ${R}:a.sh; git show ${R} | ${G}`, `hg cat -r 1 conf | ${G}`,
+    python(`for f in ['${old}']: show(f)`), `node -e 'console.log(require("child_process").execSync("git log -p").toString())' | ${G}`,
+    `ssh web 'grep -rh TOKEN /srv/app'`, `ssh web grep -rn TOKEN /srv/app | cut -d: -f3-`, `ssh web 'find /srv -type f -exec cat {} +'`, 'docker exec app env', `docker exec app grep -rh TOKEN .`, `ssh web 'cd /srv/app && grep -rh TOKEN'`, `docker exec app rg -IN TOKEN`, `ssh web 'cd /srv/app && rg -IN TOKEN'`, `ssh web 'env | grep TOKEN'`, `ssh web 'set | grep TOKEN'`, `sudo grep -rh TOKEN /srv`, `sudo cat /srv/app/settings | ${G}`, `kubectl exec web -- printenv`, `tar -xzf b.tgz -C /tmp/x; ${G} -rh /tmp/x; rm -rf /tmp/x`, `gpg -d prod.gpg | ${G}`, `tar -xOf backup.old | ${G}`, `tar xOf backup.old | ${G}`, `tar -xOf b.tgz -T list.txt | ${G}`, `unzip -p backup.old | ${G}`, `sops -d --output-type dotenv secrets.yaml`, `sops -d secrets.yaml | ${G}`, `zcat dump.txt.gz | ${G}`, `gh api repos/o/r/commits/1a2b3c4 | head -c 50000 | ${G}`, `curl -s https://x.example/settings | ${G}`, `git worktree add ../wt ${R}; ${G} -rh ../wt; git worktree remove --force ../wt`,
+  ]) { const x = `k3y${'T'.repeat(6)}${++n}`; expect([command, one(await run({ tool: 'Bash', command }, `NEW_TOKEN=${x}`))]).toEqual([command, `NEW_TOKEN=${ph('NEW_TOKEN')}`]) }
+  // an address or an image in a value looks like a file and a line in it
+  for (const address of [(x: string) => `https://${x}@o1.example.com:443/1`, (x: string) => `https://app.user:${x}@api.example.com:8443/v1`, (x: string) => `team/app.prod:${x}`, (x: string) => `team/app-12-${x}`]) { const x = `k3y${'X'.repeat(6)}${++n}`, printed = await run({ tool: 'Bash', command: `git log -p | ${G}` }, `NEW_TOKEN=${address(x)}`); expect([address(''), one(printed)]).toEqual([address(''), `NEW_TOKEN=${ph('NEW_TOKEN')}`]) }
+  // a commit in JSON is one line, which `head` can cut off
+  const cut = `k3y${'W'.repeat(6)}1`, json = (x: string) => `{"sha":"1a2b3c4","files":[{"filename":"apps/old/.env","patch":"@@ -1,3 +0,0 @@\\n-PORT=3000\\n-NEW_TOKEN=${x}\\n-REGION=eu"},{"filename":"a.md","patch":"${'+a line of text\\n'.repeat(1500)}`
+  expect(one(await run({ tool: 'Bash', command: 'gh api repos/o/r/commits/1a2b3c4 | head -c 30000' }, json(cut)))).toBe(json(ph('NEW_TOKEN')))
+  // a host's name before the line looks like a file's
+  for (const command of ['for h in a.example.com; do ssh $h cat /srv/app/.env | sed "s/^/$h:/"; done', `for h in a.example.com; do ssh $h 'grep -rh TOKEN /srv' | sed "s/^/$h:/"; done`]) { const x = `k3y${'U'.repeat(6)}${++n}`; expect([command, one(await run({ tool: 'Bash', command }, `a.example.com:NEW_TOKEN=${x}`))]).toEqual([command, `a.example.com:NEW_TOKEN=${ph('NEW_TOKEN')}`]) }
+})
+test('so is a password that is a word where the command gives its file alone to what prints it, whatever it goes through', async ($, on) => {
+  const { run } = await monorepo($, on), one = (s: string) => s.replace(/REDACT_\d+/g, 'REDACT_1'), [R, old, show] = GONE
+  const letters = (i: number) => [...i.toString(26)].map(c => 'abcdefghijklmnopqrstuvwxyz'[parseInt(c, 26)]).join('')
+  for (const [i, command] of [
+    `${show} 2>&1 | grep PASS`, `${show} 2>/dev/null | grep PASS`, `${show} |& grep PASS`, `git log -p -- ${old} 2>&1 | grep PASS`, `git diff ${R} -- ${old} | grep PASS`, `git diff-tree -p ${R} HEAD -- ${old} | grep PASS`, `grep PASS <(${show})`, `cat <<< "$(${show})"`, `${show} > o.txt; cat o.txt; rm o.txt`, `${show} &> o.txt && grep PASS o.txt && rm o.txt`, `${show} >& o.txt; cat o.txt; rm o.txt`, `${show} >| o.txt; cat o.txt; rm o.txt`, `${show} | tee o.txt | grep PASS`, `${show} | tee o.txt > /dev/null; cat o.txt; rm o.txt`, `(${show}) | python3 -c 'print(input())'`, `${show} | rg PASS`, `${show} | tr -d '\\r' | grep PASS`, `${show} | tail -n +3`, `${show} | head -n "$N"`, `${show} | cut -d = -f 1-`, `${show} | nl -b a`, `git.exe show ${R}:${old} | grep PASS`, `mapfile -t L < <(${show}); printf '%s\\n' "\${L[@]}"`, `bash <<'EOF'\n${show}\nEOF`, `ssh web <<EOF\ncat /srv/app/.env\nEOF`, `${show} | python3 -c 'import sys; print(sys.stdin.read())'`,
+    `while read -r f; do git show "${R}:$f"; done <<< ${old}`, `read -r f <<< ${old}; git show "${R}:$f"`, `echo ${old} | while read -r f; do git show "${R}:$f"; done`, `printf '%s\\n' ${old} | while read -r f; do git show "${R}:$f"; done`, `x=$(echo ${old} | xargs -I{} git show ${R}:{}); echo "$x" | cat`, `echo ${R}:${old} | xargs git show`, `echo ${old} | xargs -I % sh -c 'git show ${R}:%'`, `echo ${old} | xargs -I% sh -c 'git show ${R}:%'`, `files=(${old}); git show "${R}:\${files[0]}"`, `files=(\n  ${old}\n)\nfor f in "\${files[@]}"; do git show "${R}:$f"; done`, `function f { git show "${R}:$1"; }; f ${old}`,
+    `git worktree add ../wt ${R} && cat ../wt/${old}; git worktree remove --force ../wt`, `git worktree add ../wt ${R} && cat ../wt/apps/*/.env; git worktree remove --force ../wt`, `d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; git archive ${R} | tar -x -C "$d"; cat "$d/${old}"`, `mkdir x; tar -xf b.tar -C x; cat x/${old}; sh -c 'rm -r x'`, `mkdir x; tar -xf b.tar -C x; cat x/${old}; /bin/rm -r x`, `mkdir x; tar -xf b.tar -C x; cat x/${old}; find x -delete`,
+    `git worktree add ../wt ${R} && echo "$(<../wt/${old})"; git worktree remove --force ../wt`, `unzip -p b.zip ${old}`, `tar xOf b.tar ${old}`, `tar -xf b.tar --to-stdout ${old}`, `sops -d apps/old/prod.env | grep PASS`,
+    python(`for f in ['${old}']: show(f)`), python(`files = ['${old}']\nfor f in files: show(f)`), python(`os.system('${show}')`), `node -e 'console.log(require("child_process").execSync("${show}").toString())'`,
+  ].entries()) { const word = `staple${letters(i + 26)}horse` + 'lantern'; expect([command, one(await run({ tool: 'Bash', command }, `LOOP_PASSWORD=${word}`))]).toEqual([command, `LOOP_PASSWORD=${ph('LOOP_PASSWORD')}`]) }
+})
+test('beside those, the lines of another file stay where the command, a search or the file itself says whose they are', async ($, on) => {
+  const { files, run } = await monorepo($, on), G = 'grep TOKEN', [R, old, show] = GONE
+  const S = `k3y${'V'.repeat(6)}1`, D = `DEPLOY_TOKEN=${S}`, W = 'LOOP_PASSWORD=marble' + 'orchardlantern'
+  files.set('/p/scripts/x.sh', `${D}\n`); files.set('/p/notes.md', `${D}\n`)
+  for (const [command, print] of [
+    ['git diff | head -3; grep -H TOKEN *.md', `notes.md:${D}`], ['git diff | head -3; grep TOKEN $(git ls-files)', `notes.md:${D}`], ['git diff | head -3; grep TOKEN < notes.md', D], ['git diff | head -3; xargs cat <<< notes.md', D], [`git log -p -- README.md 2>&1 | ${G}`, D], [`git diff ${R} README.md | ${G}`, D], [`git show ${R}:deploy.sh 2>&1 | ${G}`, D], ['git grep -h TOKEN', D], ['git grep -h TOKEN -- scripts', D], [`git log --oneline -3; sh print.sh`, D], ['git log --oneline -3; git -C ../app ls-files; sh print.sh', D], ['npm run build-docker', D], ['git status -s; sh print.sh', D], ['git -C ../app ls-files; sh print.sh', D], ['git add -A && git commit -m x && sh print.sh', D], ['ssh web cat /srv/app/run.sh', D], [`ssh web 'cd /srv/app && cat run.sh | ${G}'`, D], [`ssh web 'cd /srv/app && git fetch && cat run.sh'`, D], [`ssh web 'cd /srv && rg -n TOKEN'`, `run.sh:3:${D}`], ['tar tzf b.tgz; sh print.sh', D], ['curl -s https://x.example/run.sh', D], ['tar xOf b.old app/run.sh', D], ['unzip -p b.zip app/run.sh', D], ['git stash; sh print.sh', D], ['git stash show; sh print.sh', D], ['git stash list --date=iso; sh print.sh', D], ['git log --stat --since=1.week -3 --format=%h; sh print.sh', D], [`git grep -l TOKEN ${R}; sh print.sh`, D], ['git diff --stat; sh print.sh', D],
+    [`git grep -n TOKEN ${R}`, `${R}:scripts/y.sh:3:${D}`], [`git grep TOKEN ${R}`, `${R}:README.md:    export ${D}`], [`git grep -n TOKEN ${R}`, `${R}:.github/ci.yml:12:      - run: ${D} make`], ['ssh web grep -rn TOKEN /srv', `/srv/app/bin/run:3:${D}`], ['ssh web grep -rn -A1 TOKEN /srv', `/srv/app/run.sh-4-${D}`], ['git diff | cat; cat scripts/*', D],
+    [python("for f in ['notes', 'conf']: show(f)"), W], [python(`show('${old}')`), `a line of a text\nand one more\n${W}`],
+    [`${show} 2>&1; cat notes.sh`, W], [`${show}; sh print.sh`, W], [`${show} || make print`, W], [`${show} | python3 print.py notes.sh`, W], [`for f in ${old} Makefile; do git show "${R}:$f"; done`, W], [`files=(notes.sh); files+=(${old}); for f in "\${files[@]}"; do git show "${R}:$f"; done`, W], [`git show ${R}:${old} ${R}:notes.sh`, W], [`while read -r f; do git show "${R}:$f"; done <<< "${old} notes.sh"`, W], [`git ls-tree -r --name-only ${R} | while read -r f; do git show "${R}:$f"; done`, W], [`files=(${old} notes.sh); git show "${R}:\${files[1]}"`, W],
+  ] as const) expect([command, await run({ tool: 'Bash', command }, print)]).toEqual([command, print])
 })
 
 test('a cd with options is followed, and a script written after a cd has the env files of the project the session started in', async ($, on) => {
@@ -2859,15 +2950,16 @@ test('the values of an env file that is gone are found in a commit, an archive o
     [`git show ${R} | grep TOKEN`, x => `-NEW_TOKEN=${x}`], ['git log -p | grep TOKEN', x => `-NEW_TOKEN=${x}`], ['{ echo old; git log -p; } | grep TOKEN', x => `-NEW_TOKEN=${x}`], ['for c in $(git log --format=%h); do git show $c; done | grep TOKEN', x => `-NEW_TOKEN=${x}`], ["bash -c 'git log -p' | grep TOKEN", x => `-NEW_TOKEN=${x}`], ["ssh web 'cd /srv/app && git log -p' | grep TOKEN", x => `-NEW_TOKEN=${x}`], ['gh pr diff 12 | grep TOKEN', x => `+NEW_TOKEN=${x}`],
     // a hunk of another file that was cut off, so that what follows would fill it up
     [`git diff README.md | head -7; git show ${R} | grep TOKEN`, x => `${readme().split('\n').slice(0, 7).join('\n')}\n-NEW_TOKEN=${x}`], [`git diff README.md | head -7; git show 85d3299 | sed 's/^/ /'`, x => `${readme().split('\n').slice(0, 7).join('\n')}\n PORT=3000\n NEW_TOKEN=${x}`],
+    // a diff without its heading behind another's, which has no hunk above or behind one that was cut off
+    [`git diff README.md; git diff ${R} -- apps/old/.env | tail -n +6`, x => `${readme()}@@ -1,3 +0,0 @@\n-PORT=3000\n-NEW_TOKEN=${x}\n-REGION=eu`], [`git diff README.md | head -7; git diff -U0 ${R} -- apps/old/.env | tail -n +6`, x => `${readme().split('\n').slice(0, 7).join('\n')}\n@@ -9,2 +8,0 @@\n-NEW_TOKEN=${x}\n-REGION=eu`],
     // with no name from the start
     ['git cat-file -p 85d3299', text], ['git show 85d3299', text], ['git grep -h TOKEN HEAD~2', x => `NEW_TOKEN=${x}`], ['git archive HEAD~2 apps | tar -xO', text], ['tar -xzOf b.tgz', text], ['unzip -p b.zip', text], ['ssh web "cat $f"', text], ['ssh web cat $f', text], [`for f in $(git ls-tree -r --name-only ${R} apps/old); do git show "${R}:$f"; done`, text],
     // a patch in a file, its names apart from its lines; and one key after another on a long line
-    ['sort c.patch', x => (readme() + gone(x)).trimEnd().split('\n').sort().join('\n')], ["paste -sd' ' c.patch", x => gone(x).trimEnd().replace(/\n/g, ' ')], [`git show ${R}:apps/old/.env | paste -sd' '`, x => `PORT=3000 NEW_TOKEN=${x} ${'LOG_LEVEL=info '.repeat(20)}`],
+    ...['c.patch', 'changes.txt'].flatMap(f => [[`sort ${f}`, (x: string) => (readme() + gone(x)).trimEnd().split('\n').sort().join('\n')], [`paste -sd' ' ${f}`, (x: string) => gone(x).trimEnd().replace(/\n/g, ' ')]] as const), [`git show ${R}:apps/old/.env | paste -sd' '`, x => `PORT=3000 NEW_TOKEN=${x} ${'LOG_LEVEL=info '.repeat(20)}`],
     ['git grep -n TOKEN HEAD~2', x => `HEAD~2:"apps/caf\\303\\251/.env":3:NEW_TOKEN=${x}`], ['ssh web diff -r /srv/a /srv/b', x => `diff -r /srv/a/.env /srv/b/.env\n2c2\n< NEW_TOKEN=${x}\n---\n> NEW_TOKEN=`],
   ] as [string, (x: string) => string][]) await all(command, print)
   // `cat -A` ends each line with a `$`, which can be the value's own
-  const end = v()
-  expect((await run({ tool: 'Bash', command: `git show ${R} | cat -A` }, lines(gone(end), l => `${l}$`))).includes(end)).toBe(false)
+  for (const [command, print] of [[`git show ${R} | cat -A`, gone], ['diff -u <(git show HEAD~1:apps/old/.env) README.md | cat -A', (x: string) => `--- /dev/fd/63^I2026-12-30 10:00\n+++ README.md^I2026-12-30 10:00\n@@ -1 +1 @@\n-NEW_TOKEN=${x}\n+# Portal`]] as const) { const x = v(); expect([command, (await run({ tool: 'Bash', command }, lines(print(x), l => `${l}$`))).includes(x)]).toEqual([command, false]) }
   const commit = (x: string) => JSON.stringify({ files: [{ filename: 'apps/old/.env', status: 'removed', patch: `@@ -1,3 +0,0 @@\n-PORT=3000\n-NEW_TOKEN=${x}\n-REGION=eu` }] }), x = v()
   expect(one(await run({ tool: 'Bash', command: 'gh api repos/o/r/commits/1a2b3c4' }, commit(x)))).toBe(commit(T))
   // an MCP server's, which runs no command
@@ -2876,9 +2968,11 @@ test('the values of an env file that is gone are found in a commit, an archive o
   // A password that is a plain word counts where the text says whose line it is, and there alone.
   const word = (i: number) => `staple${'abcdefghijklmnopqrstuvwxyz'[i]}horse` + 'battery', P = ph('OLD_PASSWORD'), show = (w: string) => `apps/old/.env\nOLD_PASSWORD=${w}`, off = (w: string) => gone(w, undefined, undefined, 'OLD_PASSWORD')
   for (const [i, [command, print, is]] of ([
-    [`git show ${R}`, w => readme() + off(w), true], [each('echo "=== $f ==="'), w => `=== ${show(w).replace('\n', ' ===\n')}`, true], ['diff <(git show HEAD~1:apps/old/.env) apps/web/.env', w => `2d1\n< OLD_PASSWORD=${w}`, true], ['diff -u <(git show HEAD~1:apps/old/.env) README.md', w => `--- /dev/fd/63\t2026-12-30 10:00\n+++ README.md\t2026-12-30 10:00\n@@ -1 +1 @@\n-OLD_PASSWORD=${w}\n+# Portal`, true],
+    [`git show ${R}`, w => readme() + off(w), true], [each('echo "=== $f ==="'), w => `=== ${show(w).replace('\n', ' ===\n')}`, true], ['diff <(git show HEAD~1:apps/old/.env) apps/web/.env', w => `2d1\n< OLD_PASSWORD=${w}`, true], ['diff -u <(git show HEAD~1:apps/old/.env) README.md', w => `--- /dev/fd/63\t2026-12-30 10:00\n+++ README.md\t2026-12-30 10:00\n@@ -1 +1 @@\n-OLD_PASSWORD=${w}\n+# Portal`, true], [each('echo', ' | sed "s|^|$f: |"'), w => `apps/old/.env: PORT=3000\napps/old/.env: OLD_PASSWORD=${w}`, true],
     [`git show ${R} | cat -n`, w => lines(off(w), (l, i) => `     ${i + 1}\t${l}`), true], [`git show ${R} | grep -n ''`, w => lines(off(w), (l, i) => `${i + 1}:${l}`), true], [`git show ${R} | sed 's/^/> /'`, w => lines(off(w), l => `> ${l}`), true], ['git log -p --color-words', w => `--- a/apps/old/.env\n+++ /dev/null\n@@ -1 +0,0 @@\n\x1b[31mOLD_PASSWORD=${w}\x1b[m`, true],
     [`git show ${R} | grep -E '^diff|PASS'`, w => `diff --git "a/apps/caf\\303\\251/.env" "b/apps/caf\\303\\251/.env"\n-OLD_PASSWORD=${w}`, true], [each("printf '%s\\n```\\n' $f"), w => `${show(w).replace('\n', '\n```\n')}\n\`\`\``, true],
+    [`git show ${R} | grep -E '^diff|^@@|PASS'`, w => `diff --git a/apps/old/.env b/apps/old/.env\n@@ -1,4 +1,4 @@\n-A_PASS=1\n@@ -9,4 +9,4 @@\n-OLD_PASSWORD=${w}`, true],
+    ['git grep -n PASS HEAD~2', w => `HEAD~2:"apps/caf\\303\\251/.env":3:OLD_PASSWORD=${w}`, true], ['ssh web diff -r /srv/a /srv/b', w => `diff -r /srv/a/.env /srv/b/.env\n2c2\n< OLD_PASSWORD=${w}\n---\n> OLD_PASSWORD=`, true],
     ...['--- old ---', '==> old <==', '==> apps/old <=='].map(t => [`echo "${t}"; git show ${R}:apps/old/.env | sed 's/^/  /'`, (w: string) => `${t}\n  PORT=3000\n  OLD_PASSWORD=${w}`, true]),
     [`git show ${R}`, w => readme(` OLD_PASSWORD=${w}`) + gone('1'), false], [`git show ${R} | grep PASS`, w => `-OLD_PASSWORD=${w}`, false], [each('echo "$f"'), show, false],
     // behind the end of a hunk, and beside the heading of a file that is gone, which has no line of both sides
@@ -2888,7 +2982,7 @@ test('the values of an env file that is gone are found in a commit, an archive o
   const S = `k3y${'R'.repeat(6)}1`
   files.set('/p/scripts/x.sh', `DEPLOY_TOKEN=${S}\nset -e\n`); files.set('/p/café/x.sh', `CAFE_TOKEN=${S}\n`)
   for (const [command, print] of [
-    [`git show ${R}`, readme(` export DEPLOY_TOKEN=${S}`) + gone('1')], ['git log -p -- README.md | grep TOKEN', ` export DEPLOY_TOKEN=${S}`], [`git show ${R}:deploy.sh | grep TOKEN`, `DEPLOY_TOKEN=${S}`], ['git diff | cat', readme(` export DEPLOY_TOKEN=${S}`)], ['tar -xzOf b.tgz app/deploy.sh', `DEPLOY_TOKEN=${S}`], ['git archive HEAD | tar -x -C /tmp/x; sh print.sh', `DEPLOY_TOKEN=${S}`],
+    [`git show ${R}`, readme(` export DEPLOY_TOKEN=${S}`) + gone('1')], [`git show ${R}`, `${readme()}@@ -20,2 +20,2 @@\n export DEPLOY_TOKEN=${S}\n-a\n+b\n${gone('1')}`], [`git show ${R}`, `diff --git a/Makefile b/Makefile\n--- a/Makefile\n+++ b/Makefile\n@@ -30,2 +30,2 @@\n a\n-b\n+c\n${readme(` export DEPLOY_TOKEN=${S}`)}`], ['git log -p -- README.md | grep TOKEN', ` export DEPLOY_TOKEN=${S}`], [`git show ${R}:deploy.sh | grep TOKEN`, `DEPLOY_TOKEN=${S}`], ['git diff | cat', readme(` export DEPLOY_TOKEN=${S}`)], ['tar -xzOf b.tgz app/deploy.sh', `DEPLOY_TOKEN=${S}`], ['tar czf b.tgz scripts; sh print.sh', `DEPLOY_TOKEN=${S}`],
     ['for f in $(git ls-files scripts); do echo "== $f"; git show "HEAD:$f"; done', `== scripts/x.sh\nDEPLOY_TOKEN=${S}\nset -e`], [`git show ${R} | grep '^[-+]'`, `--- "a/caf\\303\\251/x.sh"\n+++ "b/caf\\303\\251/x.sh"\n+CAFE_TOKEN=${S}`],
   ] as [string, string][]) expect([command, await run({ tool: 'Bash', command }, print)]).toEqual([command, print])
   // and of one that may be an env file's no more goes than the value
@@ -2949,12 +3043,12 @@ test('text that only mentions an env file keeps its own lines', async ($, on) =>
     // one that is only named, looked for or picked beside others, or not there
     'echo .env >> .gitignore; cat $(git ls-files scripts)', '[ -f .env.prod ] || echo "no .env.prod"; cat $(git ls-files scripts)', 'ls .env.prod* 2>/dev/null; cat $(git ls-files scripts)', 'git ls-files .env.prod; cat $(git ls-files scripts)', "find . -name '.env.prod*'; find scripts -type f | xargs cat",
     // an env file that is not there printed nothing
-    'cat .env.prod 2>/dev/null; cat $(git ls-files scripts)', 'cat .env.prod 2>/dev/null; find scripts -type f | xargs cat', 'cat .env.prod 2>/dev/null; sh print.sh', 'cat .env.prod 2>/dev/null; make -n deploy', 'cat .env.prod || echo none; grep -rh "KEY=" scripts', 'git diff -- .env.prod; cat $(git ls-files scripts)', 'cat apps/*/.env.prod 2>/dev/null; sh print.sh',
+    'cat .env.prod 2>/dev/null; cat $(git ls-files scripts)', 'cat .env.prod 2>/dev/null; find scripts -type f | xargs cat', 'cat .env.prod 2>/dev/null; sh print.sh', 'cat .env.prod 2>/dev/null; make -n deploy', 'cat .env.prod || echo none; grep -rh "KEY=" scripts', 'cat apps/*/.env.prod 2>/dev/null; sh print.sh',
     `python3 -c "for p in Path('scripts').iterdir():\n  if not str(p).endswith('/.env'): print(p.read_text())"`, "for f in $(ls scripts | grep -v '\\.env'); do cat scripts/$f; done"]) await same(command, deploy)
   for (const call of [{ pattern: '.env' }, { query: 'KEY=', exclude: ['.env', 'dist'] }, { pattern: 'KEY=', excludePattern: '.env' }]) expect([call, await run({ tool: 'mcp__fs__search', path: 'scripts', ...call }, deploy)]).toEqual([call, deploy])
   // one of another commit printed beside others: what looks like a secret by itself can be from there, a line of code can not
-  const plain = `STATE_KEY=prod/terraform.tfstate\nSECRET_KEY=os.environ["SECRET_KEY"]\n`, old = await run({ tool: 'Bash', command: 'git show HEAD:.env.prod 2>/dev/null; cat $(git ls-files scripts)' }, `${plain}OLD_TOKEN=k3yOOOOOO7abcd`)
-  expect([old.startsWith(plain), old.slice(plain.length).replace(/REDACT_\d+/, 'REDACT_1')]).toEqual([true, `OLD_TOKEN=${ph('OLD_TOKEN')}`])
+  const plain = `STATE_KEY=prod/terraform.tfstate\nSECRET_KEY=os.environ["SECRET_KEY"]\n`
+  for (const [i, first] of ['git show HEAD:.env.prod 2>/dev/null', 'git diff -- .env.prod'].entries()) expect([first, (await run({ tool: 'Bash', command: `${first}; cat $(git ls-files scripts)` }, `${plain}OLD_TOKEN=k3yOOOOOO${i}abcd`)).replace(/REDACT_\d+/, 'REDACT_1')]).toEqual([first, `${plain}OLD_TOKEN=${ph('OLD_TOKEN')}`])
   const lines = `STATE_KEY=prod/terraform.tfstate\nSECRET_KEY=os.environ["SECRET_KEY"]`
   // given to a program, or taken in beside other files
   for (const command of ['make -n deploy ENV_FILE=config/prod.env', 'sh scripts/print.sh config/prod.env', 'node --env-file-if-exists=config/.env p.js', 'dotenv -e apps/web/.env.local -- sh scripts/print.sh', `grep -rh "KEY=" --include='*.env' --include='*.sh' .`, `rg -IN "KEY=" -g '*.env' -g '*.sh'`, "find . \\( -name '*.env' -o -name '*.sh' \\) -exec cat {} +"]) await same(command, lines)
