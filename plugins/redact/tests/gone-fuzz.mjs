@@ -1,5 +1,6 @@
-// Random mixes of what real git, tar, diff and a loop print of env files that are gone, each with something printed before it, a
-// way it goes on (a variable, a file, a function, another shell) and a filter behind it. live.mjs runs this as `shell`. For
+// Random mixes of what real git, tar, diff and a loop print of env files that are gone, or stand-ins for ssh and the like of one
+// elsewhere, each with something printed before it, a way it goes on (a variable, a file, a function, another shell) and a filter
+// behind it. live.mjs runs this as `shell`. For
 // ../hooks/printed.ts, and `printedBy` in ../hooks/calls.ts: the name of such a file can stand far from its lines, or nowhere, and
 // every token in them still has to be known. So has a password that is a plain word where the command names that file and prints
 // nothing else; one of another file has to stay, where nothing filters what is printed.
@@ -12,37 +13,68 @@ import { inTurn, random } from './shell-fuzz.mjs'
 
 // Each file's token, and a password that is a plain word. The same letters turned round are a key and a password in two addresses,
 // whose host and port can look like a file and a line in it.
-const GONE = { old: ['Zx9Qw3Lm7Kp2Vb5N', 'staplehorsecorrect'], moved: ['Yt8Rf4Jn6Hs1Wd3C', 'batteryharborlemon'], cafe: ['Pk5Vz2Gb9Tm4Xq7L', 'violetanchormeadow'], web: ['Mj7Cn3Fw8Rd6Bs2H', 'coppertinselharvest'] }, OTHER = 'marbleorchardlantern'
+const GONE = { old: ['Zx9Qw3Lm7Kp2Vb5N', 'staplehorsecorrect'], moved: ['Yt8Rf4Jn6Hs1Wd3C', 'batteryharborlemon'], cafe: ['Pk5Vz2Gb9Tm4Xq7L', 'violetanchormeadow'], web: ['Mj7Cn3Fw8Rd6Bs2H', 'coppertinselharvest'], next: ['Hd6Lk8Sv3Bw5Qz9T', 'magnetwillowcanyon'], far: ['Uf2Xc7Pn4Gj9Rb6M', 'saddlecometpepper'] }, OTHER = 'marbleorchardlantern'
 const secretsOf = token => [0, 5, 9].map(n => token.slice(n) + token.slice(0, n))
 const envOf = ([token, word], port = 3000, [, key, password] = secretsOf(token)) => `# settings\nPORT=${port}\nLOG_LEVEL=info\nNEW_TOKEN=${token}\nDB_PASSWORD=${word}\nDSN_TOKEN=https://${key}@o1.example.com:443/1\nTOKEN_URL=https://app.user:${password}@api.example.com:8443/v1\nAPP_NAME=portal\nREGION=eu-west-1\nCACHE_TTL=300\n`
+
+// What gets at another machine, a container or another user, for tests: each runs its command in a folder under `top`, whose files it
+// calls /srv/…, and `docker exec` has the values of its .env as variables. The folder to put first on the PATH.
+export const elsewhere = (top, files) => {
+  const far = path.join(top, 'far'), bin = path.join(top, 'bin')
+  for (const [p, s] of Object.entries(files)) { const at = path.join(far, 'srv', p); fs.mkdirSync(path.dirname(at), { recursive: true }); fs.writeFileSync(at, s) }
+  fs.mkdirSync(bin, { recursive: true })
+  fs.writeFileSync(path.join(bin, 'ssh'), `#!/bin/bash
+far='${far}' name=\${0##*/}
+if [ $name = scp ]; then from=\${1#*:}; exec cp "\${from//\\/srv/$far/srv}" "$2"; fi
+[ $name = docker ] && shift
+while [[ $1 == -* ]]; do [[ $1 == -[oue] ]] && shift; shift; done
+[ $name = sudo ] || shift
+cd "$far/srv/app"
+case $name in docker) set -a; . ./.env; set +a;; ssh) [ $# = 0 ] || set -- bash -c "$*";; esac
+[ $# = 0 ] && set -- bash
+case "$*" in bash|sh|'bash -s'|'bash -c bash'*) sed "s#/srv#$far/srv#g" | "$@";; *) "\${@//\\/srv/$far/srv}";; esac 2>&1 | sed "s#$far##g"
+`, { mode: 0o755 })
+  for (const n of ['sudo', 'docker', 'scp']) fs.symlinkSync('ssh', path.join(bin, n))
+  return bin
+}
 const NOW = { 'apps/web/.env': 'PORT=3000\nLOG_LEVEL=info\nAPP_NAME=portal\nREGION=eu-west-1\n', 'apps/api/.env': 'PORT=4000\nLOG_LEVEL=debug\n' }
 
 const FIRST = ['', '', 'echo ---; ', 'echo "--- old ---"; ', 'echo "==> old <=="; ', 'echo "==> apps/old <=="; ', 'echo "=== old ==="; ', 'echo "+++ old"; ', 'git diff START HEAD -- README.md; ', 'git diff START HEAD -- README.md | head -7; echo "--- old ---"; ', 'head -3 README.md Makefile; ', 'head -3 apps/web/.env apps/api/.env; ', 'cat README.md; ', 'git log --oneline -3; ', 'diff -u README.md Makefile; ']
 const each = (title, then = '') => `for f in $(git ls-tree -r --name-only START apps/old); do ${title}; git show "START:$f"${then}; done`
 // those that name one file, and print that alone
 const NAMED = ['git show START:apps/old/.env', 'git cat-file -p START:apps/old/.env', 'git show HEAD~1 -- apps/old/.env', 'git log -p -- apps/old/.env', 'git diff START HEAD -- apps/old/.env', 'git diff START HEAD -- apps/old/.env | tail -n +6', 'git blame START -- apps/old/.env', 'git blame -s START -- apps/old/.env', 'git archive START apps/old/.env | tar -xO', 'F=apps/old/.env; git show "START:$F"', 'show() { git show "START:$1"; }; show apps/old/.env', 'while read -r f; do git show "START:$f"; done <<< apps/old/.env',
+  'echo apps/old/.env; git show START:apps/old/.env', 'git show 1.x:apps/old/.env', 'git archive START | tar -xO apps/old/.env', 'tar -xOf b.tar apps/old/.env',
+  // one on another machine, of another user or in a container, by what the shell there has itself, and a copy of one
+  'ssh web cat /srv/app/.env', "ssh web 'while read -r l; do echo \"$l\"; done < /srv/app/.env'", "sudo bash -c 'mapfile -t a < /srv/app/.env; printf \"%s\\n\" \"${a[@]}\"'", "docker exec app sh -c '. /srv/app/.env; echo \"NEW_TOKEN=$NEW_TOKEN\"; echo \"DB_PASSWORD=$DB_PASSWORD\"'", "echo 'cat /srv/app/.env' | ssh web", 'scp web:/srv/app/.env c.yml; cat c.yml; rm c.yml',
+  `ssh -o "StrictHostKeyChecking no" web 'cat /srv/app/.env'`, `docker exec -e "A=b c" app sh -c 'cat /srv/app/.env'`, 'sudo dd if=/srv/app/.env of=c.txt status=none; cat c.txt; rm c.txt',
+  // held against another by way of a file or under a label
+  'git show START:apps/old/.env > c.yml; diff -u c.yml apps/web/.env; rm c.yml', 't=$(mktemp); ssh web cat /srv/app/.env > "$t"; diff -u apps/web/.env "$t"; rm "$t"', 'diff -u --label old --label new <(git show START:apps/old/.env) apps/web/.env', 'git show START:apps/old/.env > c.txt; git diff --no-index c.txt apps/web/.env; rm c.txt',
   'echo apps/old/.env | xargs -I{} git show START:{}', 'files=(apps/old/.env); for f in "${files[@]}"; do git show "START:$f"; done', 'd=$(mktemp -d); git archive START | tar -x -C "$d"; cat "$d/apps/old/.env"; rm -rf "$d"', 'diff <(git show START:apps/old/.env) apps/web/.env']
-const SHOW = [...NAMED, 'git cat-file -p HASH', 'git show HEAD~1', 'git log -p', 'git log -p -- apps/old', 'git log --graph -p', 'git log -p --reverse', 'git diff START HEAD', 'git diff -R START HEAD', 'git diff -U0 START', 'git diff --no-prefix START', 'git -c diff.mnemonicPrefix=true diff START', 'git diff --no-renames START', 'git diff --word-diff START', 'git diff --color=always START', 'git diff --stat -p START', 'git diff-tree -p START HEAD', 'git format-patch --stdout -1 HEAD~1',
+const SHOW = [...NAMED, 'git diff --no-prefix START HEAD', 'git -c diff.mnemonicPrefix=true diff START', 'git diff START HEAD -- Makefile README.md; diff -u --label old --label new README.md <(git show START:apps/old/.env)', 'git diff --color=always START HEAD', 'git show 1.x', 'git diff 1.x HEAD', 'git diff release.md', 'git grep -h TOKEN 1.x', 'git log -p -- apps/next.js', 'git diff --color-words START HEAD', 'git show --color-words HEAD~1', "ssh web 'grep -rh TOKEN /srv/example.com'", 'docker exec app env', "docker exec app sh -c 'echo \"NEW_TOKEN=$NEW_TOKEN\"'", 'grep -ah TOKEN b.tar', 'tar -xOf b.tar', 'git cat-file -p HASH', 'git show HEAD~1', 'git log -p', 'git log -p -- apps/old', 'git log --graph -p', 'git log -p --reverse', 'git diff START HEAD', 'git diff -R START HEAD', 'git diff -U0 START', 'git diff --no-prefix START', 'git -c diff.mnemonicPrefix=true diff START', 'git diff --no-renames START', 'git diff --word-diff START', 'git diff --color=always START', 'git diff --stat -p START', 'git diff-tree -p START HEAD', 'git format-patch --stdout -1 HEAD~1',
   'git grep -n TOKEN START', 'git grep -h TOKEN START', 'git grep TOKEN START | cut -d: -f3-', 'git reflog -p', 'git fast-export HEAD', 'git archive START apps | tar -xvO 2>&1', 'd=$(mktemp -d); git archive START | tar -x -C "$d"; grep -rh TOKEN "$d"; rm -rf "$d"', 'diff -u <(git show START:apps/old/.env) README.md', 'diff -c <(git show START:apps/old/.env) apps/web/.env', 'diff -y <(git show START:apps/old/.env) apps/web/.env', 'head README.md <(git show START:apps/old/.env)',
   each('echo "=== $f ==="'), each('echo "--- $f"'), each('echo "==> $f <=="'), each('echo "# $f"'), each('echo "$f:"'), each('echo "$f"'), each("printf '%s\\n```\\n' \"$f\""), each('echo "== $f"', " | sed 's/^/    /'"), 'for c in $(git rev-list --all); do echo "== $c"; git show $c; done', 'git ls-tree -r --name-only START apps/old | while read -r f; do git show "START:$f"; done']
 // How what `s` prints gets to the filter `t` behind it, by way of a file `o` in some.
 const ON = [(s, t) => s + t, (s, t) => s + t, (s, t) => s + t, (s, t) => `{ ${s}; } 2>&1${t}`, (s, t) => `(${s})${t}`, (s, t) => `f() { ${s}; }; f${t}`, (s, t) => `function f { ${s}; }; f${t}`, (s, t) => `x=$(${s}); echo "$x"${t}`, (s, t) => `x="$(${s} 2>&1)"\nprintf '%s\\n' "$x"${t}`, (s, t) => `cat <(${s})${t}`, (s, t) => `cat <<< "$(${s})"${t}`, (s, t) => `bash <<'E'${t}\n${s}\nE`,
   (s, t, o) => `{ ${s}; } > ${o}; cat ${o}${t}; rm ${o}`, (s, t, o) => `{ ${s}; } &> ${o} && cat ${o}${t} && rm ${o}`, (s, t, o) => `{ ${s}; } | tee ${o}${t}; rm ${o}`, (s, t) => `mapfile -t L < <(${s}); printf '%s\\n' "\${L[@]}"${t}`, (s, t) => `{ ${s}; } \\\n ${t}`]
-const THEN = ['', '', '', " | sed 's/^/  /'", " | sed 's/^/> /'", ' | cat -n', " | grep -n ''", " | grep -E 'TOKEN|PASS'", " | grep -nE 'TOKEN|PASS|\\.env'", " | grep -B3 -E 'TOKEN|PASS'", " | grep --color=always TOKEN", " | grep '^[-+]'", ' | tac', ' | sort -u', ' | head -400', ' | head -n 400', ' | tail -n +1', ' | cut -d = -f 1-', ' | sort -k 1', ' | cut -c1-90', ' | cut -c2-', " | paste -sd' '", " | tr '\\n' ';'", " | awk '{print NR\": \"$0}'", " | sed 's/^ *//'", ' | cat -A', " | awk '/TOKEN/'"]
+const THEN = ['', '', '', ' | cat -v', " | sed -n 'l 0'", " | tr -cd '[:print:]\\n'", " | sed 's/^/  /'", " | sed 's/^/> /'", ' | cat -n', " | grep -n ''", " | grep -E 'TOKEN|PASS'", " | grep -nE 'TOKEN|PASS|\\.env'", " | grep -B3 -E 'TOKEN|PASS'", " | grep --color=always TOKEN", " | grep '^[-+]'", ' | tac', ' | sort -u', ' | head -400', ' | head -n 400', ' | tail -n +1', ' | cut -d = -f 1-', ' | sort -k 1', ' | cut -c1-90', ' | cut -c2-', " | paste -sd' '", " | tr '\\n' ';'", " | awk '{print NR\": \"$0}'", " | sed 's/^ *//'", ' | cat -A', " | awk '/TOKEN/'"]
 
 export async function unlearnt({ plugin, seed, count }) {
-  const load = f => import(pathToFileURL(path.join(plugin, 'hooks', f))), { pathsIn, printedBy } = await load('calls.ts'), { printedValues } = await load('printed.ts'), { isEnvSecret } = await load('env.ts')
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'redact-gone-')), env = { PATH: process.env.PATH, HOME: dir, LC_ALL: 'C.UTF-8', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'a', GIT_AUTHOR_EMAIL: 'a@x.example', GIT_COMMITTER_NAME: 'a', GIT_COMMITTER_EMAIL: 'a@x.example' }
+  const load = f => import(pathToFileURL(path.join(plugin, 'hooks', f))), { isEnvPath, pathsIn, printedBy } = await load('calls.ts'), { filesNamed, printedValues } = await load('printed.ts'), { isEnvSecret } = await load('env.ts')
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), 'redact-gone-')), dir = path.join(top, 'work'), bin = elsewhere(top, { 'app/.env': envOf(GONE.far), 'app/run.sh': 'set -e\n', 'example.com/.env': envOf(GONE.far) }), env = { PATH: `${bin}:${process.env.PATH}`, HOME: top, TMPDIR: top, LC_ALL: 'C.UTF-8', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'a', GIT_AUTHOR_EMAIL: 'a@x.example', GIT_COMMITTER_NAME: 'a', GIT_COMMITTER_EMAIL: 'a@x.example' }
   const git = (...args) => String(execFileSync('git', args, { cwd: dir, env, stdio: ['ignore', 'pipe', 'ignore'] })).trim()
   const put = files => { for (const [p, s] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(dir, p)), { recursive: true }); fs.writeFileSync(path.join(dir, p), s) } }
   const commit = message => { git('add', '-A'); git('commit', '-qm', message) }
   const readme = (port, more) => `# Portal\n\nRun it with:\n\n    make up\n\nPORT=${port} is the default.\n\n    export API_PASSWORD=${OTHER}\n\n## Notes\n\n${more}\n`
   try {
+    fs.mkdirSync(dir)
     git('init', '-q', '-b', 'main')
-    put({ 'README.md': readme(3000, 'None.'), Makefile: 'up:\n\tdocker compose up\n', 'apps/old/.env': envOf(GONE.old), 'apps/old/deploy.sh': '#!/bin/sh\nset -e\nSTAGE=prod\n./run.sh "$STAGE"\n', 'apps/moved/.env': envOf(GONE.moved), 'apps/café/.env': envOf(GONE.cafe), ...NOW, 'apps/web/.env': envOf(GONE.web) })
+    put({ 'README.md': readme(3000, 'None.'), Makefile: 'up:\n\tdocker compose up\n', 'apps/old/.env': envOf(GONE.old), 'apps/old/deploy.sh': '#!/bin/sh\nset -e\nSTAGE=prod\n./run.sh "$STAGE"\n', 'apps/moved/.env': envOf(GONE.moved), 'apps/café/.env': envOf(GONE.cafe), 'apps/next.js/.env': envOf(GONE.next), 'apps/next.js/index.js': 'export {}\n', '.gitignore': 'b.tar\n', ...NOW, 'apps/web/.env': envOf(GONE.web) })
     commit('first')
+    // names that look like a file's, for a branch and a folder
+    for (const name of ['1.x', 'release.md']) git('branch', name)
+    git('archive', '-o', 'b.tar', 'HEAD')
     const start = git('rev-parse', 'HEAD'), hash = git('rev-parse', 'HEAD:apps/old/.env')
-    git('rm', '-rq', 'apps/old', 'apps/café'); git('mv', 'apps/moved/.env', 'apps/moved/.env.example')
+    git('rm', '-rq', 'apps/old', 'apps/café', 'apps/next.js/.env'); git('mv', 'apps/moved/.env', 'apps/moved/.env.example')
     put({ 'apps/moved/.env.example': envOf(['', 'your-password-here']), ...NOW, 'README.md': readme(3001, 'More soon.') })
     commit('clean up')
     put({ Makefile: 'up:\n\tdocker compose up -d\n' })
@@ -56,14 +88,17 @@ export async function unlearnt({ plugin, seed, count }) {
       return { command: command.replaceAll('START', start.slice(0, 9)).replaceAll('HASH', hash), isWhole: !then, isAlone }
     }), async ({ command, isWhole, isAlone }) => {
       const output = await new Promise(done => execFile('bash', ['-c', `exec 2>&1; ${command}`], { cwd: dir, env, maxBuffer: 1 << 26 }, (_, out) => done(out)))
-      // as redact.tsx asks for them
-      const by = printedBy(command, pathsIn(command, new Map()).vars), whole = by.away[0] ?? by.here.find(p => p.includes('$')), other = by.maybe.find(p => !(p in NOW))
-      const known = printedValues(output, { whole: whole ?? other, isSure: !by.isMixed && whole !== undefined, isAny: by.isAny, isRun: true, isHere: p => p in NOW }, () => []).filter(x => (x.isSure || isEnvSecret('X', x.value, x.isLiteral)) && isEnvSecret(x.key, x.value, x.isLiteral)).map(x => x.value)
-      const left = [...new Set(known)].sort((a, b) => b.length - a.length).reduce((s, v) => s.replaceAll(v, ''), output.replace(/\x1b\[[\d;]*[mK]/g, ''))
-      for (const token of Object.values(GONE).flatMap(([t]) => secretsOf(t))) if (output.includes(token)) { printed++; if (left.includes(token)) missed.push(command) }
-      if (isAlone && output.includes(GONE.old[1])) { words++; if (left.includes(GONE.old[1])) missed.push(command) }
+      // as redact.tsx asks for them: a line that another file named has too is that one's
+      const { paths, vars } = pathsIn(command, new Map()), by = printedBy(command, vars, p => !!fs.statSync(path.join(dir, p), { throwIfNoEntry: false })?.isFile()), saved = new Set([...by.into, ...by.taken]), whole = by.away[0] ?? by.here.find(p => p.includes('$')), other = by.maybe.find(p => !(p in NOW)), isKept = p => saved.has(p) || saved.has(`/${p}`)
+      const read = p => { try { return fs.readFileSync(path.resolve(dir, p), 'utf8') } catch { return '' } }, held = [...new Set([...paths, ...filesNamed(output)].flatMap(p => [p, p.replace(/^[^:]*:/, '')]))].filter(p => !isEnvPath(p) && !isKept(p)).map(read).filter(t => t && !t.includes('\0'))
+      const known = printedValues(output, { whole: whole ?? other, isSure: !by.isMixed && whole !== undefined, isAny: by.isAny, isRun: true, isHere: p => p in NOW, isKept }, () => []).filter(x => !(x.line && held.some(t => t.includes(x.line))) && (x.isSure || isEnvSecret('X', x.value, x.isLiteral)) && isEnvSecret(x.key, x.value, x.isLiteral)).map(x => x.value)
+      const without = text => [...new Set(known)].sort((a, b) => b.length - a.length).reduce((s, v) => s.replaceAll(v, ''), text), left = without(output.replace(/\x1b\[[\d;]*[mK]/g, ''))
+      // what stands right behind a value, such as a colour that `cat -v` wrote out, is no part of it: it can come back by itself
+      const isLeft = x => left.includes(x) || (output.includes(`=${x}`) && without(x) === x)
+      for (const token of Object.values(GONE).flatMap(([t]) => secretsOf(t))) if (output.includes(token)) { printed++; if (isLeft(token)) missed.push(command) }
+      if (isAlone) for (const [, word] of Object.values(GONE)) if (output.includes(word)) { words++; if (isLeft(word)) missed.push(command) }
       if (isWhole && output.includes(OTHER)) { others++; if (!left.includes(OTHER)) hidden.push(command) }
     })
     return { missed: [...new Set(missed)], hidden, printed, words, others }
-  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+  } finally { fs.rmSync(top, { recursive: true, force: true }) }
 }

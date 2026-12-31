@@ -14,7 +14,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
 import { ENV, PW, SHAPES } from './data.ts'
-import { unlearnt } from './gone-fuzz.mjs'
+import { elsewhere, unlearnt } from './gone-fuzz.mjs'
 import { MARK, bash, claudeVersion, hasSandbox, hasTmux, page, ph, plugin, root, say, use, world } from './rig.mjs'
 import { fuzz, misread, unseen } from './shell-fuzz.mjs'
 
@@ -289,6 +289,9 @@ const scenarios = {
       'git show by python': `python3 - <<'EOF' | grep SECRET\nimport subprocess\nfor f in ['apps/web/.env']:\n  print(subprocess.run(['git', 'show', 'HEAD~1:' + f], capture_output=True, text=True).stdout)\nEOF`,
       // a file named alone, by a list or in a folder that is gone behind it: its password that is a word is known too
       'git show of a name that is read': 'while read -r f; do git show "HEAD~1:$f" 2>&1 | tail -n +2; done <<< apps/web/.env', 'git show from a worktree': 'git worktree add -q ../wt HEAD~1 && cat ../wt/apps/web/.env; git worktree remove --force ../wt',
+      // what looks like a file by its name, or is one that the command made: a branch, a copy it is compared with, an archive that is here
+      'git show of a branch with a dot': 'git show 1.x | grep SECRET', 'git show below its name': 'echo apps/web/.env; git show HEAD~1:apps/web/.env', 'git show compared by way of a file': 'git show HEAD~1:apps/web/.env > ../old.yml; diff -u ../old.yml config/prod.env; rm ../old.yml', 'git show compared under a label': 'diff -u --label old --label new <(git show HEAD~1:apps/web/.env) config/prod.env',
+      'git show out of an archive of all': 'git archive HEAD~1 | tar -xO apps/web/.env', 'git show out of an archive that is here': 'tar -xOf b.tar apps/web/.env', 'git show of a change told by its colour': 'git show --color-words HEAD~1 -- apps/web/.env', 'git show of a change letter by letter': 'git show --color-words=. HEAD~1 -- apps/web/.env',
       'git show behind a text': 'echo "old:$(git show HEAD~1:apps/web/.env)"', 'git show through sed': "git show HEAD~1:apps/web/.env | sed 's/^/old:/'",
       'the second key on a line': '. infra/.envrc; echo "$API_SECRET"', 'a value that starts with a $': '. infra/.envrc; echo "$API_KEY"',
       python: `python3 -c "print(open('apps/web/.env').read())"`, node: `node -p "require('fs').readFileSync('apps/web/.env','utf8')"`, backticks: `echo \`${cut} apps/web/.env\``, '$(<file)': 'echo "$(<apps/web/.env)"',
@@ -324,12 +327,14 @@ const scenarios = {
       }
       if (name.startsWith('git show')) {
         const env = name.includes('cut off') ? `WEB_SECRET="${web}${'-x9'.repeat(25)}"\nA=1\nB=2\nC=3\n` : name.includes('address') ? `WEB_SECRET=https://app.user:${web}@api.example.com:8443/v1\n` : `WEB_SECRET=${web}\nWEB_PASSWORD=${word}\nA=1\nB=2\nC=3\n`
-        if (name.includes('change')) { fs.writeFileSync(w.at('apps/web/.env'), env); w.git('add', '-A'); w.git('commit', '-qm', 'a') }
+        if (name.includes('change')) { fs.writeFileSync(w.at('apps/web/.env'), name.includes('colour') || name.includes('letter') ? env.replace(web, `${late}Ab3Cd`) : env); w.git('add', '-A'); w.git('commit', '-qm', 'a') }
         if (name.includes('change')) fs.writeFileSync(w.at('apps/web/.env'), `${env}D=4\n`)
         if (name.includes('é')) fs.renameSync(w.at('apps/web'), w.at('apps/café'))
         w.git('add', '-A'); w.git('commit', '-qm', 'b')
         if (name.includes('renamed')) { w.git('mv', 'apps/web/.env', 'apps/web/.env.example'); fs.writeFileSync(w.at('apps/web/.env.example'), 'WEB_SECRET=\nWEB_PASSWORD=\nA=1\nB=2\nC=3\n'); w.git('add', '-A') } else w.git('rm', '-q', name.includes('é') ? 'apps/café/.env' : 'apps/web/.env')
         w.git('commit', '-qm', 'c')
+        if (name.includes('branch')) w.git('branch', '1.x', 'HEAD~1')
+        if (name.includes('here')) w.git('archive', '-o', 'b.tar', 'HEAD~1')
       }
       const all = [typeof way === 'function' ? way(w) : way].flat()
       const steps = way ? all.map((c, i) => bash(c, i === all.length - 1 ? name : `step ${i}`))
@@ -338,6 +343,30 @@ const scenarios = {
       return raw(run).length || !run.result(name).includes('REDACT_') ? [`${name}: ${raw(run).length ? 'a value was sent' : run.result(name).slice(0, 120)}`] : []
     }))
     check('a value of an env file in another folder is masked, however a command gets there', bad.flat())
+
+    // on another machine, of another user or in a container, by what a shell there has itself, by a copy or under another name
+    const there = `WEB_SECRET=${web}\nWEB_PASSWORD=${word}\nMODE=blue\n`, says = 'echo "WEB_SECRET=$WEB_SECRET"; echo "WEB_PASSWORD=$WEB_PASSWORD"', far = [
+      'ssh web cat /srv/app/.env', `ssh web 'while read -r l; do echo "$l"; done < /srv/app/.env'`, `sudo bash -c 'mapfile -t a < /srv/app/.env; printf "%s\\n" "\${a[@]}"'`, `sudo -u deploy bash -c '. /srv/app/.env; ${says}'`, `docker exec app sh -c 'set -x; . /srv/app/.env'`, `ssh web 'cp /srv/app/.env /tmp/redact-live.yml; cat /tmp/redact-live.yml; rm /tmp/redact-live.yml'`, `docker exec app sh -c 'cat "$1"' _ /srv/app/.env`,
+      `ssh web <<'EOF'\nwhile read -r l; do echo "$l"; done < /srv/app/.env\nEOF`, "echo 'cat /srv/app/.env' | ssh web", "ssh web <<< 'cat /srv/app/.env'", 'scp web:/srv/app/.env conf.yml; cat conf.yml; rm conf.yml', 'ssh web cat /srv/app/.env > old.yml; diff -u old.yml config/prod.env; rm old.yml', `ssh web 'tar c -C /srv app' | tar xO app/.env`, `for f in /srv/app/.env; do echo "$f"; ssh web cat "$f"; done`,
+      // with nothing that names the file, what looks like a secret by itself
+      ...[`docker exec app sh -c 'echo "WEB_SECRET=$WEB_SECRET"'`, `docker exec app sh -c 'cat /proc/self/environ | tr "\\0" "\\n"' | grep SECRET`, 'docker exec app env | grep SECRET', "ssh web 'grep -rh SECRET /srv/example.com'", 'sudo grep -rh SECRET /srv/example.com', `ssh web "cat /srv/app/run.sh; cat /srv/app/.env" | grep SECRET`],
+    ]
+    check('so is one that is elsewhere, however a shell there reads it', (await Promise.all(far.map(async way => {
+      const w = world({ 'config/prod.env': 'MODE=green\n' }), bin = elsewhere(w.at('..'), { 'app/.env': there, 'app/run.sh': 'set -e\n', 'example.com/.env': there })
+      const run = await w.run('go', [bash(way, 'last'), say('done')], { args: BYPASS, env: { PATH: `${bin}:${process.env.PATH}` } })
+      return raw(run).length || !run.result('last').includes('REDACT_') ? [`${way}: ${raw(run).length ? 'a value was sent' : run.result('last').slice(0, 120)}`] : []
+    }))).flat())
+
+    // an output that is too long to show, as Claude reads it from the file it is told of, or finds that in its folder
+    const inFile = text => lastPath('tool-results/[\\w-]+\\.txt')(text).file_path, later = {
+      'the Read tool': use('Read', text => ({ file_path: inFile(text), offset: 8995 }), 'last'), tail: use('Bash', text => ({ command: `tail -n 9 "${inFile(text)}"` }), 'last'), 'grep in the folder': use('Bash', text => ({ command: `grep -h SECRET ${path.dirname(inFile(text))}/*` }), 'last'),
+    }
+    check('so is one in an output that Claude Code saved, as it was too long', (await Promise.all(Object.entries(later).map(async ([name, step]) => {
+      const w = world({ 'apps/old/.env': there })
+      w.git('add', '-A'); w.git('commit', '-qm', 'a'); w.git('rm', '-q', 'apps/old/.env'); w.git('commit', '-qm', 'b')
+      const run = await w.run('go', [bash('seq 1 9000; git show HEAD~1:apps/old/.env', 'a long output'), step, say('done')], { args: BYPASS })
+      return raw(run).length || !run.result('last').includes('REDACT_') ? [`${name}: ${raw(run).length ? 'a value was sent' : run.result('last').slice(0, 120)}`] : []
+    }))).flat())
 
     // a skill and a typed command that run one as they load, and the Grep tool
     const loading = { ...files, '.claude/skills/conf/SKILL.md': `---\nname: conf\ndescription: shows the config\n---\nThe config:\n!\`${cut} apps/web/.env\`\n\`\`\`!\ncat config/prod.env\n\`\`\`\n`, '.claude/commands/old.md': `Old: !\`for d in apps/*; do ${cut} $d/.env; done\`\n` }

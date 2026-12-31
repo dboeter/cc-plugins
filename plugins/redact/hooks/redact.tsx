@@ -1,9 +1,9 @@
 import type { AgentInfo, EngineInterface, Register, ToolCallResult } from 'claude-code'
-import { basesOf, envPathsIn, fitsGlob, folderOf, getsFar, isEnvPath, isPatch, isPlain, isSurelyEnv, join, looksThrough, mayBeEnv, openAt, parent, pathsIn, placed, printedBy, quotedPaths, reachOf, readings, removes, savedIds, savesOutput, type Reach, type Values } from './calls'
+import { basesOf, envPathsIn, fitsGlob, folderOf, getsFar, isEnvPath, isOtherFile, isPatch, isPlain, isSurelyEnv, join, looksThrough, mayBeEnv, namesHolder, namesSaved, openAt, parent, pathsIn, placed, printedBy, quotedPaths, reachOf, readings, removes, savedIds, savesOutput, tooLong, withSaved, type Reach, type Values } from './calls'
 import { COMPOSE, ENV_FILE, TEMPLATE, composeEnvFiles, envValues, isEnvSecret, partsOf, type EnvValue } from './env'
 import { THEIRS, finder, holdsEntry, spellings, withhold, type Finder, type Judge } from './others'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, STAMPED, baseOf, holdsPh, labelOf, numberOf, stampOf, token } from './placeholder'
-import { envPathsPrinted, filesNamed, filesPrinted, printedValues } from './printed'
+import { CODE_START, envPathsPrinted, filesNamed, filesPrinted, printedValues } from './printed'
 import { canMiss } from './repeats'
 import { bodyOf, deep, leaving } from './request'
 import { ALNUM, EXAMPLES, standsOut, strong, type Rule } from './rules'
@@ -218,8 +218,8 @@ const bend = (s: string, src: (t: string) => string) => s.split(BENDS).map((t, i
 const unbend = (s: string) => s.replace(/'\\+''/g, "'").replace(/\\+u([0-9a-fA-F]{4})/g, (_, x) => String.fromCharCode(parseInt(x, 16))).replace(/\\+t/g, '\t').replace(/\\+/g, '')
 // a line break, or one written as `\n`
 const BREAK = /\r?\n|(?:\\r)?\\n/
-// a colour code, as it is, as JSON or a shell's trace writes it (`\\E[32m`), or as `cat -v` does
-const COLOR = '(?:\\x1b|\\^\\[|\\\\{1,8}(?:u001[bB]|x1[bB]|033|[eE]))\\[[\\d;]{0,60}[mK]'
+// a colour code, or one that clears the screen or a line, as it is, as JSON or a shell's trace writes it (`\\E[32m`), or as `cat -v` does
+const COLOR = `${CODE_START}\\[[\\d;]{0,60}[mGHJK]`
 const CODES = new RegExp(COLOR, 'g')
 // Before the break, what a program puts there that quotes each line: the `\n` too, the quote and what
 // joins two strings (Node's `\n' +`, Python's `\n'`, a list's `",`). YAML has a blank line for one.
@@ -434,9 +434,9 @@ export const mask = (text: string, h: Held, patterns: readonly Pattern[], isKept
 // `%3Dhunter2`), and a `_` on each side of words in italics.
 const SLASHES = /\\+(?=[_\-.:@%+()\/])/g
 const ESCAPE = '(?<!\\\\)\\\\+(?:[bfnrt]|u[\\dA-Fa-f]{4})|%(?:25){0,3}[\\dA-Fa-f]{2}'
-// What stands around a short value where it is no part of a longer word: no letter, digit or `_`, but the end of an escape, or a `_` that
-// opens or closes italics. For most places in a text the last character before it tells, so that is looked at first.
-const BEFORE = `(?:(?<!\\w)|(?<=[bfnrt\\dA-Fa-f_])(?<=${ESCAPE}|(?:^|[^A-Za-z0-9_\\\\]|${ESCAPE})(?:\\\\*_)+))`, BEHIND = '(?![A-Za-z0-9]|(?:\\\\*_)+[A-Za-z0-9])'
+// What stands around a short value where it is no part of a longer word: no letter, digit or `_`, but the end of an escape or of a colour
+// code, or a `_` that opens or closes italics. For most places in a text the last character before it tells, so that is looked at first.
+const BEFORE = `(?:(?<!\\w)|(?<=[bfnrt\\dA-Fa-f_])(?<=${ESCAPE}|(?:^|[^A-Za-z0-9_\\\\]|${ESCAPE})(?:\\\\*_)+)|(?<=[mGHJK])(?<=${COLOR}))`, BEHIND = '(?![A-Za-z0-9]|(?:\\\\*_)+[A-Za-z0-9])'
 const MARKS = `(${ESCAPE})(?=\\\\*\\w)|(?=[\\\\_])(?:(?<![A-Za-z0-9_\\\\])|(?<=${ESCAPE}))(?:\\\\*_)+|(?<![_\\\\])(?:\\\\*_)+(?!\\\\*_|[A-Za-z0-9])`
 // Whether a text has some, and what they are. The backslashes alone first, as a value can start with a `_` of its own.
 const WRITTEN: [RegExp, RegExp][] = [[new RegExp(SLASHES, ''), SLASHES], [new RegExp(MARKS), new RegExp(`${MARKS}|${SLASHES.source}`, 'g')]]
@@ -1407,9 +1407,10 @@ const sourceOf = (k: Kept, tool: string, input: Record<string, unknown>): Source
   const isOther = !FILE_TOOLS.test(tool) && !SHELLS.includes(tool), command = SHELLS.includes(tool) ? String(input.command ?? '') : isOther ? ['command', 'cmd', 'script', 'code'].map(x => input[x]).find(x => typeof x === 'string') as string | undefined : undefined
   const paths = ['file_path', 'notebook_path', 'path'].map(x => input[x]).filter(x => typeof x === 'string')
   const names = isOther ? textsIn(input).filter(s => s.length < 2000 || s === command) : command !== undefined ? [command] : paths.length ? paths : ['.']
-  // the output of a command that ran before, read from the file Claude Code keeps it in or by the command's id
-  const before = [...names.flatMap(savedIds), ...isOther ? names : []].map(id => k.tasks.get(id)).find(Boolean)
-  if (before !== undefined) return { names: [...names, before], command: command === undefined ? before : `${command}\n${before}`, isRun: true, isCall: true }
+  // The output of a command that ran before, read from the file Claude Code keeps it in or by the command's id. Where a call names
+  // the folder of those alone, it can be that of the last one which got to what redact can't read.
+  const ran = (id: string) => k.tasks.get(id), before = [...names.flatMap(savedIds), ...isOther ? names : []].map(ran).find(Boolean) ?? (names.some(namesSaved) ? [...k.tasks.values()].findLast(getsFar) : undefined)
+  if (before !== undefined) { const full = withSaved(command ?? '', ran); return { names: [...names, before], command: !command ? before : full !== command ? full : `${command}\n${before}`, isRun: true, isCall: true } }
   // the file such a tool reads, by the field that names it: one to search for, or to leave out, is none
   const whole = isOther ? Object.entries(input).find(([key, x]) => typeof x === 'string' && !x.includes('\n') && isEnvPath(x) && !/pattern|glob|exclude|include|ignore|query|search|regex|filter|match/i.test(key))?.[1] as string | undefined : undefined
   const code = isOther ? '' : ['content', 'new_string', 'new_source'].map(x => input[x]).filter(x => typeof x === 'string').join('\n')
@@ -1450,7 +1451,7 @@ const envTouched = async ($: EngineInterface, k: Kept, s: Source, printed?: stri
   const isSaved = command !== undefined && savesOutput(command), isOut = printed !== undefined && (isSaved || !!printed.trim())
   const how = command !== undefined && isOut ? looksThrough(command) : undefined
   // what git, an archive or another machine holds, or a file has that such a call wrote; one that prints nothing can write one
-  const isFar = printed !== undefined && (command !== undefined && getsFar(command) || texts.some(t => /\.(?:diff|patch)(?![\w.])/i.test(t) || [...k.far].some(p => t.includes(p.slice(p.lastIndexOf('/') + 1)))))
+  const isFar = printed !== undefined && (command !== undefined && getsFar(command) || texts.some(t => t.split(/[\s;|&()]+/).some(namesHolder) || [...k.far].some(p => t.includes(p.slice(p.lastIndexOf('/') + 1)))))
   if (!shown.length && !how && !isFar && !texts.some(n => envPathsIn(n).length) && !(command !== undefined && /[*?[{]/.test(command))) return
   const isWaiting = s.isCall || s.isRun
   if (!await canSeed($, k) || (!isWaiting && k.isStuck)) return
@@ -1476,7 +1477,7 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
     const isAny = async (p: string, f: (at: string) => Promise<unknown>) => (await Promise.all(bases.map(b => f(join(b, p)).then(x => x !== false, () => false)))).some(Boolean)
     const isHere = (p: string) => isAny(p, at => $.fs.exists(at))
     // whether a file here has what a call printed of files that redact can't read, so that its lines can be an env file's
-    const isKept = (p: string) => isPatch(p) || bases.some(b => k.far.has(join(b, p)))
+    const isKept = (p: string) => isPatch(p) || namesSaved(p) || k.far.has(join('/', p)) || bases.some(b => k.far.has(join(b, p)))
     const dirs = new Set<string>(), roots = new Set<string>()
     const go = (p: string) => { for (const b of bases) { const at = join(b, p); if (openAt(at) < 0) dirs.add(parent(at)); else roots.add(folderOf(at)) } }
     // as the text has it, and as the shell's words, quotes in the middle of one undone
@@ -1514,29 +1515,35 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
       added += n
     }
     if (printed !== undefined) {
-      const by = command === undefined ? undefined : printedBy(text, vars)
-      let whole = s.whole ?? by?.away[0], isSure = !by?.isMixed
+      // git and `tar` can have a folder or a branch of the name that a file would have
+      const plain = new Set((await Promise.all(command !== undefined && getsFar(text) ? paths.filter(isOtherFile).slice(0, 60).map(async p => await isAny(p, async at => (await $.fs.stat(at)).kind === 'file') ? p : '') : [])))
+      const by = command === undefined ? undefined : printedBy(text, vars, p => plain.has(p))
+      let whole = s.whole ?? by?.away[0], isSure = !by?.isMixed, isLikely = false
       // One of this machine: where it is there and does not read, where the command may have taken it away, or where only the
       // shell knows the folder. One that is not there printed nothing.
       for (const p of whole || !by ? [] : by.here) if (!whole && (/[$`]/.test(p) || (await isHere(p) ? !await isAny(p, at => $.fs.read(at, { length: 1 })) : removes(command!)))) whole = p
-      for (const p of whole || !by ? [] : by.maybe) if (!whole && (openAt(p) >= 0 || !p.includes('/') || !await isHere(p))) { whole = p; isSure = false }
+      for (const p of whole || !by ? [] : by.maybe) if (!whole && (openAt(p) >= 0 || !p.includes('/') || !await isHere(p))) { whole = p; isLikely = isSure; isSure = false }
       // code that gets at such a file says no more than its name
       const coded = by?.isCoded ? envPathsIn(text, vars).find(p => openAt(p) < 0 && p.includes('/')) : undefined
-      whole ??= coded
+      if (whole === undefined) { whole = coded; isSure = false }
+      isLikely ||= coded !== undefined
       // what the command saved in a file it names counts as printed, and that file spares no line
       const isFar = by?.isAny || [...texts, ...paths].some(isKept), saved = by && (isSaved || isFar) && since !== undefined ? await writtenSince($, text, by, bases, since) : new Map<string, string>()
       if (isFar) for (const at of saved.keys()) k.far.add(at)
-      const from = { whole, isSure: isSure && whole !== coded, isLikely: coded !== undefined, isAny: isFar, isRun: command !== undefined, isHere: (p: string) => there.has(p), isKept }
-      const found = [printed, ...saved.values()].flatMap(t => printedValues(t, from, textsIn)), others = found.some(x => x.line) ? await textsOf($, [...paths.slice(0, 40), ...filesNamed(printed)].filter(p => !isKept(p)), bases, saved) : [], own: typeof found = []
+      // all of an output that was too long to show, of which Claude gets the start and the file it is in
+      const file = isFar || whole !== undefined ? tooLong(printed) : undefined, long = file === undefined ? '' : await $.fs.read(file, { length: 2_000_000 }).then(String, () => '')
+      const from = { whole, isSure, isLikely, isAny: isFar, isRun: command !== undefined, isHere: (p: string) => there.has(p), isKept }
+      const found = [printed, long, ...saved.values()].flatMap(t => printedValues(t, from, textsIn)), others = found.some(x => x.line) ? await textsOf($, [...paths.slice(0, 40), ...filesNamed(printed)].filter(p => !isKept(p)), bases, saved) : [], own = new Map<string, (typeof found)[number]>(), values = new Set<string>()
       // a copy of a file that is here has the lines of that one
       for (const [at, held] of saved) if (held && others.includes(held)) k.far.delete(at)
       for (const x of found) {
         // Where the line can be from another file, one that a named file has is, and any other counts by the shape of its value
         // alone: `STATE_KEY=prod/terraform.tfstate` is no secret for its key.
         if ((x.line && others.some(t => t.includes(x.line!))) || (!x.isSure && !isEnvSecret('X', x.value, x.isLiteral))) continue
-        own.push(x)
+        if (values.add(x.value).size > MOST) { told($, `redact: an output has more than ${MOST} values that look like secrets, and the rest of them are not masked`); break }
+        own.set(`${x.file} ${x.key} ${x.value}`, x)
       }
-      const fresh = putAll(h, own, k.envSkip)
+      const fresh = putAll(h, [...own.values()], k.envSkip)
       added += fresh.size
       for (const file of fresh.values()) files.add(file)
     }
@@ -1545,6 +1552,8 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
     if (added) told($, `redact: masked ${added} value${added > 1 ? 's' : ''} from ${files.size === 1 ? [...files][0] : `${files.size} env files`} (/redact)`)
   } catch (err) { $.ui.log(`redact: env files a call named not read: ${(err as Error)?.message ?? err}`, { to: 'debug' }) }
 }
+// How many values one output adds to the vault at most: with ten thousand of them every call after it is slow.
+const MOST = 2000
 // The files a command can have saved something in that changed since it began, with what is in them where that is a megabyte at
 // most. One whose text stands in the command, as in `echo A=b > x`, has nothing from elsewhere.
 const writtenSince = async ($: EngineInterface, text: string, { into, taken }: ReturnType<typeof printedBy>, bases: readonly string[], since: number) => {
@@ -1619,7 +1628,8 @@ const textsOf = async ($: EngineInterface, paths: readonly string[], bases: read
   const files = new Set<string>()
   for (const p of new Set(paths.slice(0, 80).flatMap(x => [x, x.replace(/^[^:]*:/, '')]))) for (const b of bases.slice(0, 10))
     for (const f of openAt(p) < 0 ? [join(b, p)] : await globbed($, join(b, p))) if (!isEnvPath(f) && !but.has(f)) files.add(f)
-  return (await Promise.all([...files].slice(0, 200).map(f => $.fs.read(f, { length: 1_000_000 }).then(String, () => '')))).filter(Boolean).slice(0, 30)
+  // what is no text, such as an archive, has the lines of others
+  return (await Promise.all([...files].slice(0, 200).map(f => $.fs.read(f, { length: 1_000_000 }).then(String, () => '')))).filter(t => t && !t.includes('\0')).slice(0, 30)
 }
 // Whether every line a search printed names a file that is here, as `grep -rn` does, so none is a value on its own.
 const isPlaced = async ($: EngineInterface, printed: string, bases: readonly string[]) => {

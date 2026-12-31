@@ -5,24 +5,44 @@ import { envValues, type EnvValue } from './env'
 
 // ---- A line, and the values in it
 
-const COLOUR = /\x1b\[[\d;]*[mK]/g
+// a colour code, or another that a terminal reads, as `clear` and `tput` print them
+const COLOUR = /\x1b(?:\[[\d;?]*[A-Za-z]|\(B)/g
+// the escape character that a colour code starts with, also as `cat -v`, `sed -n l`, JSON and Python write it out
+export const CODE_START = '(?:\\x1b|\\^\\[|\\\\{1,8}(?:u001[bB]|x1[bB]|033|[eE]))'
+const WRITTEN = new RegExp(`${CODE_START}(?=\\[[\\d;]{0,60}[mK])`, 'g')
+// A line with its colour codes as they were, also where all of them lost that character, `[31mKEY=value[m`, or `cut -c2-` took the
+// first one's.
+const codesOf = (line: string) => {
+  if (!line.includes('[')) return line
+  const all = line.replace(WRITTEN, '\x1b'), isLost = !all.includes('\x1b') && /\[\d[\d;]*m/.test(all) && /\[0?m/.test(all)
+  return all.replace(isLost ? /\[(?=[\d;]{0,60}[mK])/g : /^\[(?=\d[\d;]{0,60}m)/, '\x1b[')
+}
+// `git diff --color-words` tells what was there from what is by its colour alone, red and green: marked here as `--word-diff` does.
+// A line with the mark of a diff before it needs none.
+const RED_OR_GREEN = /\x1b\[(?:\d+;)*(?:([39]1)|[39]2)(?:;\d+)*m([^\x1b]*)\x1b\[0?m/g
+const uncoloured = (line: string) => !line.includes('\x1b') ? line : line.replace(RED_OR_GREEN, (_, isRed: string | undefined, text: string, at: number) =>
+  /^[+-]/.test(text) && at < 200 && !/[A-Za-z=]/.test(line.slice(0, at).replace(COLOUR, '')) ? text : isRed ? `[-${text}-]` : `{+${text}+}`).replace(COLOUR, '')
 // A line without what a tool put before it: colour codes, Read's number, the graph of `git log --graph`, and who wrote it (`git blame`).
 const shownLine = (line: string) => line.replace(COLOUR, '').replace(/^\s*\d+(?:\t|→)/, '').replace(/^[*|][ |\\\/_]*/, '').replace(/^\^?[0-9a-f]{7,64} (?:[^\n(]{0,300} )?\([^\n]{1,300}? \d+\) ?/, '')
 // `git diff --word-diff` has a line as it was and as it is in one, `[-KEY=old-]{+KEY=new+}` or `KEY=[-old-]{+new+}`: both.
 const byWord = (line: string) => /\[-.*?-\]|\{\+.*?\+\}/.test(line) ? [line.replace(/\{\+.*?\+\}/g, '').replace(/\[-(.*?)-\]/g, '$1'), line.replace(/\[-.*?-\]/g, '').replace(/\{\+(.*?)\+\}/g, '$1')] : [line]
+// Where the two are mixed within a value, as `--word-diff-regex=.` prints them, neither stands in the text as it is, and all of it
+// is taken for one too: `KEY=ab[-cd-]{+xy+}`, or `KEY=abcdxy` where they were told apart by colour.
+const MIXED = /(?<!^|[\s="'`+-]|-\]|\+\})(?:\[-|\{\+)|(?:-\]|\+\})(?!\[-|\{\+|[\s"'`]|$)/
+const versionsOf = (line: string, isColoured: boolean) => MIXED.test(line) ? [...byWord(line), isColoured ? line.replace(/\[-|-\]|\{\+|\+\}/g, '') : line] : byWord(line)
 const OWN = /^(?:export\s+)?[A-Za-z_][\w.-]*=/
 // A key wherever it stands on a line, but in a URL's query: `echo "it was $(git show …)"` has text before the first, `paste -sd,`
 // puts a comma between them, JSON a `\n`, and a patch has a line from above the change in `@@ -9,7 +9,7 @@ KEY=value`.
 const ANY_KEY = /(?:(?<![\w.?&\\])|(?<=\\[nrt]))(?:export\s+)?[A-Za-z_][\w.-]*=(?=\S)/g
 const KEY_AFTER = /[\s;,|&](?:[+-] ?)?(?:export\s+)?[A-Z][A-Z0-9_]*=/
-// A value without quotes, where other text can go on right behind it: up to a blank, a quote, a tag or an escape, or to a separator
-// with another key behind it, and without what closes a sentence or a bracket. Behind a quote that JSON or HTML escapes, up to
-// the next.
+// A value without quotes, where other text can go on right behind it: up to a blank (a tab can be `^I`, as `cat -A` has it), a quote,
+// a tag or an escape, or to a separator with another key behind it, and without what closes a sentence, a bracket or a change in
+// `--word-diff`. Behind a quote that JSON or HTML escapes, up to the next.
 const ESCAPED = /^(\\+["']|&(?:quot|apos|#\d+);)([\s\S]+?)\1/
-const UP_TO = /^[^\s"'`<\\]*?(?=[\s"'`<\\]|&(?:[a-z]+|#\w+);|[,;|&](?:export\s+)?[A-Za-z_][\w.-]*=|$)/
+const UP_TO = /^[^\s"'`<\\]*?(?=[\s"'`<\\]|\^I|&(?:[a-z]+|#\w+);|[,;|&](?:export\s+)?[A-Za-z_][\w.-]*=|$)/
 const cuts = (text: string): string[] => {
   const inner = ESCAPED.exec(text)?.[2], all = UP_TO.exec(text)![0]
-  return inner ? [inner] : [all, all.replace(/[.,:;!?)\]}>|$]+$/, '')]
+  return inner ? [inner] : [all, all.replace(/(?:[.,:;!?)\]}>|$]|-\]|\+\})+$/, '')]
 }
 const PATH_END = /^"?[:-](?:\d+[:-])?(?:export\s+)?[A-Za-z_][\w.-]*=/
 const PATH_BEFORE = /^(.{1,400}?)([:-])(?:\d+\2)?[ \t]*(?=(?:export\s+)?[A-Za-z_][\w.-]*=)/
@@ -32,9 +52,14 @@ const PATH_BEFORE = /^(.{1,400}?)([:-])(?:\d+\2)?[ \t]*(?=(?:export\s+)?[A-Za-z_
 // Whose lines a part of a text is: an env file's, another file's, those of what a command gave `diff` (`isGiven`), or no one's that
 // a text says, as in a hunk with no heading above it (`isUnnamed`). `isNone`: the side of a diff on which a file is not there.
 type Part = { env?: string; isOther?: boolean; isGiven?: boolean; isUnnamed?: boolean; isNone?: boolean }
-// what a command gave `diff` or `head` in place of a file
-const GIVEN = /^(?:-|standard input|\/?dev\/(?:stdin|fd\/\d+)|\/?proc\/(?:self|\d+)\/fd\/\d+)$/
-const partOf = (path: string): Part => isEnvPath(path) ? { env: path } : path === '/dev/null' ? { isNone: true } : GIVEN.test(path) ? { isGiven: true } : { isOther: true }
+// what a command gave `diff` or `head` in place of a file, and what git calls one that it is given without a name
+const GIVEN = /^(?:-|standard input|\/?dev\/(?:stdin|fd\/\d+)|\/?proc\/(?:self|\d+)\/fd\/\d+)$/, HASH = /^[0-9a-f]{7,64}$/
+// The part that a path in a heading says. git writes the name of the file itself (`isGit`). Any other heading can have a label or
+// a file that the command made, as `diff -u old.txt .env` does, and so can one of git have where that is known (`isKept`).
+const partOf = (path: string, isGit: boolean, isKept: (path: string) => boolean): Part => isEnvPath(path) ? { env: path } : path === '/dev/null' ? { isNone: true }
+  : GIVEN.test(path) || isKept(path) ? { isGiven: true } : HASH.test(path) ? { isUnnamed: true } : isGit || isOtherFile(path) ? { isOther: true } : { isGiven: true }
+// What stands beside an env file in a diff is what that was, or became, or is held against: its lines can be the same.
+const sidesOf = (parts: Part[]): Part[] => parts.some(p => p.env) ? parts.map(p => p.isOther ? { isUnnamed: true } : p) : parts
 // The part a line is in that is of both sides. A file that is on one side alone has none, but in a diff by word (`isByWord`).
 const eitherOf = (sides: readonly Part[], isByWord: boolean): Part => !isByWord && sides.some(p => p.isNone) ? {} : sides.find(p => p.env) ?? sides.find(p => !p.isOther) ?? sides[0]!
 // git spells an `é` in a path as `\303\251`, with quotes around it
@@ -84,24 +109,27 @@ const namedIn = (text: string, isHere: (path: string) => boolean) => {
 // A text's lines, each with the part it is in. `isSure`: it is that file's for sure, as a hunk of a diff says how many lines it
 // has, and what stands right below a title is the file's. What a filter left of a diff of another file is not. `isWordDiff`: a
 // diff in it may have lines without a mark.
-const placesOf = (raw: readonly string[], isWordDiff: boolean, isRun: boolean, isHere: (path: string) => boolean) => {
-  let sides: Part[] = [{}], by: 'diff' | 'head' | undefined, left: [number, number] | undefined, isDone = false, isBlock = false, isByWord = false, isWhole = false, isTitle = false, lead = '', from = -1
-  const start = (to: typeof by, all: Part[], before = '') => { by = to; sides = all; left = undefined; from = -1; isDone = false; isBlock = true; isTitle = to === 'head'; lead = before }
+const placesOf = (raw: readonly string[], isWordDiff: boolean, isRun: boolean, isHere: (path: string) => boolean, isKept: (path: string) => boolean) => {
+  let sides: Part[] = [{}], by: 'diff' | 'head' | undefined, left: [number, number] | undefined, isDone = false, isBlock = false, isByWord = false, isWhole = false, isTitle = false, lead = '', from = -1, ofGit: string[] = []
+  const start = (to: typeof by, all: Part[], before = '') => { by = to; sides = sidesOf(all); left = undefined; from = -1; isDone = false; isBlock = true; isTitle = to === 'head'; lead = before }
   const at = (i: number, before: string) => behind(raw[i] ?? '', before), isSide = (l: string) => l.startsWith('--- ') || l.startsWith('+++ ')
   // the top of another file's diff, also where the one before it was cut off
   const isTop = (i: number) => { const m = HEADING.exec(raw[i]!), to = m?.[1] ?? ''; return !!m && (m[2] === 'diff --git ' ? GIT_PATHS.test(raw[i]!.slice(m[0].length)) : m[2] === '--- ' && at(i + 1, to).startsWith('+++ ') && at(i + 2, to).startsWith('@@ -')) }
-  // Whether a hunk is there to its end: its lines are as many as it says, one of them a change. One that `head` cut off goes on
-  // into what the next command printed.
+  // Whether a hunk is there to its end: its lines are as many as it says, one of them a change, and where it starts with a line of both
+  // sides but ends with a change, as at the end of a file, no line of a diff follows. One that `head` cut off goes on into what the
+  // next command printed.
   const isAll = (i: number, [old, now]: readonly [number, number]) => {
-    let isChange = false
+    let isChange = false, last = ''
+    const first = at(i, lead)[0] ?? ' '
     for (; (old > 0 || now > 0) && i < raw.length; i++) {
       const mark = at(i, lead)[0] ?? ' '
       if (!/[ +\\-]/.test(mark)) return false
       if (mark !== '\\' && mark !== '+') old--
       if (mark !== '\\' && mark !== '-') now--
       isChange ||= mark !== ' '
+      last = mark
     }
-    return isChange && old === 0 && now === 0
+    return isChange && old === 0 && now === 0 && (first !== ' ' || last === ' ' || !/^[ +-]/.test(at(i, lead)))
   }
   return raw.map((full, i): { line: string; part: Part; isSure: boolean } | undefined => {
     let line = behind(full, lead)
@@ -125,7 +153,10 @@ const placesOf = (raw: readonly string[], isWordDiff: boolean, isRun: boolean, i
         isWhole = !!left && isAll(i + 1, left)
         return { line: text, part: eitherOf(sides, true), isSure: isWhole || !!eitherOf(sides, true).env }
       }
-      const parts = m ? pathsOf(kind, text).map(partOf) : []
+      // git names a file as in the line above the two, or with `a/` or `b/` before it; `diff` puts the time behind a name
+      const paths = m ? pathsOf(kind, text) : []
+      if (kind === 'diff --git ') ofGit = paths
+      const parts = paths.map(p => partOf(p, (ofGit.includes(p) || /^"?[ab]\//.test(text)) && !/\t\S/.test(text), isKept))
       if (kind[0] === 'd') { start('diff', parts, to); return }
       if (kind === '--- ' || kind === '+++ ') {
         // The two stand together, or one is alone where a filter took the other. `echo "--- old ---"` prints no heading.
@@ -134,9 +165,9 @@ const placesOf = (raw: readonly string[], isWordDiff: boolean, isRun: boolean, i
         if (isPair || isDiff) { start('diff', isPair && kind === '+++ ' ? [sides[0]!, part] : [part, part], to); return }
       }
       if (kind === '==> ' && / <==\s*$/.test(text)) {
-        // one of a file that is here was read there, and a bare word is more likely what `echo` printed
+        // one of a file that is here was read there, and one of any other says no more than that a text goes on in a part of its own
         const { env } = parts[0]!
-        start('head', [env ? isHere(env) ? {} : { env } : /^\S*\.[A-Za-z]\w* <==/.test(text) ? parts[0]! : {}], to)
+        start('head', [env && !isHere(env) ? { env } : {}], to)
         return
       }
       const title = isRun ? titleOf(shownLine(full).replace(/^\s*\d+[:-]/, '')) : undefined
@@ -159,7 +190,8 @@ const bareLine = (line: string, isDiff: boolean) => { const rest = line.replace(
 // What a search prints before a line, and the file that says: `scripts/a.sh:12:`, `HEAD~1:README.md:`. A name alone can be a host's too,
 // `web.example.com:`, so only one with a line's number, a commit or a folder says for sure that a line is that file's (`isPlaced`).
 // Behind a `=` it is no path but a part of the value, as in `DSN=https://key@x.example.com:443/1`.
-const SEARCHED = /^((?:[^\s:=]{1,100}:(?!\d+:))?[^\s:=]{1,300})(:\d+)?:|^([^\s=]{1,300})-\d+-/
+// With one blank behind it, it is what a program says of a file: `./run.sh: line 3: …`.
+const SEARCHED = /^((?:[^\s:=]{1,100}:(?!\d+:))?[^\s:=]{1,300})(:\d+)?:(?!\d+:| \S)|^([^\s=]{1,300})-\d+-/
 const searched = (line: string) => {
   const m = SEARCHED.exec(line), path = m?.[1] ?? m?.[3] ?? '', hasNumber = m?.[2] !== undefined || m?.[3] !== undefined
   if (!m || line.slice(0, m[0].length).search(ENV_NAME) >= 0) return undefined
@@ -186,16 +218,16 @@ export const printedValues = (printed: string, from: From, stringsIn: (v: unknow
   for (const s of texts) {
     // No line of an env file is longer than 20,000 characters. One of a commit in JSON is, which `head -c` can have cut off, or of a
     // file on one line: its parts then.
-    const raw = s.split(/\r?\n/).flatMap(l => l.length <= 20_000 ? [l] : l.split(/\\n|\s+/).filter(x => x.includes('='))), shown = raw.filter(l => l.trim() && l.length <= 20_000).flatMap(l => byWord(shownLine(l)))
+    const lines = s.split(/\r?\n/).flatMap(l => l.length <= 20_000 ? [l] : l.split(/\\n|\s+/).filter(x => x.includes('='))).map(codesOf), raw = lines.map(uncoloured), shown = raw.filter(l => l.trim() && l.length <= 20_000).flatMap(l => byWord(shownLine(l)))
     const isFile = shown.filter(l => /^#|^(?:export\s+)?[A-Za-z_][\w.-]*=/.test(bareLine(l, false))).length * 2 >= shown.length
-    for (const at of placesOf(raw.map(l => l.replace(COLOUR, '')), raw.some(l => l.includes('\x1b[') || (l.length <= 20_000 && byWord(l).length > 1)), isRun, isHere)) {
+    for (const [i, at] of placesOf(raw, lines.some(l => l.includes('\x1b[')) || raw.some(l => l.length <= 20_000 && byWord(l).length > 1), isRun, isHere, isKept).entries()) {
       if (!at || at.line.length > 20_000) continue
       const isIn = at.part.env !== undefined, whose = at.part.env ?? (at.part.isOther && at.isSure ? undefined : rest ?? (at.part.isUnnamed ? ELSEWHERE : undefined))
-      for (const line of byWord(at.line)) {
+      for (const line of versionsOf(at.line, lines[i]!.includes('\x1b['))) {
         const bare = bareLine(line, isIn), before = OWN.test(bare.trimStart()) ? null : PATH_BEFORE.exec(line), path = unquoted(before?.[1] ?? '')
         // the file is named before the line, or has the part it is in
         const isNamed = isEnvPath(path), own = isNamed ? line.slice(before![0].length) : bare, isOwn = OWN.test(own.trimStart()), other = isNamed ? undefined : searched(line), file = isNamed ? path : other?.isPlaced && !isKept(other.path) ? undefined : whose, part = isNamed ? { env: path } : at.part
-        const isIts = isNamed || (isIn && at.isSure), isKnown = isIts || (!isIn && !part.isOther && whole !== undefined && (isSure || (isLikely && isFile) || (!!part.isGiven && at.isSure)))
+        const isIts = isNamed || (isIn && at.isSure), isKnown = isIts || (whole !== undefined && (isSure || (!part.isOther && isLikely && isFile) || (!!part.isGiven && at.isSure)))
         if (file === undefined) continue
         for (const start of [...isOwn ? [-1] : [], ...[...own.matchAll(ANY_KEY)].slice(0, 200).map(m => m.index)]) {
           // no more than it takes, but never up to the middle of a value
@@ -237,7 +269,7 @@ export const filesNamed = (printed: string) => {
   for (const raw of printed.split(/\r?\n/)) {
     if (raw.length < 3 || raw.length > 1000 || found.size >= 40) continue
     const line = shownLine(raw), m = HEADING.exec(line), title = /^\s*[=*<>~_+#-]{1,20}\s+([\w.\/~@+-]+)/.exec(line)?.[1]
-    for (const p of [...m && m[2]![0] !== '@' ? pathsOf(m[2]!, line.slice(m[0].length)) : [], title ?? '', searched(line)?.path ?? '']) if (isOtherFile(p) && !p.startsWith('/dev/')) found.add(p)
+    for (const p of [...m && m[2]![0] !== '@' ? pathsOf(m[2]!, line.slice(m[0].length)) : [], title ?? '', searched(line)?.path ?? '']) if (p) found.add(p)
   }
   return [...found]
 }
