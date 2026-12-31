@@ -26,6 +26,7 @@ export const elsewhere = (top, files) => {
   fs.writeFileSync(path.join(bin, 'ssh'), `#!/bin/bash
 far='${far}' name=\${0##*/}
 if [ $name = scp ]; then from=\${1#*:}; exec cp "\${from//\\/srv/$far/srv}" "$2"; fi
+[ "$name $1" = 'docker ps' ] && { echo app; exit; }
 [ $name = docker ] && shift
 while [[ $1 == -* ]]; do [[ $1 == -[oue] ]] && shift; shift; done
 [ $name = sudo ] || shift
@@ -47,6 +48,8 @@ const NAMED = ['git show START:apps/old/.env', 'git cat-file -p START:apps/old/.
   // one on another machine, of another user or in a container, by what the shell there has itself, and a copy of one
   'ssh web cat /srv/app/.env', "ssh web 'while read -r l; do echo \"$l\"; done < /srv/app/.env'", "sudo bash -c 'mapfile -t a < /srv/app/.env; printf \"%s\\n\" \"${a[@]}\"'", "docker exec app sh -c '. /srv/app/.env; echo \"NEW_TOKEN=$NEW_TOKEN\"; echo \"DB_PASSWORD=$DB_PASSWORD\"'", "echo 'cat /srv/app/.env' | ssh web", 'scp web:/srv/app/.env c.yml; cat c.yml; rm c.yml',
   `ssh -o "StrictHostKeyChecking no" web 'cat /srv/app/.env'`, `docker exec -e "A=b c" app sh -c 'cat /srv/app/.env'`, 'sudo dd if=/srv/app/.env of=c.txt status=none; cat c.txt; rm c.txt',
+  // where another command only gives a name, or lists some
+  'docker exec $(docker ps -qf name=app) cat /srv/app/.env', 'C=$(docker ps -q | head -1); docker exec "$C" cat /srv/app/.env', 'docker ps; docker exec app cat /srv/app/.env', 'for h in $(head -1 <<< web); do ssh $h cat /srv/app/.env; done', 'ssh web ls -a /srv/app; ssh web cat /srv/app/.env',
   // held against another by way of a file or under a label
   'git show START:apps/old/.env > c.yml; diff -u c.yml apps/web/.env; rm c.yml', 't=$(mktemp); ssh web cat /srv/app/.env > "$t"; diff -u apps/web/.env "$t"; rm "$t"', 'diff -u --label old --label new <(git show START:apps/old/.env) apps/web/.env', 'git show START:apps/old/.env > c.txt; git diff --no-index c.txt apps/web/.env; rm c.txt',
   'echo apps/old/.env | xargs -I{} git show START:{}', 'files=(apps/old/.env); for f in "${files[@]}"; do git show "START:$f"; done', 'd=$(mktemp -d); git archive START | tar -x -C "$d"; cat "$d/apps/old/.env"; rm -rf "$d"', 'diff <(git show START:apps/old/.env) apps/web/.env']

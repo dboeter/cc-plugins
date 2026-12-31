@@ -95,8 +95,8 @@ const inside = (text: string, start: number, all: About, isPaired: boolean): Ins
 
 // A simple command: its words, their quotes and backslashes undone, the files it reads by `<` (`from`), which are among its words
 // too, those it writes to (`into`) and the texts it is given by `<<<` (`fed`). `isPiped`: it reads what another prints, and `next`
-// is the one that reads what it prints.
-export type Command = { words: string[]; from: string[]; into: string[]; fed: string[]; isPiped: boolean; next?: Command }
+// is the one that reads what it prints. `within`: the one that has what it prints in a word, as `$(…)` puts it there.
+export type Command = { words: string[]; from: string[]; into: string[]; fed: string[]; isPiped: boolean; next?: Command; within?: Command }
 // a redirect, with what it goes to where that is a number: `2>&1`
 const REDIRECT = /<<<|[<>]+(?:&(?:\d+-?|-)|[&|])?/y
 const fresh = (isPiped = false): Command => ({ words: [], from: [], into: [], fed: [], isPiped })
@@ -115,7 +115,7 @@ export const commandsIn = (text: string, depth = 0): Command[] => {
     to = now.words
     isList = false
   }
-  const inner = (texts: readonly string[]) => { if (depth < 3) for (const x of texts) for (const c of commandsIn(x, depth + 1)) all.push(c) }
+  const inner = (texts: readonly string[], isWord = false) => { if (depth < 3) for (const x of texts) for (const c of commandsIn(x, depth + 1)) { if (isWord && to !== now.fed) c.within ??= now; all.push(c) } }
   for (let i = 0; i < text.length;) {
     if (text[i] === '#' && word === undefined) { const nl = text.indexOf('\n', i); i = nl < 0 ? text.length : nl; continue }
     const quoted = text[i] === '"' && tries > 0 ? within(text, i, own) : undefined
@@ -124,7 +124,7 @@ export const commandsIn = (text: string, depth = 0): Command[] => {
       // what a command in it prints is `$_`, as only the shell knows it; no path is longer than this
       const said = text.slice(i + 1, quoted.to - 1)
       word = (word ?? '') + unslashed(said.length > 2000 ? said : quoted.inner.reduce((t, x) => t.replace(`$(${x})`, () => '$_').replace(`\`${x}\``, () => '$_'), said))
-      inner(quoted.inner)
+      inner(quoted.inner, true)
       i = quoted.to
       continue
     }
@@ -135,7 +135,7 @@ export const commandsIn = (text: string, depth = 0): Command[] => {
       const m = text[i] === '`' ? SPAN.exec(text) : null, x = m ? { to: SPAN.lastIndex, inner: [unslashed(m[1]!)] } : text[i] === '`' ? undefined : within(text, i, own)
       if (x) {
         if (isPart) word = (word ?? '') + '$_'; else { endWord(); to.push('-'); to = now.words }
-        inner(x.inner)
+        inner(x.inner, isPart)
         i = x.to
         continue
       }

@@ -181,7 +181,7 @@ const SILENT = /^(?:\}|fi|done|esac|test|\[|\[\[|ls|ll|la|stat|echo|printf|touch
 const READS = /^(?:\}|fi|done|esac|read|mapfile|readarray|source|\.)$/, COPIES = /^(?:cp|mv|ln|install)$/, SAYS = /^(?:echo|printf) [\s\S]*\$(?!_)/
 // but what prints all variables, and what runs another command for each file it finds
 const PRINTS_YET = /^(?:set|export|declare|typeset)(?: -\w*p\b.*)?$|^(?:find|fd|fdfind) (?:.* )?-(?:exec|execdir|ok|okdir|x|X|-exec|-exec-batch) /
-const SHELL = /^(?:ba|da|k|z)?sh$/
+const SHELL = /^(?:ba|da|k|z)?sh$/, ECHO = /^(?:echo|printf)$/
 const PRINTS = /^(?:cat|tac|nl|head|tail|less|more|bat|batcat|sed|g?awk|mawk|cut|sort|uniq|tr|paste|comm|join|column|fold|fmt|rev|[ezf]?grep|rg|ag|ack|strings|xxd|hexdump|od|dd|diff|colordiff|delta|jq|yq|tee)$/
 // What gets at files that redact can't read: a program that runs a command elsewhere, on another machine, in a container or as another
 // user; one that decrypts, unpacks or fetches; and git, but for what prints no line of a file. A text can have such a name anywhere,
@@ -197,6 +197,8 @@ const FETCHES = /^(?:(?:bsd|g)?tar|unzip|7z[az]?|curl|wget|https?|xh|rclone|gsut
 const QUIET = new RegExp(`^(?:-[Cc] \\S+ |-\\S+ ){0,8}(?:${LINELESS})(?![\\w-])`)
 const FAR = new RegExp(`(?<![\\w.-])(?:sudo|doas|${ELSEWHERE}|${OPENED}|git(?!(?:\\.exe)?(?:\\s+(?:-[Cc]\\s+(?!-)\\S+|-\\S+)){0,8}\\s+(?:${LINELESS})(?![\\w-])))(?:\\.exe)?(?![\\w./:-])|${MODULES}`, 'g')
 export const getsFar = (command: string) => command.search(FAR) >= 0
+// what such a program can be asked for that has no line of a file: names, or that something starts
+const LISTS = /^(?:ps|images|list|get|version|info|up|down|start|stop|restart|pull|push|build|login|rollout)$/
 const TAR = /^(?:bsd|g)?tar$/
 // those of the first kind whose first word that is no option, or what one takes, is a pattern or a program, not a file
 const SEARCH = /^(?:[ezf]?grep|rg|ag|ack|sed|g?awk|mawk|jq|yq)$/
@@ -265,7 +267,7 @@ const picksBy = (name: string, args: readonly string[]) => {
   if (name === 'find') return { own, others: args.filter((_, i) => /^-i?(?:name|path|wholename|regex)$/.test(args[i - 1] ?? '') && !/^(?:!|-not)$/.test(args[i - 2] ?? '')) }
   if (/^(?:fd|fdfind|locate|plocate|mdfind|ls)$/.test(name)) return { own, others: args.filter((a, i) => a[0] !== '-' && !/^(?:-E|--exclude)$/.test(args[i - 1] ?? '')) }
   if (name === 'git') return { own, others: args.includes('ls-files') ? args.slice(args.indexOf('ls-files') + 1).filter(a => !/^(?:-|:[!(^])/.test(a)) : [] }
-  if (/^(?:echo|printf)$/.test(name)) return { own, others: args }
+  if (ECHO.test(name)) return { own, others: args }
   const isList = /^[ef]?grep$/.test(name) && !args.some(a => /^(?:-[A-Za-z]*[vrRlLcq]|--(?:invert-match|recursive|files-with|files-without|count|quiet))/.test(a)) && !filesOf(name, args).length
   return { own, others: isList ? args : [] }
 }
@@ -281,14 +283,14 @@ const withGiven = (known: Values, calls: readonly (readonly string[])[], all: re
   for (const [i, c] of all.entries()) {
     const names = /^(?:read|mapfile|readarray)$/.test(c.name) ? c.args.filter(a => /^[A-Za-z_]\w*$/.test(a)) : c.isTaking ? ['_taken'] : [], from = all[i - 1]
     if (!names.length) continue
-    const texts = !c.isPiped ? [...c.fed, ...loops] : from && /^(?:echo|printf)$/.test(from.name) ? from.args.filter(a => !/^-|%/.test(a)) : []
+    const texts = !c.isPiped ? [...c.fed, ...loops] : from && ECHO.test(from.name) ? from.args.filter(a => !/^-|%/.test(a)) : []
     const words = texts.flatMap(t => t.split(/\s+|\\n/)).filter(Boolean).slice(0, MANY)
     for (const name of names) for (const w of words) add(name, readings(w, known))
   }
   return vars
 }
 // what a command is given by a `<<<`, or by an `echo` before it
-const givenTo = (c: Run, before?: Run) => [...c.fed, ...c.isPiped && before && /^(?:echo|printf)$/.test(before.name) ? [before.args.filter(a => a[0] !== '-').join(' ')] : []]
+const givenTo = (c: Run, before?: Run) => [...c.fed, ...c.isPiped && before && ECHO.test(before.name) ? [before.args.filter(a => a[0] !== '-').join(' ')] : []]
 // the scripts that a shell gets in that way: `echo 'cat .env' | ssh web`
 const toldTo = (c: Run, before?: Run): string[] => {
   const words = c.args.filter(a => a[0] !== '-'), isShell = (w: string) => SHELL.test(programOf(w.split(' ')[0]!))
@@ -309,6 +311,14 @@ export const printedBy = (command: string, known: Values = new Map(), isFile: (p
   let isMixed = false, isOpen = false, isAny = false
   // a function that the command makes itself prints what the commands in it do, with `$1` and `$@` as it is called
   const functions = new Set([...command.matchAll(/\bfunction[ \t]+([\w-]+)|(?<![\w-])([\w-]+)[ \t]*\(\)/g)].map(m => m[1] ?? m[2]!)), calls = all.flatMap(c => functions.has(c.name) && c.args.length ? [c.args] : c.name === 'set' && c.args[0] === '--' ? [c.args.slice(1)] : [])
+  // Whether what a command prints is printed, and is not only in a word of another: `docker exec $(docker ps -q) cat .env`. What a
+  // variable holds is where a command says that one.
+  const said = new Set(all.flatMap(c => [...c.fed, ...ECHO.test(c.name) ? c.args : []].flatMap(t => [...t.matchAll(/\$\{?(\w+)/g)].map(m => m[1]!)))), shown = new Map<Command, boolean>()
+  const isShown = ({ within: c }: Omit<Command, 'words'>): boolean => {
+    if (!c) return true
+    if (!shown.has(c)) shown.set(c, ECHO.test(runs(c).name) ? isShown(c) : c.words.some(w => said.has(/^(\w+)\+?=/.exec(w)?.[1] ?? '')))
+    return shown.get(c)!
+  }
   const given = withGiven(known, calls, all), vars = depth || given.size > known.size ? pathsIn(command, given).vars : known
   // a script handed to `ssh host <<EOF` runs there, and one to `sudo bash <<EOF` as another user
   const isFed = command.includes('<<') && all.some(c => THERE.test(c.name) || (c.isRoot && (!c.name || SHELL.test(c.name))))
@@ -374,8 +384,8 @@ export const printedBy = (command: string, known: Values = new Map(), isFile: (p
       own += put(away, isCopy ? args.filter(isEnv) : there)
       const isTar = TAR.test(name), isSaved = (isTar || name === 'unzip') && !isUnpacked(c), { files, inside } = inArchive(c)
       if (OPENS.test(name) && !isSaved && !isCopy) own += put(away, files)
-      // one that is given no file reads what another prints, and one that saves its files prints nothing
-      isSource = !isSaved && (isThere ? !(isFed && !there.length && !script) : files.length > 0 || !isPiped)
+      // one that is given no file reads what another prints, one that saves its files prints nothing, and `docker ps` or `ssh web ls` no file
+      isSource = !isSaved && (isThere ? !!script || there.length > 0 || !(isFed || (at < 0 && args.some(a => LISTS.test(a) || SILENT.test(a)))) : files.length > 0 || !isPiped)
       // A script says itself what it prints. `tar` takes a folder out with all that is in it, and none with `czf` and `tf`.
       isNone = isThere ? !!script || (isElse(there) && !isWalking(prints, rest))
         : (FETCHES.test(name) && isElse(inside, isTar || name.startsWith('7z') ? p => isOtherFile(p) && isFile(p) : undefined)) || (isTar && /^-?[A-Za-z]*[ct]/.test(args.find(a => /^-?[A-Za-z]+$/.test(a)) ?? ''))
@@ -386,7 +396,7 @@ export const printedBy = (command: string, known: Values = new Map(), isFile: (p
       own = filesOf(name, [word, ...args]).filter(a => !/^\w+=/.test(a) && isEnv(a)).length
       isSource = isShell ? args.some(a => a[0] !== '-') : (!isPiped && !/^(?:--?version|-[vV]|--help)$/.test(args.join(' '))) || args.some(isOtherFile)
     }
-    if (isSource && !own && !picked?.length) isMixed = true
+    if (isSource && !own && !picked?.length && isShown(c)) isMixed = true
     isOpen ||= !isNone; isAny ||= !isNone && (isFar || isRoot || [word, ...args].some(a => readings(a, vars).some(namesHolder)))
   }
   // more of them in the text than were seen: in code, or in a part that is no command

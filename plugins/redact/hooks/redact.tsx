@@ -1530,8 +1530,8 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
       // what the command saved in a file it names counts as printed, and that file spares no line
       const isFar = by?.isAny || [...texts, ...paths].some(isKept), saved = by && (isSaved || isFar) && since !== undefined ? await writtenSince($, text, by, bases, since) : new Map<string, string>()
       if (isFar) for (const at of saved.keys()) k.far.add(at)
-      // all of an output that was too long to show, of which Claude gets the start and the file it is in
-      const file = isFar || whole !== undefined ? tooLong(printed) : undefined, long = file === undefined ? '' : await $.fs.read(file, { length: 2_000_000 }).then(String, () => '')
+      // the first megabyte of an output that was too long to show, of which Claude gets the start and the file it is in
+      const file = isFar || whole !== undefined ? tooLong(printed) : undefined, long = file === undefined ? '' : await $.fs.read(file, { length: 1_000_000 }).then(String, () => '')
       const from = { whole, isSure, isLikely, isAny: isFar, isRun: command !== undefined, isHere: (p: string) => there.has(p), isKept }
       const found = [printed, long, ...saved.values()].flatMap(t => printedValues(t, from, textsIn)), others = found.some(x => x.line) ? await textsOf($, [...paths.slice(0, 40), ...filesNamed(printed)].filter(p => !isKept(p)), bases, saved) : [], own = new Map<string, (typeof found)[number]>(), values = new Set<string>()
       // a copy of a file that is here has the lines of that one

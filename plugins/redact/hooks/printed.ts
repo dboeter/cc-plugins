@@ -60,8 +60,8 @@ const partOf = (path: string, isGit: boolean, isKept: (path: string) => boolean)
   : GIVEN.test(path) || isKept(path) ? { isGiven: true } : HASH.test(path) ? { isUnnamed: true } : isGit || isOtherFile(path) ? { isOther: true } : { isGiven: true }
 // What stands beside an env file in a diff is what that was, or became, or is held against: its lines can be the same.
 const sidesOf = (parts: Part[]): Part[] => parts.some(p => p.env) ? parts.map(p => p.isOther ? { isUnnamed: true } : p) : parts
-// The part a line is in that is of both sides. A file that is on one side alone has none, but in a diff by word (`isByWord`).
-const eitherOf = (sides: readonly Part[], isByWord: boolean): Part => !isByWord && sides.some(p => p.isNone) ? {} : sides.find(p => p.env) ?? sides.find(p => !p.isOther) ?? sides[0]!
+// the part that a line of both sides is in
+const eitherOf = (sides: readonly Part[]): Part => sides.find(p => p.env) ?? sides.find(p => !p.isOther) ?? sides[0]!
 // git spells an `é` in a path as `\303\251`, with quotes around it
 const spelled = (path: string) => { try { return decodeURIComponent(path.replace(/%/g, '%25').replace(/\\([0-7]{3})/g, (_, o: string) => `%${parseInt(o, 8).toString(16).padStart(2, '0')}`)) } catch { return path } }
 // `HEAD~1:"a/caf\303\251/.env"`, as `git grep` has it before a line
@@ -151,7 +151,7 @@ const placesOf = (raw: readonly string[], isWordDiff: boolean, isRun: boolean, i
         left = n && !isSide(at(i + 1, lead)) ? [Number(n[2] ?? 1), Number(n[3] ?? 1)] : undefined
         isDone = false; isByWord = isWordDiff && !/[ +\\-]/.test(at(i + 1, lead)[0] ?? ' ')
         isWhole = !!left && isAll(i + 1, left)
-        return { line: text, part: eitherOf(sides, true), isSure: isWhole || !!eitherOf(sides, true).env }
+        return { line: text, part: eitherOf(sides), isSure: isWhole || !!eitherOf(sides).env }
       }
       // git names a file as in the line above the two, or with `a/` or `b/` before it; `diff` puts the time behind a name
       const paths = m ? pathsOf(kind, text) : []
@@ -177,7 +177,8 @@ const placesOf = (raw: readonly string[], isWordDiff: boolean, isRun: boolean, i
       // a part of a diff ends at a line that none has, one below a title at the next
       if (by === 'diff' ? isDone ? mark !== '\\' : !DIFF_LINE.test(line) && !isWordDiff : MARKS.test(shownLine(full))) start(undefined, [{}])
     }
-    if (by === 'diff') { const part = mark === '-' ? sides[0]! : mark === '+' ? sides.at(-1)! : eitherOf(sides, isWordDiff && mark !== ' '); return { line, part, isSure: !!part.env || (isCounted && isWhole) } }
+    // a file that is on one side alone has no line of both
+    if (by === 'diff') { const part = mark === '-' ? sides[0]! : mark === '+' ? sides.at(-1)! : sides.some(p => p.isNone) ? {} : eitherOf(sides); return { line, part, isSure: !!part.env || (isCounted && isWhole) } }
     line = shownLine(full)
     isTitle = false
     isBlock &&= /^\s*#/.test(line) || OWN.test(bareLine(line, false).trimStart())
