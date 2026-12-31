@@ -101,6 +101,9 @@ const run = (cmd, value = '') => new Promise((done, fail) => {
 // all of these at once, as many as there are processors
 export const inTurn = (todo, each) => Promise.all(Array.from({ length: os.availableParallelism() }, async () => { while (todo.length) await each(todo.pop()) }))
 
+// whether a bare `declare` printed all variables, one of which is the text of the command, which differs between the ways to run it
+const isListing = ran => /^BASH_EXECUTION_STRING=/m.test(ran?.out ?? '')
+
 // the commands shell.ts reads otherwise than bash does, and how many it was sure of
 export async function fuzz({ plugin, seed, count }) {
   const { asText, expands, filledIn, withVars } = await import(pathToFileURL(path.join(plugin, 'hooks/shell.ts')))
@@ -132,13 +135,16 @@ export async function fuzz({ plugin, seed, count }) {
     const isSum = /\bsum\b[^]*REDACT|(?:[ ;{]a\[|=\(\[|\$\[|\[\[ (?![^\]\n]*=~)|let "n=|-i n=)[^\]\n]*REDACT|\$\(\((?:1\+[^)\n]*|[(]?(?:echo|cat)[^]*)REDACT/.test(cmd)
     if (isSum) {
       checks.push(async () => {
-        const want = forms.inVariable === cmd ? await run(cmd, v) : undefined, all = await Promise.all(Object.entries(forms).filter(([, f]) => f !== undefined).map(async ([how, f]) => ({ how, f, ...await run(f, how === 'inVariable' ? v : 'NOT HERE') })))
+        const want = forms.inVariable === cmd ? await run(cmd, v) : undefined
+        if (isListing(want)) return []
+        const all = await Promise.all(Object.entries(forms).filter(([, f]) => f !== undefined).map(async ([how, f]) => ({ how, f, ...await run(f, how === 'inVariable' ? v : 'NOT HERE') })))
         return all.filter(g => g.code === 'SIGKILL' || /^RAN$|xRAN9a/m.test(g.out) || (want && (g.out !== want.out || g.code !== want.code))).map(g => ({ cmd, value: v, [g.how]: g.f, got: g.out, code: g.code, want: want?.out }))
       })
       continue
     }
     checks.push(async () => {
       const want = await run(typed(cmd, PH))
+      if (isListing(want)) return []
       const got = await Promise.all(Object.entries(forms).filter(([, f]) => f !== undefined).map(async ([how, f]) => ({ how, f, ...await run(f, how === 'inVariable' ? v : 'NOT HERE') })))
       // a command of the name `%1` is a job that is not there, and any other is a command that is not there
       const odd = got.filter(g => g.out !== swapped(want.out, v) || (g.code !== want.code && !(v[0] === '%' && g.code === 1 && want.code === 127)))

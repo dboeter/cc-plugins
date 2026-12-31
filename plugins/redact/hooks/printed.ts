@@ -1,5 +1,5 @@
 import { ENV_NAME, envPathsIn, isEnvPath, isOtherFile, isPatch, isSurelyEnv, openAt } from './calls'
-import { envValues, type EnvValue } from './env'
+import { envValues, isEnvSecret, type EnvValue } from './env'
 
 // What a tool printed of an env file: which of its lines are the file's, as far as the text itself tells, and the values in them.
 
@@ -33,16 +33,56 @@ const versionsOf = (line: string, isColoured: boolean) => MIXED.test(line) ? [..
 const OWN = /^(?:export\s+)?[A-Za-z_][\w.-]*=/
 // A key wherever it stands on a line: `echo "it was $(git show …)"` has text before the first, `paste -sd,` puts a comma between them,
 // JSON a `\n`, and a patch has a line from above the change in `@@ -9,7 +9,7 @@ KEY=value`.
-const ANY_KEY = /(?:(?<![\w.\\])|(?<=\\[nrt]))(?:export\s+)?[A-Za-z_][\w.-]*=(?=\S)/g
-const KEY_AFTER = /[\s;,|&](?:[+-] ?)?(?:export\s+)?[A-Z][A-Z0-9_]*=/
-// A value without quotes, where other text can go on right behind it: up to a blank (a tab can be `^I`, as `cat -A` has it), a quote,
+const ANY_KEY = /(?:(?<![\w.\\])|(?<=\\[nrt]))(?:export\s+)?[A-Za-z_][\w.-]{0,200}=(?=\S)/g
+const CAPITAL = /^(?:export\s+)?[A-Z][A-Z0-9_]*=/
+// The next key in capitals behind a value, where a blank, a `,` or a `|` parts the two. The `-D` of a program's option is no diff's mark.
+const KEY_AFTER = /[\s,|](?<!User )(?:\+ ?|- ?(?!D))?(?:export\s+)?[A-Z][A-Z0-9_]*=/g
+// where the quotes of a value close, -1 where nothing closes them
+const shutAt = (line: string, from: number) => { let to = from; do to = line.indexOf(line[from]!, to + 1); while (to > 0 && line[to - 1] === '\\'); return to }
+// Whether a value can end where another key follows: not in its quotes, and in JSON only behind a bracket.
+const isShut = (line: string, from: number, to: number) => /["'`]/.test(line[from]!) ? to > shutAt(line, from) : !/[{[]/.test(line[from]!) || /[}\]][\s\\"'`,;|&]{0,8}$/.test(line.slice(Math.max(from, to - 9), to))
+const upToNext = (text: string) => { for (const m of text.matchAll(KEY_AFTER)) if (isShut(text, 0, m.index)) return text.slice(0, m.index).trimEnd(); return text }
+// A connection string, which has keys of its own: `Server=db;User Id=sa;Password=…`, `host=db user=app password=…`.
+const PARAM = '(?:host(?:addr)?|port|dbname|user|password|passfile|service|options|ssl\\w+|connect_timeout|application_name|client_encoding|target_session_attrs)='
+const CONNECTION = new RegExp(`^[A-Za-z][\\w ]*=(?:\\{[^}]*\\}|[^;\\s\\\\=]+)(?:;[A-Za-z][\\w ]*=(?:\\{[^}]*\\}|[^;\\s\\\\]*))+|^${PARAM}[^\\s\\\\]*(?: +${PARAM}(?:'[^']*'|[^\\s\\\\]*))+`, 'i')
+// The texts that the value of a key can be on a line with many of them, as `paste` makes one. All that follows it can be its value to a
+// dotenv reader, but that is the rest of the list, which kept with each key is too much for one vault: it grows with the square of the
+// list. So a value ends where the next key starts, before what parts the two: the same stands before a tenth of the keys at least, so the
+// `$x=` in a password is no key. Behind a key in capitals also where the next such starts, as options and the query of a URL have others.
+const textsOn = (line: string, starts: readonly number[]) => {
+  const apart = starts.map(i => /(?:\^@|&#\d+;|[\s\S]|^)$/.exec(line.slice(Math.max(0, i - 6), i))![0]), count = new Map<string, number>()
+  for (const x of apart) count.set(x, (count.get(x) ?? 0) + 1)
+  const ends = [...starts.flatMap((at, n) => count.get(apart[n]!)! < Math.max(2, starts.length / 10) ? [] : [{ at: at - apart[n]!.length, by: apart[n]!, isCapital: CAPITAL.test(line.slice(at, at + 300)) }]), { at: line.length, by: '', isCapital: true }]
+  let next = 0
+  return (from: number, isCapital: boolean) => {
+    while (ends[next]!.at < from) next++
+    let i = next
+    while (i < ends.length - 1 && !isShut(line, from, ends[i]!.at)) i++
+    let far = i
+    if (isCapital) while (!ends[far]!.isCapital) far++
+    // Without what else stands there: the quotes around a line in a list of them, a comma, a blank, but not the `;` of `&quot;`. Of nine
+    // characters at most, as some engines take the square of a long run of them.
+    const texts = [...new Set([i, far])].map(e => { const text = line.slice(from, ends[e]!.at); return (/["'`]/.test(ends[e]!.by) ? text.replace(/\\{0,8}["'`][\s\\,;|&]{0,9}$/, '') : text).replace(/(?:\\[nrt]|[\s\\,|&]|(?<!&#?\w{1,6});){1,9}$/, '') })
+    return [...texts, ...CONNECTION.exec(line.slice(from, from + 600))?.slice(0, 1) ?? []]
+  }
+}
+// A log has a key in front as an env file does, but more on each line, in lower case: `time=… level=info msg=…`. A line or two that do
+// not say so can be a connection string.
+const APART = /[\s,;|][A-Za-z_][\w.-]*=/g, SAYS_LOG = /(?:^|[\s,;|])(?:level|lvl|severity|msg|message|time|timestamp|ts)=/
+const isLog = (lines: readonly string[]) => { const many = lines.filter(l => (l.match(APART)?.length ?? 0) > 1); return many.length * 2 > lines.length && (many.length > 2 || many.some(l => SAYS_LOG.test(l))) }
+// A value without quotes, where other text can go on right behind it: up to a blank (a tab can be `^I`, as `cat -A` has it), a NUL, a quote,
 // a tag or an escape, or to a separator with another key behind it, and without what closes a sentence, a bracket or a change in
 // `--word-diff`. Behind a quote that JSON or HTML escapes, up to the next.
 const ESCAPED = /^(\\+["']|&(?:quot|apos|#\d+);)([\s\S]+?)\1/
-const UP_TO = /^[^\s"'`<\\]*?(?=[\s"'`<\\]|\^I|&(?:[a-z]+|#\w+);|[,;|&](?:export\s+)?[A-Za-z_][\w.-]*=|$)/
+const UP_TO = /^[^\s"'`<\\\0]*?(?=[\s"'`<\\\0]|\^I|&(?:[a-z]+|#\w+);|[,;|&](?:export\s+)?[A-Za-z_][\w.-]*=|$)/
+// Also up to the next key in capitals, whatever parts the two. That has a value of its own: the end of a text in base64 is none, as in
+// `/Q==` and `/QUJD="}`.
+const NEXT = /(?:\^@|[^\w.\\])[A-Z][A-Z0-9_]{0,200}=(?=(?:["'`]|&(?:quot|apos|#\d+);)?[\w$\/.+~@%#*!^?{[(<-])/
 const cuts = (text: string): string[] => {
-  const inner = ESCAPED.exec(text)?.[2], all = UP_TO.exec(text)![0]
-  return inner ? [inner] : [all, all.replace(/(?:[.,:;!?)\]}>|$]|-\]|\+\})+$/, '')]
+  const inner = ESCAPED.exec(text)?.[2]
+  if (inner) return [inner]
+  const all = UP_TO.exec(text)![0], next = text.search(NEXT)
+  return [all, ...next > 0 && next < all.length ? [all.slice(0, next)] : []].flatMap(x => [x, x.replace(/(?:[.,:;!?)\]}>|$]|-\]|\+\}){1,9}$/, '')])
 }
 const PATH_END = /^"?[:-](?:\d+[:-])?(?:export\s+)?[A-Za-z_][\w.-]*=/
 const PATH_BEFORE = /^(.{1,400}?)([:-])(?:\d+\2)?[ \t]*(?=(?:export\s+)?[A-Za-z_][\w.-]*=)/
@@ -211,16 +251,17 @@ const searched = (line: string) => {
 // `isKept`: whether a file has what such a call printed, so that its name says nothing of whose line it is.
 export type From = { whole?: string; isSure?: boolean; isLikely?: boolean; isAny?: boolean; isRun?: boolean; isHere?: (path: string) => boolean; isKept?: (path: string) => boolean }
 export const printedValues = (printed: string, from: From, stringsIn: (v: unknown) => string[]) => {
-  const { whole, isSure = false, isLikely = false, isAny = false, isRun = false, isHere = () => false, isKept = isPatch } = from, found: (EnvValue & { file: string; line?: string; isSure: boolean })[] = []
-  // `left`: how much more to read behind other text, where each key is read with what follows it
-  let texts = [printed], left = 1_000_000
+  const { whole, isSure = false, isLikely = false, isAny = false, isRun = false, isHere = () => false, isKept = isPatch } = from, found: (EnvValue & { file: string; line?: string; isSure: boolean; isWide?: boolean })[] = []
+  // `left`: how much more to read behind other text, where each key is read with what follows it. `wide`: how many values there go on
+  // behind a blank.
+  let texts = [printed], left = 8_000_000, wide = 0
   if (/^\s*[[{"]/.test(printed)) try { texts = stringsIn(JSON.parse(printed)) } catch {}
   const named = whole === undefined && isRun ? texts.map(t => namedIn(t, isHere)).find(p => p !== undefined) : undefined, rest = whole ?? named ?? (isAny ? ELSEWHERE : undefined)
   for (const s of texts) {
     // No line of an env file is longer than 20,000 characters. One of a commit in JSON is, which `head -c` can have cut off, or of a
     // file on one line: its parts then.
     const lines = s.split(/\r?\n/).flatMap(l => l.length <= 20_000 ? [l] : l.split(/\\n|\s+/).filter(x => x.includes('='))).map(codesOf), raw = lines.map(uncoloured), shown = raw.filter(l => l.trim() && l.length <= 20_000).flatMap(l => byWord(shownLine(l)))
-    const isFile = shown.filter(l => /^#|^(?:export\s+)?[A-Za-z_][\w.-]*=/.test(bareLine(l, false))).length * 2 >= shown.length
+    const isFile = shown.filter(l => /^#|^(?:export\s+)?[A-Za-z_][\w.-]*=/.test(bareLine(l, false))).length * 2 >= shown.length && !isLog(shown)
     for (const [i, at] of placesOf(raw, lines.some(l => l.includes('\x1b[')) || raw.some(l => l.length <= 20_000 && byWord(l).length > 1), isRun, isHere, isKept).entries()) {
       if (!at || at.line.length > 20_000) continue
       const isIn = at.part.env !== undefined, whose = at.part.env ?? (at.part.isOther && at.isSure ? undefined : rest ?? (at.part.isUnnamed ? ELSEWHERE : undefined))
@@ -230,21 +271,33 @@ export const printedValues = (printed: string, from: From, stringsIn: (v: unknow
         const isNamed = isEnvPath(path), own = isNamed ? line.slice(before![0].length) : bare, isOwn = OWN.test(own.trimStart()), other = isNamed ? undefined : searched(line), file = isNamed ? path : other?.isPlaced && !isKept(other.path) ? undefined : whose, part = isNamed ? { env: path } : at.part
         const isIts = isNamed || (isIn && at.isSure), isKnown = isIts || (whole !== undefined && (isSure || (!part.isOther && isLikely && isFile) || (!!part.isGiven && at.isSure)))
         if (file === undefined) continue
-        for (const start of [...isOwn ? [-1] : [], ...[...own.matchAll(ANY_KEY)].slice(0, 200).map(m => m.index)]) {
-          // no more than it takes, but never up to the middle of a value
-          const more = start < 0 ? -1 : own.slice(start + 4000).search(/\s/), text = start < 0 ? own : own.slice(start, more < 0 ? undefined : start + 4000 + more)
-          if (start >= 0 && (left -= text.length) < 0) break
-          if (part.env === undefined && (part.isOther || !(isFile || isKnown)) && !/^(?:export\s+)?[A-Z][A-Z0-9_]*=/.test(text)) continue
-          // All that follows a key can be its value, as a dotenv reader has it. Not on a long line with more keys on it, as `paste`
-          // makes one, nor behind other text that may be no env file's: `run: CI_TOKEN=… make`.
-          const all = envValues(text, start < 0 ? undefined : 1), key = all[0]?.key, isQuoted = /^[^=]*=["'`]/.test(text), values = all.filter(x => isQuoted || !(x.value.length > 200 ? KEY_AFTER : start >= 0 && !isKnown ? /\s/ : /^$/).test(x.value))
-          if (key !== undefined) for (const value of cuts(text.slice(text.indexOf('=') + 1))) if (value && !values.some(x => x.value === value)) values.push({ key, value })
-          found.push(...values.map(x => ({ ...x, file, isSure: isKnown, line: isIts ? undefined : text.trim() })))
+        // the key that the line starts with, and any other
+        const first = isOwn ? own.search(/\S/) : -1, starts = [...new Set([...isOwn ? [first] : [], ...left < 0 ? [] : [...own.matchAll(ANY_KEY)].map(m => m.index)])], textsOf = starts.length > (own.length > 4000 ? 2 : 10) ? textsOn(own, starts) : undefined
+        for (const start of starts) {
+          const begin = own.indexOf('=', start) + 1, name = own.slice(start, begin), isCapital = CAPITAL.test(name)
+          if (part.env === undefined && (part.isOther || !(isFile || isKnown)) && !isCapital) continue
+          // what follows the key: no more than it takes, but never up to the middle of a value
+          const more = textsOf || start === first ? -1 : own.slice(start + 4000).search(/\s/), all = textsOf ? '' : own.slice(begin, more < 0 ? undefined : start + 4000 + more)
+          const mine = textsOf ? textsOf(begin, isCapital) : [upToNext(all)]
+          if (start !== first && (left -= mine.reduce((n, t) => n + t.length, textsOf ? 200 : 100)) < 0) break
+          const read = mine.flatMap(t => envValues(name + t, 1)), values: typeof found = [], text = (name + (textsOf ? mine[1] ?? mine[0]! : all)).trim()
+          const put = (x: EnvValue, value: string, isWide = false) => { if (value && !values.some(y => y.value === value)) values.push({ ...x, value, file, isSure: isKnown, line: isIts ? undefined : text, ...isWide && { isWide } }) }
+          // Behind other text that may be no env file's, a value ends with its quotes or at a blank, as in `run: CI_TOKEN=… make`, but where
+          // what follows that looks secret too: `KEY=Bearer …`, a connection string. Not more than twenty times: a log has such a text on
+          // each line.
+          const inner = /["'`]/.test(own[begin] ?? '') ? shutAt(mine[0]!, 0) - 1 : 0
+          for (const x of read) {
+            const blank = start === first || isKnown || x.value.length <= inner ? -1 : x.value.search(/\s/)
+            if (blank < 0) put(x, x.value)
+            else if (wide <= 20 && isEnvSecret('X', x.value.slice(blank))) { put(x, x.value, true); wide++ }
+          }
+          if (read[0]) for (const value of cuts(mine[0]!)) put({ key: read[0].key, value }, value)
+          found.push(...values)
         }
       }
     }
   }
-  return found
+  return wide > 20 ? found.filter(x => !x.isWide) : found
 }
 // what a value is from that nothing names
 const ELSEWHERE = 'elsewhere'

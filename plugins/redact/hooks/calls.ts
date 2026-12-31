@@ -109,8 +109,14 @@ export const looksThrough = (command: string, paths?: readonly string[]): 'walks
   const isPicking = [...command.matchAll(PICKS)].some(m => m[1] === undefined || !paths || paths.some(p => /[$`]/.test(p)))
   return isPicking ? 'picks' : WALKS.test(command) ? 'walks' : undefined
 }
-// Whether a command may take a file away, or put another in its place, before it ends.
-export const removes = (command: string) => /(?:^|[\s;&|(`'"\/])(?:(?:rm|mv|unlink|shred|trash|patch)\s|git\s+(?:\S+\s+){0,6}?(?:checkout|switch|stash|clean|reset|restore|revert|apply|am|cherry-pick|bisect|rm|mv|worktree)\b)|\s-delete\b/.test(command)
+// Whether a command may take a file away, or put another in its place, before it ends. `mayLose`: whether it can be this file: git and
+// a patch take any, and `rm` what it is given, with all that is in it.
+const LOSES = /(?:^|[\s;&|(`'"\/])(?:rm|mv|unlink|shred|trash)\s([^;&|\n]*)/g, LOSES_ANY = /(?:^|[\s;&|(`'"\/])(?:patch\s|git\s+(?:\S+\s+){0,6}?(?:checkout|switch|stash|clean|reset|restore|revert|apply|am|cherry-pick|bisect|rm|mv|worktree)\b)|\s-delete\b/
+export const removes = (command: string) => command.search(LOSES) >= 0 || LOSES_ANY.test(command)
+export const mayLose = (command: string, vars: Values, folders: readonly string[]) => {
+  const isAny = LOSES_ANY.test(command), lost = [...command.matchAll(LOSES)].flatMap(m => m[1]!.split(/[\s'"`()]+/)).flatMap(w => readings(w, vars)).filter(w => /^[^-$]/.test(w)).slice(0, MANY).map(w => openAt(w) < 0 ? w : folderOf(w))
+  return (path: string) => isAny || folders.some(b => lost.some(w => holds(join(b, w), join(b, path))))
+}
 // Whether a command writes what it finds to a file rather than print it: not its errors (`2>`), nor to another output (`>&2`).
 export const savesOutput = (command: string) => /(?<![>=-]|\$\d|(?:^|[\s;&|(])2)>{1,2}(?!>|&[\d-]|\s*\/dev\/null)|\btee\s/.test(command)
 // whether a glob for one name fits a name
@@ -348,10 +354,12 @@ const givenTo = (c: Run, before?: Run) => [...c.fed, ...c.isPiped && before && E
 // the command prints other files too, so that a line can be from there. `isOpen`: whether it can print a line that it does not
 // say is another file's than an env file's. `isAny`: whether that can be of one redact can't read. `isCoded`: it is code that gets at
 // that, which names no more than files. `into`: the files it writes what it prints to, `mixed`: those of them with lines of other files. `taken`: those it gives to a command that takes
-// in what another prints, copies a file or gets one from elsewhere. `isFile`: whether a path is a file's that is here.
+// in what another prints, copies a file or gets one from elsewhere. `kindOf`: what a path is here, 'file', 'dir' or 'other', or 'none'
+// where nothing is, as far as that was looked for.
 type Printed = { away: string[]; here: string[]; maybe: string[]; isMixed: boolean; isOpen: boolean; isAny: boolean; isCoded: boolean; into: string[]; mixed: string[]; taken: string[] }
-export const printedBy = (command: string, known: Values = new Map(), isFile: (path: string) => boolean = () => false, depth = 0, seen = new Set<string>()): Printed => {
+export const printedBy = (command: string, known: Values = new Map(), kindOf: (path: string) => string | undefined = () => undefined, depth = 0, seen = new Set<string>()): Printed => {
   const away = new Set<string>(), here = new Set<string>(), maybe = new Set<string>(), all = commandsIn(command).map(runs)
+  const isFile = (path: string) => kindOf(path) === 'file'
   let isMixed = false, isOpen = false, isAny = false
   // a function that the command makes itself prints what the commands in it do, with `$1` and `$@` as it is called
   const functions = new Set([...command.matchAll(/\bfunction[ \t]+([\w-]+)|(?<![\w-])([\w-]+)[ \t]*\(\)/g)].map(m => m[1] ?? m[2]!)), calls = all.flatMap(c => functions.has(c.name) && c.args.length ? [c.args] : c.name === 'set' && c.args[0] === '--' ? [c.args.slice(1)] : [])
@@ -364,8 +372,9 @@ export const printedBy = (command: string, known: Values = new Map(), isFile: (p
     return shown.get(c)!
   }
   const given = withGiven(known, calls, all), vars = depth || given.size > known.size ? pathsIn(command, given).vars : known
-  // a script handed to `ssh host <<EOF` runs there, and one to `sudo bash <<EOF` as another user
-  const isFed = /(?<!<)<<(?!<)/.test(command) && all.some(c => THERE.test(c.name) || (c.isRoot && (!c.name || SHELL.test(c.name))))
+  // A script handed to `ssh host <<EOF` runs there, and one to `sudo bash <<EOF` as another user. `isSent`: one is for sure, as the two
+  // stand on one line, and not `cat > notes.txt <<EOF` beside an `ssh`.
+  const isFed = /(?<!<)<<(?!<)/.test(command) && all.some(c => THERE.test(c.name) || (c.isRoot && (!c.name || SHELL.test(c.name)))), isSent = isFed && command.replace(/\\\n/g, ' ').split('\n').some(l => /(?<!<)<<(?!<)/.test(l) && getsFar(l))
   const isSwitched = all.some(c => c.name === 'patch' || (c.name === 'git' && c.args.some(a => /^(?:checkout|switch|restore|stash|reset|pull|merge|rebase|revert|apply|am|cherry-pick|bisect)$/.test(a))))
   const bare = (word: string) => word.replace(/^-*\w[\w-]*=/, ''), paths = (words: readonly string[]) => words.flatMap(w => readings(bare(w), vars)), isEnv = (word: string) => readings(word, vars).some(r => envPathsIn(r, vars).length > 0), passesOn = isPassedOn(command)
   const saved = all.flatMap(c => [...c.into, ...c.name === 'tee' ? c.args : /^(?:sort|git)$/.test(c.name) ? c.args.flatMap((a, i) => /^--output=/.test(a) ? [bare(a)] : /^(?:-o|--output)$/.test(c.args[i - 1] ?? '') ? [a] : []) : []]), into = paths(saved), gets = (c: Run) => c.name === 'dd' || COPIES.test(c.name) || THERE.test(c.name) || OPENS.test(c.name)
@@ -405,13 +414,16 @@ export const printedBy = (command: string, known: Values = new Map(), isFile: (p
     const isShell = SHELL.test(name), at = name === 'eval' ? 0 : isShell ? args.findIndex(a => /^-[a-z]*c$/.test(a)) + 1 || args.length : args.length
     if (at < args.length && depth < 2) {
       const more = name === 'eval' ? [] : args.slice(at + 1)
-      take(printedBy(name === 'eval' ? args.join(' ') : args[at]!, more.length ? withGiven(new Map([...vars, ['0', readings(more[0]!, vars)]]), [more.slice(1)], []) : vars, isFile, depth + 1, seen), isRoot)
+      take(printedBy(name === 'eval' ? args.join(' ') : args[at]!, more.length ? withGiven(new Map([...vars, ['0', readings(more[0]!, vars)]]), [more.slice(1)], []) : vars, kindOf, depth + 1, seen), isRoot)
       continue
     }
     // `isMore`: it prints other files than env files, of which it prints `own` or looks for some. What a program that redact does not
     // know prints is no other file's. `isNone`: it prints no line of an env file.
     let isMore = false, isNone = false, own = [...by.own, ...by.others].filter(isEnv).length
-    const read = (script: string) => printedBy(script, vars, isFile, depth + 1, seen)
+    const read = (script: string) => printedBy(script, vars, isThere ? p => isFile(p) ? 'file' : undefined : kindOf, depth + 1, seen)
+    // One that is piped into reads the file it is given alone, but where a `-` says both. So what looks like one is none that it prints
+    // beside those lines: the word of an option, as in `| bat -l env`. What `echo` gives can be an answer: `echo y | ssh web cat a.txt`.
+    const isAlone = isPiped && !isRoot && !c.isTaking && !/^(?:echo|printf|yes|true|:)$/.test(all[i - 1]?.name ?? '') && !args.some(a => /^(?:-|\/dev\/(?:stdin|fd\/0))$/.test(a))
     if (depth < 2 && (isShell || isThere)) for (const script of givenTo(c, all[i - 1])) take(read(script), isThere || isRoot)
     const to = isRoot || isFed || isSwitched ? away : here, others = (files: readonly string[]) => files.filter(f => !written.has(f) || isEnv(f)), isOwn = (files: readonly string[]) => files.length > 0 && files.every(f => written.has(f))
     if (SILENT.test(name) || isInPlace(name, args)) {
@@ -423,8 +435,10 @@ export const printedBy = (command: string, known: Values = new Map(), isFile: (p
     else if (PRINTS.test(name)) {
       const files = name === 'tr' ? from : filesOf(name, args), isWalk = !isPiped && isWalking(name, args), isFilter = !files.length && !isWalk
       own += put(to, others(files))
-      // only the shell knows the name of a file in `cat $(…)`, or of one that `xargs` takes in: an env file's where such are looked for
-      isMore = isWalk || (!isOwn(files) && files.some(f => !maybe.size || readings(f, vars).some(r => !r.includes('$'))))
+      // Only the shell knows the name of a file in `cat $(…)`, or of one that `xargs` takes in: an env file's where such are looked for. A
+      // word that is no file here, and that no file was taken away or changed for, is none: `sort -S 10M a.txt`.
+      const isThing = (r: string) => { const kind = isRoot || isSwitched || isSent ? undefined : kindOf(bare(r)); return kind === 'dir' ? /diff$/.test(name) : kind !== 'none' }
+      isMore = isWalk || (!isAlone && files.some(f => !written.has(f) && readings(f, vars).some(r => r.includes('$') ? !maybe.size : isThing(r))))
       // The lines of a file that is here are known, so another program may well be given them. `jq` prints no line of one.
       isMore &&= isWalk || isRoot || isSwitched || (isFed && !files.every(isFile)) || files.some(f => /[$*?[]/.test(f)) || !(/^[jy]q$/.test(name) || isWorkedOn(c))
       isNone = isFilter || (!isWalk && isElse(files))
@@ -438,7 +452,7 @@ export const printedBy = (command: string, known: Values = new Map(), isFile: (p
       own += put(away, isCopy ? args.filter(isEnv) : there)
       const isTar = TAR.test(name), isSaved = (isTar || name === 'unzip') && !isUnpacked(c), { files, inside } = inArchive(c)
       if (OPENS.test(name) && !isSaved && !isCopy && !there.length) own += put(away, files)
-      isMore = !isSaved && (isThere ? there.length > 0 : !isKeeping(name, args) && files.some(f => readings(f, vars).some(isOtherFile)))
+      isMore = !isSaved && (isThere ? !isAlone && there.length > 0 : !isKeeping(name, args) && files.some(f => readings(f, vars).some(isOtherFile)))
       // A script says itself what it prints. `tar` takes a folder out with all that is in it, and none with `czf` and `tf`.
       isNone = isThere ? !!script || (isElse(there) && !isWalking(prints, rest))
         : (FETCHES.test(name) && isElse(inside, isTar || name.startsWith('7z') ? p => isOtherFile(p) && isFile(p) : undefined)) || (isTar && /^-?[A-Za-z]*[ct]/.test(args.find(a => /^-?[A-Za-z]+$/.test(a)) ?? ''))

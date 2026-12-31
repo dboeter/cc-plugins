@@ -2305,6 +2305,8 @@ test('each program reads a line of an env file in its own way, and redact knows 
     ['K=pa\\$\\$w0rd', 'pa$$w0rd'], ["K=it\\'s'n o'", "it\\'s'n o'", "it'sn o"], ['K=#hunter2', '#hunter2'], ['K="a"#b', 'a', 'a#b'], ["K='a\\'b'", "a'b"], ["K='a\\'\"b\"", '\'a\\\'"b"', 'a\\b'],
     // node's dotenv has a comment start at any #
     ['K=ab#cd # e', 'ab#cd', 'ab'], ['K="a"b#c', '"a"b#c', '"a"b', 'a', 'ab#c'], ['K="a"b"#c"', 'a"b"#c', 'a"b', 'a', 'ab#c'],
+    // dotenv has any backslash before a quote keep it open, where another one closes it
+    ['K="a \\\\" #\\\\"Sup3r"', 'a \\', 'a \\" #\\"Sup3r'], ["K='a\\\\' # it\\\\'s'", 'a\\\\', "a\\' # it\\'s"], ['K="a\\\\" # "b"', 'a\\'],
     // a default, and a quote that was forgotten or cut off
     ['K=${K:-hunter2}', 'hunter2'], ['export K="${K:=a b}"', 'a b'], ['K="hunter2', 'hunter2'], ["K='hunter2 # x", 'hunter2 # x', 'hunter2'],
     // in a URL a `&` ends nothing, though a shell would say so
@@ -2830,7 +2832,7 @@ test('the lines of an env file that git or another machine prints are known what
     `ssh web 'grep --recursive -h TOKEN /srv/acme.conf'`, `ssh web grep -rh TOKEN /srv/acme.conf`, `ssh web cat /srv/app/out.log | ${G}`, `git show ${R}:out.txt | ${G}`, `ssh web cat /srv/app/1.x | ${G}`,
     // what a shell elsewhere says of its variables, or gives on by itself
     `docker exec app sh -c 'echo "NEW_TOKEN=$NEW_TOKEN"'`, `kubectl exec web -- sh -c 'printf "NEW_TOKEN=%s\\n" "$NEW_TOKEN"'`, `docker exec app sh -c 'tr "\\0" "\\n" < /proc/self/environ'`, `ssh web 'while read -r l; do echo "$l"; done < /srv/app/settings'`, `sudo bash -c '. /srv/app/settings; echo "NEW_TOKEN=$NEW_TOKEN"'`, `ssh web 'cp /srv/app/settings /dev/stdout'`, `ssh web 'cp /srv/app/.env /tmp/x.yml; cat /tmp/x.yml'`, `ssh web "cat /srv/app/run.sh" /srv/app/settings`, `ssh web 'cat /srv/app/run.sh; ' cat /srv/app/settings`, `docker run -e "A=x y" app cat run.sh settings`,
-    `sudo cp /srv/app/settings /dev/stdout`, `ssh web 'cat /srv/app/run.sh; env' | ${G}`,
+    `sudo cp /srv/app/settings /dev/stdout`, `echo pw | sudo -S cat /srv/app/settings`, `ssh web 'cat /srv/app/run.sh; env' | ${G}`,
     // an archive that is here, whatever reads it, and code that opens one or gets a file by itself
     `grep -a TOKEN b.tar`, `strings "b.tar" | ${G}`, `zgrep -h TOKEN logs/*`, `python3 decrypt.py settings.enc | ${G}`, `gitleaks detect -v | ${G}`,
     // a file that a patch puts there for a moment, and what it makes of one
@@ -2903,8 +2905,9 @@ test('so is one where a shell elsewhere reads the file by itself, or the command
     async word => { for (const f of ['/p/b.tar', '/p/x.old']) files.set(f, `${old}\0\0ustar\0# settings\nLOOP_PASSWORD=${word}\n\0\0`) })
 })
 test('so is one beside what prints no other file: a program that redact does not know, a lookup, a list of names, a word of the shell\'s, a heredoc', LONG, async ($, on) => {
-  const { run } = await monorepo($, on), [R, old, show] = GONE, E = '/srv/app/.env'
-  await wordsOf(run, [
+  const { files, kinds, run } = await monorepo($, on), [R, old, show] = GONE, E = '/srv/app/.env'
+  kinds.set('/tmp', 'dir')
+  const all = [
     ...['hostname', 'pwd; date', 'node --version', 'clear', 'sh print.sh', 'npm test', 'deploy run --version 2', 'ssh web env', 'umask 077; shopt -s extglob; readonly A=1; shift', 'case x in x) true;; *) false;; esac', 'echo "$((1+1)) files"', "cat > n.txt <<'EOF'\nsome text here\nEOF\n", "sed -i 's/a/b/' notes.sh", 'git diff --cached --name-only', 'git diff --staged --stat -- notes.sh', 'git show --name-status -M HEAD', 'git cat-file -t HEAD', 'git cat-file -s HEAD:notes.sh', 'tar -xzf b.tgz notes.sh', "echo 'cat notes.sh' | wc -c"].map(c => `${c}; ${show} | grep PASS`), `ssh web 'cd /srv/app && pwd && cat .env'`,
     // one that reads a file and prints none of its lines: it looks for one, counts them, names the file, or sends them nowhere
     ...['grep -q apps/old .gitignore', 'grep -rl LOOP scripts', 'grep -Lr LOOP notes.sh', 'grep -Eci loop notes.sh', 'grep --count LOOP notes.sh', 'grep -e LOOP -c -- notes.sh', 'rg -l TOKEN', "rg --files -g '*.ts'", 'rg -c TOKEN scripts', 'diff -q notes.sh x.sh', 'diff -rq scripts bin', 'jq empty package.json', 'cat README.md | wc -l', 'cat README.md | sort | uniq | wc -l', 'cat notes.sh | md5sum', 'cat notes.sh | grep -q x', 'cat README.md > /dev/null', 'cat README.md >/dev/null 2>&1', 'cat README.md &> /dev/null', 'cat notes.sh | sort 1>/dev/null', 'git grep -ql LOOP', `git show ${R}:package.json | jq empty`, 'grep -l PASS .env notes.sh'].map(c => `${c}; ${show} | grep PASS`), `cat notes.sh > /dev/null; ssh web cat ${E} < /dev/null`, `grep -q apps/old .gitignore && ${show}`,
@@ -2926,15 +2929,24 @@ test('so is one beside what prints no other file: a program that redact does not
     ...[`iconv -f utf8 ${E}`, `perl -pe "" ${E}`, `xargs -n1 < ${E}`].map(c => `ssh web '${c}' | grep PASS`),
     // where another command only gives a name, or lists some
     ...['docker exec $(docker ps -qf name=web)', 'docker exec "$(docker ps -qf name=web)"', 'docker exec `docker ps -qf name=web`', 'kubectl exec $(kubectl get pod -l app=web -o name | head -1) --', 'POD=$(kubectl get pod -o name); kubectl exec $POD --', 'export C="$(docker ps -q)"; docker exec "$C"', 'ssh "$(terraform output -raw ip)"', 'ssh deploy@$(cat host.txt)', 'ssh "deploy@$(cat host.txt)"', 'H=$(cat host.txt); ssh $H', 'docker ps; docker exec web', 'kubectl -n prod get pods && kubectl -n prod exec web --', 'ssh web ls -la /srv/app; ssh web', 'docker compose up -d && docker compose exec web', '[ -n "$(docker images -q web)" ] && docker run --rm web'].map(at => `${at} cat ${E} | grep PASS`), `for h in $(cat hosts.txt); do ssh $h cat ${E}; done`, `echo \${ ${show}; }`,
-  ])
+    // behind a filter with an option that takes a word, and beside a file that is not there
+    ...['bat -l env', 'bat --style plain --language env', 'sort -k1,1 -S 10M', 'sort -T /tmp', 'less -p PASS', 'less +G', 'rg --color never PASS', 'rg --sort path PASS', 'nl -w 3 -s x', 'tac -s x', 'strings -e s', "awk '{print}' OFS=x", "jq -R --arg k PASS 'select(contains($k))'", 'column -t -N KEY,VALUE', 'docker run -i --rm alpine sort -T /tmp', 'cut -d A -f 1- | fold -s -w 90'].map(f => `${show} | ${f}`),
+    ...['bat -l env', 'sort -T /tmp -S 10M', 'less -p PASS', 'od -A x -t x1z'].map(f => `${f} <(${show})`), `scp web:${E} /tmp/x; bat -l env /tmp/x`, `scp web:${E} /tmp/x; bat -l env /tmp/x; rm /tmp/x`, `d=$(mktemp -d); scp web:${E} "$d/x"; sort -S 10M "$d/x"; rm -rf "$d"`, `cat gone.sh 2>/dev/null || ${show}`, `cat gone.sh; ${show}`,
+    // also below a heredoc that goes to no other machine
+    ...[`x=$(ssh web cat ${E}); echo "$x" | strings -e s`, `ssh web cat ${E} > x.txt; sort -S 10M x.txt`].map(c => `cat > n.txt <<'EOF'\nsome text here\nEOF\n${c}`),
+  ]
+  // the files that these name are there
+  for (const [f] of all.join('\n').matchAll(/(?<![\w.\/~:-])(?:[\w-]+\/)*(?!gone)[\w-]+\.(?:sh|md|json|ya?ml|txt|sql|ts|conf|html)\b/g)) files.set(`/p/${f}`, '')
+  await wordsOf(run, all)
 })
 test('beside those, the lines of another file stay where the command, a search or the file itself says whose they are', LONG, async ($, on) => {
-  const { files, run } = await monorepo($, on, { '/p/bin/run': `DEPLOY_TOKEN=k3y${'V'.repeat(6)}1\n` }), G = 'grep TOKEN', [R, old, show] = GONE
+  const { files, kinds, run, moveTo } = await monorepo($, on, { '/p/bin/run': `DEPLOY_TOKEN=k3y${'V'.repeat(6)}1\n` }), G = 'grep TOKEN', [R, old, show] = GONE
   const S = `k3y${'V'.repeat(6)}1`, D = `DEPLOY_TOKEN=${S}`, W = 'LOOP_PASSWORD=marble' + 'orchardlantern'
   files.set('/p/scripts/x.sh', `${D}\n`); files.set('/p/notes.md', `${D}\n`)
   // files that are here by a name that git and `tar` could have a folder for
-  for (const p of ['README.md', 'app/run.sh']) files.set(`/p/${p}`, '')
-  files.set('/p/settings.conf', `${W}\n`)
+  for (const p of ['README.md', 'app/run.sh', 'notes.sh', 'notes.txt', 'notes', 'conf', 'x.sh', 'x', 'COPY']) files.set(`/p/${p}`, '')
+  files.set('/p/settings.conf', `${W}\n`); files.set('/p/docs/a.sh', '')
+  for (const p of ['docs', 'scripts']) kinds.set(`/p/${p}`, 'dir')
   for (const [command, print] of [
     ['git diff | head -3; grep -H TOKEN *.md', `notes.md:${D}`], ['git diff | head -3; grep TOKEN $(git ls-files)', `notes.md:${D}`], ['git diff | head -3; grep TOKEN < notes.md', D], ['git diff | head -3; xargs cat <<< notes.md', D], [`git log -p -- README.md 2>&1 | ${G}`, D], [`git diff ${R} README.md | ${G}`, D], [`git show ${R}:deploy.sh 2>&1 | ${G}`, D], ['git grep -h TOKEN', D], ['git grep -h TOKEN -- scripts', D], [`git log --oneline -3; sh print.sh`, D], ['git log --oneline -3; git -C ../app ls-files; sh print.sh', D], ['npm run build-docker', D], ['git status -s; sh print.sh', D], ['git -C ../app ls-files; sh print.sh', D], ['git add -A && git commit -m x && sh print.sh', D], ['ssh web cat /srv/app/run.sh', D], [`ssh web 'cd /srv/app && cat run.sh | ${G}'`, D], [`ssh web 'cd /srv/app && git fetch && cat run.sh'`, D], [`ssh web 'cd /srv && rg -n TOKEN'`, `run.sh:3:${D}`], ['tar tzf b.tgz; sh print.sh', D], ['curl -s https://x.example/run.sh', D], ['tar xOf b.old app/run.sh', D], ['unzip -p b.zip app/run.sh', D], ['git stash; sh print.sh', D], ['git stash show; sh print.sh', D], ['git stash list --date=iso; sh print.sh', D], ['git log --stat --since=1.week -3 --format=%h; sh print.sh', D], [`git grep -l TOKEN ${R}; sh print.sh`, D], ['git diff --stat; sh print.sh', D],
     [`git grep -n TOKEN ${R}`, `${R}:scripts/y.sh:3:${D}`], [`git grep TOKEN ${R}`, `${R}:README.md:    export ${D}`], [`git grep -n TOKEN ${R}`, `${R}:.github/ci.yml:12:      - run: ${D} make`], ['ssh web grep -rn TOKEN /srv', `/srv/app/bin/run:3:${D}`], ['ssh web grep -rn -A1 TOKEN /srv', `/srv/app/run.sh-4-${D}`], [`git log -p ${R} | head -3; grep -rH TOKEN bin`, `bin/run:${D}`], ['git diff | cat; cat scripts/*', D],
@@ -2946,12 +2958,17 @@ test('beside those, the lines of another file stay where the command, a search o
     ...['docker exec web grep -h LOOP /etc/x.conf', 'ssh web grep -h LOOP /etc/x.conf ";" grep -c x y.sh', "find . -name '*.sh' -exec grep -q LOOP {} \\; -exec cat {} \\;", "find . -name '*.sh' -exec grep -h LOOP {} \\; -exec grep -c x {} \\;", 'fd -e sh -x cat'].map(c => [`${c}; ${show} | head -1`, W] as const),
     // saved, and read by the same command; printed though it could be saved; and given on, but from elsewhere or by no name
     ...['cat notes.sh > x; cat x', 'cat notes.sh > x; head -3 < ./x', 'cat notes.sh > x; while read -r l; do echo "$l"; done < x', 'cat notes.sh | sort > "$OUT"; cat "$OUT"', 'cat notes.sh 2> x', 'curl -s -o - https://x.example/run.sh', 'curl -XPOST https://x.example/run.sh', 'wget -qO- https://x.example/run.sh', 'wget -q -O - https://x.example/run.sh', 'wget -q --output-document=- https://x.example/run.sh', 'sops -d secrets.yaml', `git show ${R}:notes.sh | node show.js`, `git checkout ${R} -- notes.sh; cat notes.sh | node show.js; git checkout -`, 'ssh web <<EOF\ncat run.sh | node show.js\nEOF\n:', 'sudo cat notes.sh | node show.js', 'cat docs/*.sh | node show.js', 'cat "$F" | node show.js', 'cat notes.sh | sort | tee x', 'cat notes.sh | gunzip'].map(c => [`${c}; ${show} | head -1`, W] as const), [`cat settings.conf | node show.js; ${show} | head -1`, W],
+    // a filter that says that it reads both, a file that is gone by now, or in a folder that only the shell knows, and two folders
+    ...[`${show} | cat - notes.sh`, `${show} | cat notes.sh /dev/stdin`, `${show} | paste -d x - notes.sh`, `${show}; ls | xargs cat`, `cat gone.sh; rm gone.sh; ${show} | head -1`, `cat old/gone.sh; rm -r ./old; ${show} | head -1`, `cat gone.sh; rm *.sh; ${show} | head -1`, `f=gone.sh; cat $f; rm $f; ${show} | head -1`, `sh -c 'cat gone.sh; rm gone.sh'; ${show} | head -1`, `cat gone.sh; git stash; ${show} | head -1`, `cat gone.sh; git clean -f; ${show} | head -1`, `cat gone.sh; find . -name 'gone*' -delete; ${show} | head -1`, `cat pw.txt | sudo -S cat /srv/app/notes; ${show} | head -1`, `ssh web 'cat gone.txt; head -1 /srv/app/.env'`, `cat gone.txt 2>/dev/null; ssh web 'cat gone.txt; head -1 /srv/app/.env'`, `ssh web <<'E'\ncat gone.txt; head -1 /srv/app/.env\nE`, `ssh web bash \\\n <<'E'\ncat gone.txt; head -1 /srv/app/.env\nE`, `cat <<'E' | ssh web\ncat gone.txt; head -1 /srv/app/.env\nE`, `cd "$DIR"; cat gone.sh; ${show} | head -1`, `diff -r docs scripts; ${show} | head -1`, `ssh web 'cat /srv/gone'; ${show} | head -1`, `echo pw | sudo -S cat /srv/app/notes; ${show} | head -1`, `yes | ssh web cat /srv/app/notes; ${show} | head -1`].map(c => [c, W] as const),
     // nothing of the file that is gone is printed
     [`${show} | grep -q PASS && npm test`, W], [`${show} > /dev/null 2>&1; npm test`, W],
     // a file is printed beside the one that is gone, or the command only gives it to what prints none
     ...[`tar -xOf b.tar ${old}`, `${show} | head -1`].flatMap(shows => [`cat notes.sh; ${shows}`, `${shows}; rg PASS`, `${shows}; cp notes.sh x.sh; cat x.sh`, `${shows}; find . -name '*.sh' -exec cat {} +`, `${shows}; cat notes.sh | tee COPY`, `echo "$(cat notes.sh)"; ${shows}`, `x=$(cat notes.sh); ${shows}; echo "$x"`, `export X="$(cat notes.sh)"; ${shows}; cat <<< "$X"`, `cat <<< "$(cat notes.sh)"; ${shows}`, `cat <(cat notes.sh); ${shows}`, `ssh web cat notes.sh; ${shows}`, `curl -s https://x.example/run.sh; ${shows}`, `${shows}; git archive ${R} apps | tar -xO`]).map(c => [c, W] as const), [`${show} | head -1; head -n 5 notes conf`, `==> notes <==\n${W}`],
      [`printf '%s\\n' ${R}:${old} ${R}:notes.sh | git cat-file --batch`, W], [`ssh web 'show-config ${old}'`, `a line of a text\nand one more\n${W}`], [`ssh web 'perl show.pl ${old}'`, W], [`ls cat ${old} | ssh web`, W], [`sudo test -f ${old} && cat notes.txt`, D], [`sudo tee /etc/x <<'EOF'\n# a\nEOF\ncat apps/web/.env`, W],
   ] as const) expect([command, await run({ tool: 'Bash', command }, print)]).toEqual([command, print])
+  // Git Bash on Windows has paths of its own for what is on a drive
+  moveTo('C:\\w')
+  expect(await run({ tool: 'Bash', command: `cat /c/w/notes.sh; ${show} | head -1` }, W)).toBe(W)
 })
 
 test('what a command saves of another file is no line of the env file that it prints, and what it saves of that one is', async ($, on) => {
@@ -2977,6 +2994,9 @@ test("the lines of an env file that an MCP server's tool prints are masked, on w
     { command: ['cat', '/app/.env'] }, { command: ['sh', '-c', 'cat /app/.env | sort'] }, { command: 'cat', args: ['/app/.env'] }, { cmd: 'cat /app/.env; true', container: 'web' }, { command: 'cat "/app/my shop/.env" | head' },
     // the field has another name, or none that says what it is
     { cli_command: 'cat /app/.env | head' }, { shellCommand: 'cat /app/.env | head' }, { cmdString: 'cat /app/.env | head', connection: 'web' }, { argv: ['cat', '/app/.env'] }, { input: 'cat /app/.env | head' }, { params: { run: 'cat .env; true' } }, { steps: [{ do: 'show me /app/.env' }] },
+    // the program, and what it is given in a field of any name, as words, a text or by names of its own
+    ...['args', 'arguments', 'argv', 'params', 'cmd_args', 'commandArgs', 'files', 'targets'].flatMap(key => [{ command: 'cat', [key]: ['/app/.env'] }, { command: ['cat'], [key]: ['/app/.env'] }]), { command: 'cat', args: '-n /app/.env' }, { command: 'head', args: ['-n', 20, '/app/.env'] }, { command: 'cat', options: { file: '/app/.env' } }, { command: 'cat', target: { path: '/app/.env', host: 'web' } },
+    { command: 'docker exec web', args: ['cat', '/app/.env'] }, { command: ['docker', 'exec', 'web'], args: ['cat', '/app/.env'] }, { command: 'exec', pod: 'web', container_args: ['cat', '/app/.env'] }, { command: 'grep', pattern: 'PORT|TOKEN|PASS', files: ['/app/.env'] }, { command: 'sort', input: '/app/.env -u' },
     { code: "print(open('.env').read())" }, { code: "print(open('/app/.env').read())" }, { code: "console.log(require('fs').readFileSync('.env', 'utf8'))", language: 'js' }, { script: "import os\nprint(open(os.path.join('/app', '.env')).read())" },
   ] as object[]).entries()) {
     const t = `k3y${'Q'.repeat(6)}${i}`, w = `staple${letters(nthWord++)}horse` + 'lantern'
@@ -2989,17 +3009,19 @@ test("the lines of an env file that an MCP server's tool prints are masked, on w
   expect(from).toContain('/app/.env: NEW_TOKEN')
   expect(from.filter(f => /^(?:cat|grep|sh|cd|pwd)\b/.test(f))).toEqual([])
   // one that names no env file, but a folder that is not here: a token counts, a word can be of any file
-  for (const [i, command] of ['grep -rh TOKEN /app', 'cat /app/config/*', 'grep -r TOKEN /app/config', 'cd /app && tail -n +1 *'].entries()) {
+  for (const [i, input] of ([...['grep -rh TOKEN /app', 'cat /app/config/*', 'grep -r TOKEN /app/config', 'cd /app && tail -n +1 *'].map(command => ({ command })), { command: 'grep', args: '-rh TOKEN /app' }, { command: 'grep', arguments: ['-rh', 'TOKEN', '/app'] }, { command: 'cat', params: ['/app/config/*'] }] as object[]).entries()) {
     const t = `k3y${'S'.repeat(6)}${i}`
-    expect([command, await call({ command }, `NEW_TOKEN=${t}\nLOOP_PASSWORD=marble`)]).toEqual([command, `NEW_TOKEN=${ph('NEW_TOKEN')}\nLOOP_PASSWORD=marble`])
+    expect([input, await call(input, `NEW_TOKEN=${t}\nLOOP_PASSWORD=marble`)]).toEqual([input, `NEW_TOKEN=${ph('NEW_TOKEN')}\nLOOP_PASSWORD=marble`])
   }
   // what Claude wrote in the call comes back as it is
   const body = `Set A_TOKEN=k3y${'T'.repeat(6)}5 in apps/web/.env`
   expect(await run({ tool: 'mcp__gh__create_issue', title: 'x', body }, JSON.stringify({ number: 3, body }))).toBe(JSON.stringify({ number: 3, body }))
   // one that looks for such a file, or leaves them out, reads none
   for (const [i, input] of [{ pattern: '.env' }, { q: 'TOKEN', filters: { exclude: ['.env'] } }].entries()) { const line = `A_TOKEN=k3y${'T'.repeat(6)}7${i}`; expect([input, await run({ tool: 'mcp__fs__search', path: 'scripts', ...input }, line)]).toEqual([input, line]) }
+  // nor does one that prints another file, or a list, and only mentions it
+  for (const [input, print] of [[{ command: 'cat notes.sh', description: 'compare with apps/web/.env' }, 'LOOP_PASSWORD=marbleorchardlantern'], [{ command: 'cat /srv/app/run.sh', description: 'compare with /app/.env' }, 'LOOP_PASSWORD=marbleorchardlantern'], [{ command: 'cat /srv/app/run.sh', description: 'see if /app/.env has it too' }, 'LOOP_PASSWORD=marbleorchardlantern'], [{ command: 'ls -la .env', description: 'is it there' }, `A_TOKEN=k3y${'T'.repeat(6)}8`]] as const) expect([input, await call(input, print)]).toEqual([input, print])
   // what it prints of other files here, or of none, stays
-  for (const [command, print] of [['cat notes.sh', 'LOOP_PASSWORD=marbleorchardlantern'], ['npm run build', `BUILD_TOKEN=k3y${'T'.repeat(6)}1`], ['cat /srv/x.txt', `A_TOKEN=k3y${'T'.repeat(6)}2`], ['ls /app/*', `A_TOKEN=k3y${'T'.repeat(6)}3`], ['grep -rh TOKEN scripts', `A_TOKEN=k3y${'T'.repeat(6)}4`], ['cat /app/.env; cat notes.sh', 'LOOP_PASSWORD=marbleorchardlantern'], ['ls -la .env', `A_TOKEN=k3y${'T'.repeat(6)}6`]]) expect([command, await call({ command: command! }, print!)]).toEqual([command, print])
+  for (const [command, print] of [['cat notes.sh', 'LOOP_PASSWORD=marbleorchardlantern'], ['npm run build', `BUILD_TOKEN=k3y${'T'.repeat(6)}1`], ['cat /srv/x.txt', `A_TOKEN=k3y${'T'.repeat(6)}2`], ['ls /app/*', `A_TOKEN=k3y${'T'.repeat(6)}3`], ['grep -rh TOKEN scripts', `A_TOKEN=k3y${'T'.repeat(6)}4`], ['cat /app/.env; cat notes.sh', 'LOOP_PASSWORD=marbleorchardlantern'], ['cat /app/.env; cat /srv/app/run.sh', 'LOOP_PASSWORD=marbleorchardlantern'], ['git show HEAD~1:apps/old/.env; cat /srv/app/run.sh', 'LOOP_PASSWORD=marbleorchardlantern'], ['ls -la .env', `A_TOKEN=k3y${'T'.repeat(6)}6`]]) expect([command, await call({ command: command! }, print!)]).toEqual([command, print])
 })
 
 test('a cd with options is followed, and a script written after a cd has the env files of the project the session started in', async ($, on) => {
@@ -3142,7 +3164,7 @@ test('a skill or a typed command that runs a shell command as it loads has what 
 })
 
 test('the lines a call prints of an env file are masked where the file itself is out of reach', LONG, async ($, on) => {
-  const { run } = await monorepo($, on, { '/p/.env': 'X=1' })
+  const { run } = await monorepo($, on, { '/p/.env': 'X=1', '/p/notes.sh': '' })
   let n = 0
   const v = () => `k3y${'Z'.repeat(6)}${++n}`, one = (s: string) => s.replace(/REDACT_\d+/g, 'REDACT_1'), T = ph('NEW_TOKEN')
   for (const [command, print] of [
@@ -3193,6 +3215,122 @@ test('the lines a call prints of an env file are masked where the file itself is
   expect(one(await run({ tool: 'Bash', command: 'git show HEAD~1:services/api/.env' }, `SIGNING_KEY="${pem}"`))).toBe(`SIGNING_KEY="${ph('SIGNING_KEY')}"`)
 })
 
+// Each key was kept with all the rest of its line, which is too much for the vault from some 60 keys on.
+test('hundreds of keys on one line of an env file that is gone are known each by itself, whatever parts them, and fill no vault', LONG, async ($, on) => {
+  const { run } = await monorepo($, on), was = 'echo "was: $(git show HEAD~1:apps/old/.env | jq -Rs .)"', all = <T,>(n: number, of: (i: number) => T) => Array.from({ length: n }, (_, i) => of(i)), test = { tool: 'Bash', command: 'npm test' }
+  const parted: [string, string, string?][] = [['\\n', ''], ['\\r\\n', '\\"'], ['\\\\n', '\\\\\\"'], [' ', ''], [',', '"'], ['","', ''], ["', '", '"'], ["\\n', '", '"'], ['<br>', '&quot;'], ['<br>', '"'], ['\\n', '"'], ['\\r\\n', "'"], ['&#10;', ''], ['\\n', '&quot;'], ['","', '&quot;'], ['|', "'"], ['~', ''], ['^@', ''], ['\0', ''], ['$', ''], [', ', '"'], [' | ', ''], ['; ', "'"]]
+  // three keys on each line, sixty, and then hundreds, the last of which are known too
+  for (const [lines, count] of [[parted, 3], [parted, 60], [parted.slice(0, 1), 240], [parted.slice(4, 5), 240]] as const) for (const key of count === 3 ? ['KEY'] : ['KEY', 'key']) {
+    // none is the start of another
+    const value = (i: number, n: number) => `k3y${letters(i + 26)}${key[0]}${'Z'.repeat(6)}${count}x${n}q`, values = lines.flatMap((_, i) => all(count, n => value(i, n))), left = (s: string) => values.filter(v => s.includes(v))
+    const said = await run({ tool: 'Bash', command: was }, lines.map(([sep, open, close = open], i) => `was: ${all(count, n => `${key}_${n}_${key}=${open}${value(i, n)}${close}`).join(sep)}`).join('\n'))
+    // each comes back alone too
+    expect([count, key, said.includes('too many values'), left(said), left(await run(test, values.map(v => `at ${v}.`).join('\n')))]).toEqual([count, key, false, [], []])
+  }
+  // one with blanks is known whole, and nothing of what stands behind it
+  for (const [i, [sep, open, close = open]] of parted.entries()) if (sep !== ' ') {
+    const x = `correct horse ${letters(i + 26)} staple`
+    await run({ tool: 'Bash', command: was }, `was: ${all(12, n => n === 5 ? `A${i}_PASSWORD=${open}${x}${close}` : `B_${n}=${open}${n}${close}`).join(sep)}`)
+    expect([sep, open, (await run(test, `at ${x}.`)).replace(/REDACT_\d+/, 'REDACT_1')]).toEqual([sep, open, `at ${ph(`A${i}_PASSWORD`)}.`])
+  }
+  // more than one thing can part them
+  for (const key of ['M', 'm']) {
+    const mixed = all(60, n => `k3y${key}${'O'.repeat(6)}${n}q`)
+    await run({ tool: 'Bash', command: was }, `was:${mixed.map((v, n) => `${[' ', ';', '~'][n % 3]}${key}_${n}=${v}`).join('')}`)
+    expect([key, (await run(test, mixed.map(v => `at ${v}.`).join('\n'))).match(/k3y/g)]).toEqual([key, null])
+  }
+  // so are those behind thousands of others
+  const late = ['1q', '2q', '3q'].map(end => `k3y${'M'.repeat(6)}${end}`), filler = `was: ${all(240, n => `F_${n}=1`).join(' ')}\n`.repeat(25)
+  await run({ tool: 'Bash', command: was }, `${filler}was: A_KEY="${late[0]}" B_KEY=${late[1]}, C_KEY='${late[2]}'`)
+  const said = await run(test, late.map(v => `at ${v}.`).join('\n'))
+  expect(late.filter(v => said.includes(v))).toEqual([])
+  // the last one, with a NUL and other text behind it
+  const x = `k3y${'N'.repeat(6)}1`
+  await run({ tool: 'Bash', command: was }, `was: A_KEY=${x}\0done`)
+  expect(await run(test, `at ${x}.`)).not.toContain(x)
+  // what stands between the values stays
+  const list = (of: (n: number) => string) => `was: [${all(12, n => `"L${n}_KEY=${of(n)}"`).join(', ')}`
+  expect((await run({ tool: 'Bash', command: was }, list(n => `k3y${'W'.repeat(6)}${n}q`))).replace(/REDACT_\d+/g, 'REDACT_1')).toBe(list(n => ph(`L${n}_KEY`)).slice(0, -1))
+})
+// Kept with each key before it, any of these made the rest of such a list a value of its own.
+test('a list of keys that has a password, a private key, connection strings or long values in it fills no vault either, and keeps them', LONG, async ($, on) => {
+  const { run } = await monorepo($, on), all = <T,>(n: number, of: (i: number) => T) => Array.from({ length: n }, (_, i) => of(i))
+  let n = 0
+  const v = () => `k3y${'P'.repeat(6)}${++n}q`, pem = (x: string) => ['-----BEGIN ' + 'PRIV' + 'ATE KEY-----', ...all(12, i => `MIIE${x}${'QIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj/A'}${i}`), '-----END ' + 'PRIV' + 'ATE KEY-----']
+  const kinds: [string, (x: string) => string[]][] = [
+    ['a password', x => [`password=${x}`]], ['a key in capitals', x => [`Z_KEY=${x}`]], ['a private key', x => [`signing=${pem(x).join('\\n')}`]], ['a private key with blanks', x => [`SIGNING=${pem(x).join(' ')}`]],
+    ['connection strings', x => all(8, i => `db${i}_dsn=host=db${i} port=5432 user=app password=${x}${i} dbname=app`)], ['more of them', x => all(8, i => `DB${i}_DSN=host=db${i} port=5432 user=app password=${x}${i} dbname=app`)],
+    ['values with a key', x => all(60, i => `label${i}=app=${x}${i}`)],
+  ]
+  for (const [kind, more] of kinds) for (const sep of [' ', '\\n', '~']) for (const key of ['KEY', 'key']) {
+    const x = v(), y = v(), said = await run({ tool: 'Bash', command: 'echo "was: $(git show HEAD~1:apps/old/.env | jq -Rs .)"' }, `was: ${[...all(60, i => `${key}_${i}=${y}${i}`), ...more(x), `last=${y}z`].join(sep)}`)
+    expect([kind, sep, key, said.includes('too many values'), said.includes(x), said.includes(y)]).toEqual([kind, sep, key, false, false, false])
+  }
+  // a password, JSON, a URL and a text in quotes that have such keys in them are whole, as each part of them is too short to be known
+  for (const [i, value] of ['aB3$dE=5fG7h', '{"a":["B=1","c=2","D=3","e=4","F=5"],"password":"hunter2x"}', '"abc B=1 def=2 $x=3"', 'Server=db;Uid=me;Pwd=Hunter2', 'ab$C=d#e%f'].entries()) for (const key of ['L', 'l']) {
+    const said = await run({ tool: 'Bash', command: 'echo $(git show HEAD~1:apps/old/.env)' }, all(30, n => n === 9 ? `${key}_PASSWORD=${value}` : `${key}_${n}=${n}`).join(' '))
+    expect([i, key, said.replace(/REDACT_\d+/g, 'REDACT_1').replace(/"/g, '')]).toEqual([i, key, all(30, n => n === 9 ? `${key}_PASSWORD=${ph('L_PASSWORD')}` : `${key}_${n}=${n}`).join(' ')])
+  }
+  // a connection string whose keys are parted as those of the list are, or by what parts a tenth of them
+  for (const [i, value] of [(p: string) => `host=db user=app password=${p} dbname=app`, (p: string) => `DRIVER={SQL Server};SERVER=db;DATABASE=app;UID=sa;PWD=${p}`, (p: string) => `Server=db;Initial Catalog=app;User ID=me;Password=${p};Connection Timeout=30;Application Name=web;Max Pool Size=9`].entries()) for (const key of ['L', 'l']) {
+    const p = `Hu${key}t${i}r`, said = await run({ tool: 'Bash', command: 'echo $(git show HEAD~1:apps/old/.env)' }, all(12, n => n === 9 ? `${key}_DSN=${value(p)}` : `${key}_${n}=${n}`).join(' '))
+    expect([i, key, said.includes(p)]).toEqual([i, key, false])
+  }
+  // the options of a program, behind a key in capitals
+  expect(await run({ tool: 'Bash', command: 'echo $(git show HEAD~1:apps/old/.env)' }, all(12, n => n === 9 ? 'JAVA_OPTS=-Da=1 -Db.c=2 -Dg.password=Hunt3r -Dh=4' : `L_${n}=${n}`).join(' '))).not.toContain('Hunt3r')
+  // few keys on a line, but with thousands of characters each
+  const long = (x: string, i: number) => `${x}${i}`.repeat(180), x = v(), said = await run({ tool: 'Bash', command: 'echo "was: $(git show HEAD~1:apps/old/.env | jq -Rs .)"' }, all(4, l => `was: ${all(8, i => `CERT_${l}_${i}=${long(x, l * 8 + i)}`).join('\\n')}`).join('\n'))
+  expect([said.includes('too many values'), said.includes(x)]).toEqual([false, false])
+})
+// A value ends where the next key starts, but one that has keys of its own is kept whole.
+test('a private key without quotes, JSON, a URL and options are whole on a line with more keys, also behind other text', LONG, async ($, on) => {
+  const { run } = await monorepo($, on), all = <T,>(n: number, of: (i: number) => T) => Array.from({ length: n }, (_, i) => of(i))
+  let n = 0
+  const v = () => `k3y${'Y'.repeat(6)}${++n}q`, pem = (x: string) => ['-----BEGIN ' + 'PRIV' + 'ATE KEY-----', ...all(12, i => `MIIE${x}${'QIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj/A'.repeat(2)}${i}`), '-----END ' + 'PRIV' + 'ATE KEY-----'].join('\\n')
+  for (const [command, sep, count] of [['echo $(git show HEAD~1:apps/old/.env)', ' ', 4], ['echo $(git show HEAD~1:apps/old/.env)', ' ', 30], ['echo "was: $(git show HEAD~1:apps/old/.env | paste -sd,)"', ',', 30], ['echo "was: $(git log -p | paste -sd,)"', ',', 4], ['echo "was: $(git log -p | paste -sd,)"', ',', 30]] as const) {
+    const x = v(), said = await run({ tool: 'Bash', command }, `${command.includes('was') ? 'was: ' : ''}${all(count, i => i === 2 ? `SIGNING_KEY=${pem(x)}` : `K_${i}=${i}`).join(sep)}`)
+    expect([command, count, said.includes(x), said.includes(`K_${count - 1}=${count - 1}`)]).toEqual([command, count, false, true])
+  }
+  const own = [(x: string) => `{"db":{"password":"${x}"},"args":["MODE=prod","REGION=eu"],"text":"${'a word '.repeat(30)}"}`, (x: string) => `{"cmd":"FOO=1 BAR=2 run","password":"${x}"}`, (x: string) => `-Xmx1g -DFOO=bar -DDB_PASSWORD=${x}`, (x: string) => `https://h.example/${'a/'.repeat(100)}?sv=1&ss=2&srt=3&sp=4&se=5&st=6&sig=${x}`, (x: string) => `-Da.b=1 -Dc.d=2 -De.f=3 -Dg.password=${x} ${'-Dh.i=1 '.repeat(20)}-Dj=9`]
+  for (const [i, value] of own.entries()) for (const before of ['PORT=3000\n', 'was: ']) {
+    const x = v(), printed = await run({ tool: 'Bash', command: before === 'was: ' ? 'echo "was: $(git show HEAD~1:apps/old/.env | grep SECRET)"' : 'git show HEAD~1:apps/old/.env' }, `${before}APP_SECRET=${value(x)}\nA=1`)
+    expect([i, before, printed.replace(/REDACT_\d+/g, 'REDACT_1')]).toEqual([i, before, `${before}APP_SECRET=${ph('APP_SECRET')}\nA=1`])
+  }
+  for (const before of ['PORT=3000\n', 'was: ']) for (const word of ['a', 'a \\"']) { const x = v(); expect([before, word, (await run({ tool: 'Bash', command: before === 'was: ' ? 'echo "was: $(git show HEAD~1:apps/old/.env | grep SECRET)"' : 'git show HEAD~1:apps/old/.env' }, `${before}APP_SECRET="${word} BAR=2 ${x}" B=1`)).replace(/REDACT_\d+[a-z]*/, 'REDACT_1')]).toEqual([before, word, `${before}APP_SECRET="${ph('APP_SECRET')}" B=1`]) }
+  for (const before of ['PORT=3000\n', 'was: ']) { const x = `Hu${before[0]}t3r`; expect([before, (await run({ tool: 'Bash', command: before === 'was: ' ? 'echo "was: $(git show HEAD~1:apps/old/.env | grep opts)"' : 'git show HEAD~1:apps/old/.env' }, `${before}java_opts=-Da=1 -Db=2 -Dc=3 -Dg.password=${x} -Dh=4`)).includes(x)]).toEqual([before, false]) }
+  // a long line with a few keys in capitals has each by itself
+  const few = (of: (i: number) => string) => all(4, i => `A${i}_KEY=${of(i)}`).join(' '), w = v()
+  expect((await run({ tool: 'Bash', command: 'echo $(git show HEAD~1:apps/old/.env)' }, few(i => `${w}${i}`.repeat(6)))).replace(/REDACT_\d+/g, 'REDACT_1')).toBe(few(i => ph(`A${i}_KEY`)))
+  // where nothing says whose line it is, one goes on behind a blank where that looks secret too, but not on each line of a log
+  const loose = (text: string) => run({ tool: 'Bash', command: 'echo "was: $(git show HEAD~1 | grep _)"' }, text)
+  for (const [i, line] of [(x: string) => `AUTH_HEADER=Bearer ${x}`, (x: string) => `A_DSN=host=db user=app password=${x} dbname=app`, (x: string) => `A_DSN=Server=db;Initial Catalog=app;User ID=me;Password=${x};`, (x: string) => `A_KEY=${pem(x)}`, (x: string) => `A_KEY="${x} and words"`].entries()) { const x = v(); expect([i, (await loose(`was: ${line(x)}`)).includes(x)]).toEqual([i, false]) }
+  // one that its line starts with goes on however many there are
+  const many = v()
+  expect(await loose(all(30, i => `+D${i}_DSN=host=db user=app password=${many}${i} dbname=app`).join('\n'))).not.toContain(many)
+  for (const q of ['', '"']) { const y = v(), z = v(), log = (of: (i: number) => string) => all(30, i => `at A_KEY=${q}${of(i)}${q} make id ${z}${i}`).join('\n'); expect((await loose(log(i => `${y}${i}`))).replace(/\$\{REDACT_\d+/g, '${REDACT_1')).toBe(log(() => ph('A_KEY'))) }
+})
+// They have a key in front and many more on each line, but are no env file's.
+test('the logs of a service that git or another machine prints stay as they are and fill no vault, but for a token in one', LONG, async ($, on) => {
+  const { run } = await monorepo($, on), hex = (n: number, i: number) => Array.from({ length: n }, (_, j) => ((i * 7919 + j * j * 31 + i * j) % 16).toString(16)).join('')
+  const formats: ((i: number) => string)[] = [
+    i => `time="2026-12-31T10:00:00Z" level=info msg="request done" method=GET path=/api/v1/orders/${i} status=200 request_id=${hex(16, i)} trace_id=${hex(32, i + 7)} user_agent="Mozilla/5.0 (X11; Linux x86_64)"`,
+    i => `level=info ts=2026-12-31T10:00:00Z msg=done request_id=${hex(16, i)}`, i => `level=info,ts=2026-12-31T10:00:00Z,msg=done,request_id=${hex(16, i)}`, i => `ts=1767175200 caller=main.go:${i} level=warn component=api err="context canceled" id=${hex(20, i)}`, i => `2026-12-31 10:00:00 INFO done status=200 id=${hex(20, i)}`, i => JSON.stringify({ level: 'info', id: hex(20, i), path: `/orders/${i}` }),
+  ]
+  for (const [i, line] of formats.entries()) for (const command of ['docker logs web', 'kubectl logs web --tail=400', "ssh web 'journalctl -u web -n 400 -o cat'"]) {
+    const text = Array.from({ length: 400 }, (_, n) => line(n)).join('\n')
+    expect([i, command, await run({ tool: 'Bash', command }, text) === text]).toEqual([i, command, true])
+  }
+  // a line or two can be a log's as well, or a connection string, which has a password of its own
+  for (const line of formats) for (const n of [1, 2]) { const text = Array.from({ length: n }, (_, i) => line(i)).join('\n'); expect([n, await run({ tool: 'Bash', command: 'docker logs web --tail 2' }, text)]).toEqual([n, text]) }
+  // so are those of a build, whose lines have a key somewhere and hashes in paths
+  const builds = Array.from({ length: 400 }, (_, i) => `build\tCompile\t2026-12-31T10:00:00.0000000Z /nix/store/${hex(32, i)}-gcc/bin/g++ -DVERSION=1.2.${i} -DNDEBUG -I/nix/store/${hex(32, i + 3)}-boost/include -O2 -Wall -Wextra -std=c++20 -fPIC -march=x86-64 -MMD -MF build/dep/module_${i}.d -o build/obj/module_${i}.o -c src/module_${i}.cpp`).join('\n')
+  expect(await run({ tool: 'Bash', command: 'gh run view 12 --log' }, builds) === builds).toBe(true)
+  for (const [i, line] of [(p: string) => `+SQL=Server=tcp:db.database.windows.net,1433;Initial Catalog=app;Persist Security Info=False;User ID=me;Password=${p};MultipleActiveResultSets=False;Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;`, (p: string) => `was: DSN=host=db user=app password=${p} dbname=app ${'opt=1 '.repeat(40)}`, (p: string) => `was: DSN=host=db user=app password=${p} dbname=app`, (p: string) => `was: DSN=Server=db;Database=app;User Id=sa;Password=${p};`, (p: string) => `was: DSN=DRIVER={SQL Server};SERVER=db;DATABASE=app;UID=sa;PWD=${p}`, (p: string) => `+DSN=DRIVER={ODBC Driver 17 for SQL Server};SERVER=db.internal.example.com,1433;DATABASE=application_production;UID=service_account;PWD=${p};Encrypt=yes;TrustServerCertificate=no;Connection Timeout=30;ApplicationIntent=ReadOnly`, (p: string) => `was: A_URL=https://h.example/c?sv=2020&ss=b&sig=aB3dE5fG7hJ9kL1mN3pQ5rS7tU9v${p}`, (p: string) => `+dsn=host=db user=app password=${p} dbname=app`, (p: string) => `+connection_string=Server=db;Database=app;User Id=sa;Password=${p};`, (p: string) => `+DSN=host=db user=app password=${p} dbname=app`].entries()) expect([i, (await run({ tool: 'Bash', command: 'git show HEAD~1 | grep -i -e dsn -e string' }, line(`hunter${i}x`))).includes(`hunter${i}x`)]).toEqual([i, false])
+  // an env file that says what a log looks like is one all the same
+  expect(await run({ tool: 'Bash', command: `python3 -c "print(open('apps/old/.env').read())"` }, 'LOG_FORMAT=time=%t level=%l msg=%m\nPORT=3000\nDB_PASSWORD=marbleorchardlantern')).not.toContain('marble')
+  const x = `k3y${'L'.repeat(6)}1`
+  expect((await run({ tool: 'Bash', command: 'docker logs web' }, `level=info msg="starting" env=prod API_TOKEN=${x} port=80`)).replace(/REDACT_\d+/, 'REDACT_1')).toBe(`level=info msg="starting" env=prod API_TOKEN=${ph('API_TOKEN')} port=80`)
+})
 // What git, an archive and a loop print of files that are gone: a name can stand far from its lines, or nowhere.
 test('the values of an env file that is gone are found in a commit, an archive or a loop, also behind a filter', LONG, async ($, on) => {
   const { files, run } = await monorepo($, on, { '/p/scripts/x.sh': 'set -e\n', '/p/README.md': '# Portal\n', '/p/app/deploy.sh': '' })
@@ -3344,6 +3482,8 @@ test('a value in the lines of a file that is gone is known by itself, whatever s
   }
   // one that is cut off, as git does behind an `@@`, is known as far as it was printed
   for (const [printed, v] of [[`+++ b/x/.env\n@@ -5,4 +5,4 @@ ${D}"${values[0]}`, values[0]], [`${A}\n${D}'${values[2]}`, values[2]]] as [string, string][]) expect([printed, [...new Set(known(printed, true))]]).toEqual([printed, [v]])
+  // so is one with a blank before it
+  for (const isSure of [true, false]) expect(known(`${A}\n${D} ${values[0]}\n${B}`, isSure)).toContain(values[0])
   // but not the first line of a private key, whose lines a rule finds together
   expect(known('SIGNING_KEY="-----BEGIN ' + 'PRIV' + 'ATE KEY-----\nabc', true)).toEqual([])
 })
@@ -3353,6 +3493,9 @@ test('the lines of a long output are read in no time', LONG, () => {
     printedValues(`x ${line.repeat(Math.floor(19_000 / line.length))}\n`.repeat(50), { whole: 'x/.env', isSure: true }, () => [])
     expect([line, Date.now() - t < 4000]).toEqual([line, true])
   }
+  // where there is too much to read each key, the one that a line starts with still is
+  const x = `k3y${'U'.repeat(6)}1`, filler = Array.from({ length: 240 }, (_, n) => `F_${n}=1`).join(' ')
+  expect(printedValues(`${`${filler}\n`.repeat(400)}API_KEY=${x} B_KEY=${x}2`, { whole: 'x/.env', isSure: true }, () => []).map(v => v.value).filter(v => v.includes(x))).toContain(x)
 })
 
 // Files that name an env file and are none, and a prompt that does. Every value in them has the look of a secret.

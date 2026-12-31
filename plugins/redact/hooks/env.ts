@@ -38,8 +38,9 @@ export const composeEnvFiles = (text: string) => {
 // - Without quotes, dotenv takes all of `A=1; B=2` up to a ` #`, or to any `#`, while a shell ends it at a `;` or a blank. With
 //   another key behind it both count, but where an `export` there says that a shell reads the line.
 // - In quotes it runs to its closing one: the first with a comment, the end or another key after it and no backslash before it,
-//   else, as dotenv reads `"a\"`, the first with one. Where text stands behind the first one, as in `"a"b`, node's own reader takes
-//   what is in those quotes, dotenv the whole text with them, and a shell the word that both make.
+//   else, as dotenv reads `"a\"`, the first with one. To dotenv one behind `\\` closes nothing either, where another does. Where text
+//   stands behind the first one, as in `"a"b`, node's own reader takes what is in those quotes, dotenv the whole text with them, and a
+//   shell the word that both make.
 // A value with a line break in its quotes is skipped, not half read: `isOpen` says whether a quote closes on a later line. One
 // that nothing closes was forgotten or cut off, and the value is the rest of the line. Read by hand, as one pattern for all of
 // this took a minute on a crafted line: 200 values at most, the end of each looked for at 300 quotes and not far past the first.
@@ -51,7 +52,7 @@ const END = /(?<!\s)\s*(?:;|&&|\|\||(?<=\s)(?=(?:export\s+)?[A-Za-z_][\w.-]*=))/
 const NEXT = /\s*(?:;|&&|\|\|)?/y
 // the next key of a line, behind whatever else a shell runs there
 const MORE = /(?<!\s)\s*(?:(?:;|&&|\|\|)\s*|(?<=\s))(?=(?:export\s+)?[A-Za-z_][\w.-]*=)/g
-const COMMENT = /\s*#/y
+const COMMENT = /\s*#/y, LAST = /\s*(?:#|$)/y
 // Dotenv's third quote. A shell runs what stands in it, so one with a blank, or with no digit, is a command.
 const TICKED = /`(?=[^`\s\d]*\d)[^`\s]*`/y
 // what a variable is where it has no value yet: `${DB_PASSWORD:-hunter2}`
@@ -114,6 +115,9 @@ const lineValues = (l: string, isOpen: (quote: string) => boolean, most = 200) =
       break
     }
     if (end) quoted(end)
+    let far = end
+    while (far > 0 && l[far - 1] === '\\' && left-- > 0) far = l.indexOf(q, far + 1)
+    if (far > end && at(LAST, far + 1)) quoted(far)
     if (!end || closing !== end) {
       whole(l.slice(from, note).trimEnd())
       if (closing) quoted(closing)

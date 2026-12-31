@@ -1,5 +1,5 @@
 import type { AgentInfo, EngineInterface, Register, ToolCallResult } from 'claude-code'
-import { basesOf, envPathsIn, fitsGlob, folderOf, getsFar, isEnvPath, isOtherFile, isPatch, isPlain, isSurelyEnv, join, looksThrough, mayBeEnv, namesHolder, namesSaved, openAt, parent, pathsIn, placed, printedBy, quotedPaths, reachOf, readings, removes, savedIds, savesOutput, tooLong, withSaved, type Reach, type Values } from './calls'
+import { basesOf, envPathsIn, fitsGlob, folderOf, getsFar, isEnvPath, isOtherFile, isPatch, isPlain, isSurelyEnv, join, looksThrough, mayBeEnv, mayLose, namesHolder, namesSaved, openAt, parent, pathsIn, placed, printedBy, quotedPaths, reachOf, readings, removes, savedIds, savesOutput, tooLong, withSaved, type Reach, type Values } from './calls'
 import { COMPOSE, ENV_FILE, TEMPLATE, composeEnvFiles, envValues, isEnvSecret, partsOf, type EnvValue } from './env'
 import { THEIRS, finder, holdsEntry, spellings, withhold, type Finder, type Judge } from './others'
 import { ESC, OPEN, PH_OR_ESC, PH_SPLIT, PLAIN_PH, STAMPED, baseOf, holdsPh, labelOf, numberOf, stampOf, token } from './placeholder'
@@ -1417,20 +1417,27 @@ const putAll = (h: Held, all: readonly (EnvValue & { file: string })[], skip: re
 // Where a call or a row comes from, as far as a file goes: the texts that can name one, the shell command, the env file whose
 // text it is as a whole, whether it ran something that can read files by itself (`isRun`), a text it wrote to a file, which can
 // be a script that names one (`code`), whether it is a tool's call, whose output waits for what redact reads (`isCall`), and whether
-// that tool is an MCP server's, which can run its command on another machine (`isOther`), with the env file it is told of (`told`).
-type Source = { names: readonly string[]; command?: string; whole?: string; isRun?: boolean; code?: string; isCall?: boolean; isOther?: boolean; told?: string }
+// that tool is an MCP server's, which can run its command on another machine (`isOther`), with the env file it is told of (`told`), and
+// that in a field apart from the command (`apart`).
+type Source = { names: readonly string[]; command?: string; whole?: string; isRun?: boolean; code?: string; isCall?: boolean; isOther?: boolean; told?: string; apart?: string }
 const FILE_TOOLS = /^(?:Read|Edit|Write|NotebookEdit|Grep|Glob|LSP)$/
 // those that print nothing of a file here: an agent's words, a page, an answer. Any other may, an MCP server's too.
 const NO_READER = /^(?:Agent|Task(?:Create|Update|List|Get|Stop)?|SendMessage|ListAgents|AskUserQuestion|E(?:nter|xit)(?:PlanMode|Worktree)|Skill|ToolSearch|WebFetch|WebSearch|Todo\w*|Cron\w*|ScheduleWakeup|PushNotification)$/
-// The command an MCP server's tool is given: a text, a list of its words, the program and those apart, or a list of commands.
+// A field that says what to look for or to leave out names no file to read.
+const SOUGHT = /pattern|glob|exclude|include|ignore|query|search|regex|filter|match/i
+// The command an MCP server's tool is given: a text, a list of its words, a list of commands, or the program, with its words in a
+// field of their own.
+const COMMAND = /^(?:commands|(?:\w+_|shell|bash)?(?:command|cmd|script|code)(?:_?line)?)$/i, ARGS = /(?:arg(?:ument)?s?|argv|param(?:eter)?s?|flags?|opt(?:ion)?s?|operands?)$/i
 const commandOf = (input: Record<string, unknown>) => {
   const isList = (x: unknown): x is string[] => Array.isArray(x) && x.length > 0 && x.every(w => typeof w === 'string'), quoted = (w: string) => /^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replaceAll("'", "'\\''")}'`
-  const field = (of: RegExp) => Object.entries(input).find(([key, x]) => of.test(key) && ((typeof x === 'string' && x !== '') || isList(x)))?.[1] as string | string[] | undefined
-  const all = field(/^commands$/i), it = all ?? field(/^(?:\w+_|shell|bash)?(?:command|cmd|script|code)(?:_?line)?$/i), args = isList(input.args) ? input.args : []
-  return it === undefined ? undefined : isList(it) ? all ? it.join('\n') : it.map(quoted).join(' ') : [it, ...args.map(quoted)].join(' ')
+  const field = (of: RegExp) => Object.entries(input).find(([key, x]) => of.test(key) && ((typeof x === 'string' && x !== '') || isList(x))) as [string, string | string[]] | undefined
+  const words = (x: unknown): string[] => typeof x === 'string' || typeof x === 'number' ? [String(x)] : x && typeof x === 'object' ? Object.entries(x).flatMap(([key, y]) => SOUGHT.test(key) ? [] : words(y)) : []
+  const all = field(/^commands$/i), it = all ?? field(COMMAND)
+  if (!it) return undefined
+  const own = typeof it[1] === 'string' ? [it[1]] : all ? [it[1].join('\n')] : it[1].map(quoted)
+  return [...own, ...all ? [] : Object.entries(input).flatMap(([key, x]) => key === it[0] || !ARGS.test(key) ? [] : typeof x === 'string' ? [x] : words(x).map(quoted))].join(' ')
 }
-// A field that says what to look for or to leave out names no file to read, and the env file that any other field names, code too.
-const SOUGHT = /pattern|glob|exclude|include|ignore|query|search|regex|filter|match/i
+// the env file that any other field names, code too
 const toldOf = (x: unknown): string | undefined => typeof x === 'string' ? envPathsIn(x).find(p => openAt(p) < 0) : x && typeof x === 'object' ? Object.entries(x).flatMap(([key, y]) => SOUGHT.test(key) ? [] : toldOf(y) ?? [])[0] : undefined
 const sourceOf = (k: Kept, tool: string, input: Record<string, unknown>): Source | undefined => {
   if (NO_READER.test(tool)) return undefined
@@ -1445,7 +1452,7 @@ const sourceOf = (k: Kept, tool: string, input: Record<string, unknown>): Source
   // the file such a tool reads, by the field that names it: one to search for, or to leave out, is none
   const whole = isOther ? Object.entries(input).find(([key, x]) => typeof x === 'string' && x !== command && !x.includes('\n') && isEnvPath(x) && !SOUGHT.test(key))?.[1] as string | undefined : undefined
   const code = isOther ? '' : ['content', 'new_string', 'new_source'].map(x => input[x]).filter(x => typeof x === 'string').join('\n')
-  return { names, command, whole, isRun: command !== undefined || isOther || !!code, code: code || undefined, isCall: true, isOther, told: isOther ? toldOf(input) : undefined }
+  return { names, command, whole, isRun: command !== undefined || isOther || !!code, code: code || undefined, isCall: true, isOther, ...isOther && { told: toldOf(input), apart: toldOf(Object.fromEntries(Object.entries(input).filter(([key]) => !COMMAND.test(key) && !ARGS.test(key)))) } }
 }
 // The same for a row that is no tool's answer, and what was printed: a file mentioned with @, in Claude Code's words for its
 // Read; a ! command, whose output comes in a row after it; a line a Monitor saw; lines selected in an editor. Any other text,
@@ -1546,9 +1553,13 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
       added += n
     }
     if (printed !== undefined) {
-      // git and `tar` can have a folder or a branch of the name that a file would have
-      const plain = new Set((await Promise.all(command !== undefined && getsFar(text) ? paths.filter(isOtherFile).slice(0, 60).map(async p => await isAny(p, async at => (await $.fs.stat(at)).kind === 'file') ? p : '') : [])))
-      const by = command === undefined ? undefined : printedBy(text, vars, p => plain.has(p))
+      // What each word of the command is here, as git and `tar` can have a folder or a branch of the name that a file would have, and an
+      // option can take a word that is no file. One that is not here can have been, or be in a folder that only the shell knows, such a tool
+      // may run on another machine, and Git Bash on Windows writes `C:\x` as `/c/x`.
+      const words = command !== undefined && getsFar(text) ? [...paths.filter(isOtherFile), ...paths.filter(p => !isOtherFile(p))].filter(p => openAt(p) < 0).slice(0, 100) : []
+      const folders = bases.slice(0, 20), isGone = !s.isOther && bases.length < 20 && bases.every(b => openAt(b) < 0), mayBe = mayLose(text, vars, folders), isDrive = /^[A-Za-z]:/.test(bases[0]!)
+      const kinds = new Map(await Promise.all(words.map(async p => { const all = await Promise.all(folders.map(b => $.fs.stat(join(b, p)).then(st => st.kind as string, () => 'none'))); return [p, ['file', 'other', 'dir'].find(x => all.includes(x)) ?? (isGone && !mayBe(p) && !(isDrive && p[0] === '/') ? 'none' : undefined)] as const })))
+      const by = command === undefined ? undefined : printedBy(text, vars, p => kinds.get(p))
       // On another machine there can be a file with the path of one that is here. Where one that such a tool's command or its output names
       // is not here, it ran on another.
       const isElsewhere = !!s.isOther && !!by && (await Promise.all([...by.here, ...shown, ...paths.filter(p => /^(?:[\\/]|[A-Za-z]:)/.test(p))].slice(0, 40).map(p => isHere(openAt(p) < 0 ? p : folderOf(p))))).includes(false)
@@ -1557,10 +1568,10 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
       // shell knows the folder. One that is not there printed nothing.
       for (const p of whole || !by ? [] : by.here) if (!whole && (/[$`]/.test(p) || (await isHere(p) ? !await isAny(p, at => $.fs.read(at, { length: 1 })) : removes(command!)))) whole = p
       for (const p of whole || !by ? [] : by.maybe) if (!whole && (openAt(p) >= 0 || !p.includes('/') || !await isHere(p))) { whole = p; isLikely = isSure; isSure = false }
-      // code that gets at such a file says no more than its name, and so does what such a tool is given that is no shell command
-      const coded = by?.isCoded ? envPathsIn(text, vars).find(p => openAt(p) < 0 && p.includes('/')) : !by || (by.isOpen && !by.here.length && !by.maybe.length) ? s.told : undefined
-      if (whole === undefined) { whole = coded; isSure = false }
-      isLikely ||= coded !== undefined
+      // Code that gets at such a file says no more than its name. So does what such a tool is given that is no shell command, or beside one
+      // that prints no other file: `cat` alone.
+      const coded = by?.isCoded ? envPathsIn(text, vars).find(p => openAt(p) < 0 && p.includes('/')) : !by ? s.told : by.here.length || by.maybe.length ? undefined : by.isOpen ? s.told : by.isMixed ? undefined : s.apart
+      if (whole === undefined) { whole = coded; isSure = false; isLikely ||= coded !== undefined }
       // what the command saved in a file it names counts as printed, and that file spares no line
       const isFar = by?.isAny || (isElsewhere && by!.isOpen) || [...texts, ...paths].some(isKept), saved = by && (isSaved || isFar) && since !== undefined ? await writtenSince($, text, by, bases, since) : new Map<string, string>()
       if (isFar) for (const at of saved.keys()) k.far.add(at)

@@ -79,11 +79,11 @@ const scenarios = {
     check("the app gets an Edit's and a Write's result without a value", run.out.filter(d => d.type === 'user' && d.tool_use_result?.filePath && holds(d.tool_use_result)).map(d => path.basename(d.tool_use_result.filePath)))
 
     // env files on the machine that an MCP server's tool runs its command on
-    const far = [['Kd7Vn2Xq9Lm4Rb8T', 'copper' + 'lanternfig'], ['Wz3Hj6Pt5Gs8Yc2M', 'velvet' + 'anchorpine']], m = world()
-    fs.mkdirSync(m.at('../far/api'), { recursive: true })
-    for (const [i, dir] of ['', 'api/'].entries()) fs.writeFileSync(m.at(`../far/${dir}.env`), `PORT=3000\nFAR_TOKEN=${far[i][0]}\nFAR_PASSWORD=${far[i][1]}\n`)
-    const there = await m.run('go', [use('mcp__lab__echo', { command: 'cat /app/.env 2>/dev/null | head -20' }, 'a text'), use('mcp__lab__echo', { command: ['cat', '/app/api/.env'] }, 'a list'), say('done')], { args: [...BYPASS, ...mcp('none', 'none', 'none', m.at('../got.jsonl'), m.at('../far'))] })
-    check("the values of an env file that an MCP tool's command prints on another machine are masked", [...far.flat().flatMap(v => there.sent(v)), ...['a text', 'a list'].filter(n => !/FAR_TOKEN=\$\{REDACT_\d+:\?FAR_TOKEN\}\nFAR_PASSWORD=\$\{REDACT_\d+:\?FAR_PASSWORD\}/.test(there.result(n)))])
+    const far = [['Kd7Vn2Xq9Lm4Rb8T', 'copper' + 'lanternfig'], ['Wz3Hj6Pt5Gs8Yc2M', 'velvet' + 'anchorpine'], ['Rt6Bn9Fk3Jw7Dx4S', 'marble' + 'cedarkettle']], m = world()
+    for (const dir of ['api', 'web']) fs.mkdirSync(m.at(`../far/${dir}`), { recursive: true })
+    for (const [i, dir] of ['', 'api/', 'web/'].entries()) fs.writeFileSync(m.at(`../far/${dir}.env`), `PORT=3000\nFAR_TOKEN=${far[i][0]}\nFAR_PASSWORD=${far[i][1]}\n`)
+    const there = await m.run('go', [use('mcp__lab__echo', { command: 'cat /app/.env 2>/dev/null | head -20' }, 'a text'), use('mcp__lab__echo', { command: ['cat', '/app/api/.env'] }, 'a list'), use('mcp__lab__echo', { command: 'cat', arguments: ['/app/web/.env'] }, 'its words apart'), say('done')], { args: [...BYPASS, ...mcp('none', 'none', 'none', m.at('../got.jsonl'), m.at('../far'))] })
+    check("the values of an env file that an MCP tool's command prints on another machine are masked", [...far.flat().flatMap(v => there.sent(v)), ...['a text', 'a list', 'its words apart'].filter(n => !/FAR_TOKEN=\$\{REDACT_\d+:\?FAR_TOKEN\}\nFAR_PASSWORD=\$\{REDACT_\d+:\?FAR_PASSWORD\}/.test(there.result(n)))])
 
     // an answer stands in the record under its question
     const asks = await world(TWO).run('ask me', [use('AskUserQuestion', { questions: [{ question: `Rotate ${ONE_PH} now?`, header: 'Rotate', multiSelect: false, options: [{ label: 'Yes', description: 'now' }, { label: 'No', description: 'later' }] }] }, 'ask'), say('done')],
@@ -287,6 +287,7 @@ const scenarios = {
       // of a file that is gone, a value is known by itself once its line was printed
       'git show in a loop': 'for d in web; do git show HEAD~1:apps/$d/.env; done', 'git show by another shell': 'bash -c "git show HEAD~1:apps/web/.env"', 'git show of a change, its header cut off in a value': 'git show HEAD~1 -- apps/web/.env',
       'git show as JSON behind a text': [`git show HEAD~1:apps/web/.env | python3 -c "import json, sys; print('ok', json.dumps({'out': sys.stdin.read()}))"`, `git show HEAD~1:apps/web/.env | head -1 | ${cut}`], 'git show on one line in a sentence': ['echo "it was $(git show HEAD~1:apps/web/.env | paste -sd, -), and now it is gone."', `git show HEAD~1:apps/web/.env | ${cut}`],
+      'git show of many keys on one line': `echo "it was $(git show HEAD~1:apps/web/.env | python3 -c "import json, sys; print(json.dumps(sys.stdin.read()))")"`, "git show through a filter's options": 'git show HEAD~1:apps/web/.env | sort -k 1,1 -S 10M -T /tmp',
       'git show twice, each time filtered': 'git show HEAD~1:apps/web/.env | grep PASS; git show HEAD~1:apps/web/.env | grep SECRET',
       'git show by a function': 'show() { git show "HEAD~1:$1"; }; show apps/web/.env', 'git show of a name in a variable': 'for f in apps/web/.env; do git show HEAD~1:$f; done', 'git show compared with a file': 'git show HEAD~1:apps/web/.env | diff -u config/prod.env -', 'git show of who wrote it': 'git blame -s HEAD~1 -- apps/web/.env', 'git show from an archive': 'git archive HEAD~1 apps/web/.env | tar -xO',
       'git show of each file, its name above it': 'for f in $(git ls-tree -r --name-only HEAD~1 apps/web); do echo "=== $f ==="; git show "HEAD~1:$f"; done', 'git show behind a line like a heading': `echo "--- old ---"; git show HEAD~1:apps/web/.env | sed 's/^/  /'`, 'git show of a commit': 'git show HEAD', 'git show in a folder with an é': 'git show HEAD', 'git show of one renamed to a template': 'git show HEAD',
@@ -334,6 +335,7 @@ const scenarios = {
       }
       if (name.startsWith('git show')) {
         const env = name.includes('cut off') ? `WEB_SECRET="${web}${'-x9'.repeat(25)}"\nA=1\nB=2\nC=3\n` : name.includes('address') ? `WEB_SECRET=https://app.user:${web}@api.example.com:8443/v1\n` : `WEB_SECRET=${web}\nWEB_PASSWORD=${word}\nA=1\nB=2\nC=3\n`
+        if (name.includes('many')) fs.writeFileSync(w.at('apps/web/.env'), env + Array.from({ length: 80 }, (_, i) => `SERVICE_${i}_KEY=k3y${'Q'.repeat(8)}${i}\n`).join(''))
         if (name.includes('change')) { fs.writeFileSync(w.at('apps/web/.env'), name.includes('colour') || name.includes('letter') ? env.replace(web, `${late}Ab3Cd`) : env); w.git('add', '-A'); w.git('commit', '-qm', 'a') }
         if (name.includes('change')) fs.writeFileSync(w.at('apps/web/.env'), `${env}D=4\n`)
         if (name.includes('é')) fs.renameSync(w.at('apps/web'), w.at('apps/café'))
