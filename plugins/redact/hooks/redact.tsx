@@ -1416,25 +1416,36 @@ const put = (h: Held, { key, value, isLiteral }: EnvValue, file: string, skip: r
 const putAll = (h: Held, all: readonly (EnvValue & { file: string })[], skip: readonly string[]) => new Map(all.filter(x => put(h, x, x.file, skip)).map(x => [`${x.file} ${x.key}`, x.file]))
 // Where a call or a row comes from, as far as a file goes: the texts that can name one, the shell command, the env file whose
 // text it is as a whole, whether it ran something that can read files by itself (`isRun`), a text it wrote to a file, which can
-// be a script that names one (`code`), and whether it is a tool's call, whose output waits for what redact reads (`isCall`).
-type Source = { names: readonly string[]; command?: string; whole?: string; isRun?: boolean; code?: string; isCall?: boolean }
+// be a script that names one (`code`), whether it is a tool's call, whose output waits for what redact reads (`isCall`), and whether
+// that tool is an MCP server's, which can run its command on another machine (`isOther`), with the env file it is told of (`told`).
+type Source = { names: readonly string[]; command?: string; whole?: string; isRun?: boolean; code?: string; isCall?: boolean; isOther?: boolean; told?: string }
 const FILE_TOOLS = /^(?:Read|Edit|Write|NotebookEdit|Grep|Glob|LSP)$/
 // those that print nothing of a file here: an agent's words, a page, an answer. Any other may, an MCP server's too.
 const NO_READER = /^(?:Agent|Task(?:Create|Update|List|Get|Stop)?|SendMessage|ListAgents|AskUserQuestion|E(?:nter|xit)(?:PlanMode|Worktree)|Skill|ToolSearch|WebFetch|WebSearch|Todo\w*|Cron\w*|ScheduleWakeup|PushNotification)$/
+// The command an MCP server's tool is given: a text, a list of its words, the program and those apart, or a list of commands.
+const commandOf = (input: Record<string, unknown>) => {
+  const isList = (x: unknown): x is string[] => Array.isArray(x) && x.length > 0 && x.every(w => typeof w === 'string'), quoted = (w: string) => /^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replaceAll("'", "'\\''")}'`
+  const field = (of: RegExp) => Object.entries(input).find(([key, x]) => of.test(key) && ((typeof x === 'string' && x !== '') || isList(x)))?.[1] as string | string[] | undefined
+  const all = field(/^commands$/i), it = all ?? field(/^(?:\w+_|shell|bash)?(?:command|cmd|script|code)(?:_?line)?$/i), args = isList(input.args) ? input.args : []
+  return it === undefined ? undefined : isList(it) ? all ? it.join('\n') : it.map(quoted).join(' ') : [it, ...args.map(quoted)].join(' ')
+}
+// A field that says what to look for or to leave out names no file to read, and the env file that any other field names, code too.
+const SOUGHT = /pattern|glob|exclude|include|ignore|query|search|regex|filter|match/i
+const toldOf = (x: unknown): string | undefined => typeof x === 'string' ? envPathsIn(x).find(p => openAt(p) < 0) : x && typeof x === 'object' ? Object.entries(x).flatMap(([key, y]) => SOUGHT.test(key) ? [] : toldOf(y) ?? [])[0] : undefined
 const sourceOf = (k: Kept, tool: string, input: Record<string, unknown>): Source | undefined => {
   if (NO_READER.test(tool)) return undefined
   // an MCP server's tool can run a command too
-  const isOther = !FILE_TOOLS.test(tool) && !SHELLS.includes(tool), command = SHELLS.includes(tool) ? String(input.command ?? '') : isOther ? ['command', 'cmd', 'script', 'code'].map(x => input[x]).find(x => typeof x === 'string') as string | undefined : undefined
+  const isOther = !FILE_TOOLS.test(tool) && !SHELLS.includes(tool), command = SHELLS.includes(tool) ? String(input.command ?? '') : isOther ? commandOf(input) : undefined
   const paths = ['file_path', 'notebook_path', 'path'].map(x => input[x]).filter(x => typeof x === 'string')
-  const names = isOther ? textsIn(input).filter(s => s.length < 2000 || s === command) : command !== undefined ? [command] : paths.length ? paths : ['.']
+  const names = isOther ? [...new Set([...textsIn(input).filter(s => s.length < 2000), ...command === undefined ? [] : [command]])] : command !== undefined ? [command] : paths.length ? paths : ['.']
   // The output of a command that ran before, read from the file Claude Code keeps it in or by the command's id. Where a call names
   // the folder of those alone, it can be that of the last one which got to what redact can't read.
   const ran = (id: string) => k.tasks.get(id), before = [...names.flatMap(savedIds), ...isOther ? names : []].map(ran).find(Boolean) ?? (names.some(namesSaved) ? [...k.tasks.values()].findLast(getsFar) : undefined)
-  if (before !== undefined) { const full = withSaved(command ?? '', ran); return { names: [...names, before], command: !command ? before : full !== command ? full : `${command}\n${before}`, isRun: true, isCall: true } }
+  if (before !== undefined) { const full = withSaved(command ?? '', ran); return { names: [...names, before], command: !command ? before : full !== command ? full : `${command}\n${before}`, isRun: true, isCall: true, isOther } }
   // the file such a tool reads, by the field that names it: one to search for, or to leave out, is none
-  const whole = isOther ? Object.entries(input).find(([key, x]) => typeof x === 'string' && !x.includes('\n') && isEnvPath(x) && !/pattern|glob|exclude|include|ignore|query|search|regex|filter|match/i.test(key))?.[1] as string | undefined : undefined
+  const whole = isOther ? Object.entries(input).find(([key, x]) => typeof x === 'string' && x !== command && !x.includes('\n') && isEnvPath(x) && !SOUGHT.test(key))?.[1] as string | undefined : undefined
   const code = isOther ? '' : ['content', 'new_string', 'new_source'].map(x => input[x]).filter(x => typeof x === 'string').join('\n')
-  return { names, command, whole, isRun: command !== undefined || isOther || !!code, code: code || undefined, isCall: true }
+  return { names, command, whole, isRun: command !== undefined || isOther || !!code, code: code || undefined, isCall: true, isOther, told: isOther ? toldOf(input) : undefined }
 }
 // The same for a row that is no tool's answer, and what was printed: a file mentioned with @, in Claude Code's words for its
 // Read; a ! command, whose output comes in a row after it; a line a Monitor saw; lines selected in an editor. Any other text,
@@ -1538,28 +1549,35 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
       // git and `tar` can have a folder or a branch of the name that a file would have
       const plain = new Set((await Promise.all(command !== undefined && getsFar(text) ? paths.filter(isOtherFile).slice(0, 60).map(async p => await isAny(p, async at => (await $.fs.stat(at)).kind === 'file') ? p : '') : [])))
       const by = command === undefined ? undefined : printedBy(text, vars, p => plain.has(p))
-      let whole = s.whole ?? by?.away[0], isSure = !by?.isMixed, isLikely = false
+      // On another machine there can be a file with the path of one that is here. Where one that such a tool's command or its output names
+      // is not here, it ran on another.
+      const isElsewhere = !!s.isOther && !!by && (await Promise.all([...by.here, ...shown, ...paths.filter(p => /^(?:[\\/]|[A-Za-z]:)/.test(p))].slice(0, 40).map(p => isHere(openAt(p) < 0 ? p : folderOf(p))))).includes(false)
+      let whole = s.whole ?? by?.away[0] ?? (s.isOther ? by?.here[0] : undefined), isSure = !by?.isMixed, isLikely = false
       // One of this machine: where it is there and does not read, where the command may have taken it away, or where only the
       // shell knows the folder. One that is not there printed nothing.
       for (const p of whole || !by ? [] : by.here) if (!whole && (/[$`]/.test(p) || (await isHere(p) ? !await isAny(p, at => $.fs.read(at, { length: 1 })) : removes(command!)))) whole = p
       for (const p of whole || !by ? [] : by.maybe) if (!whole && (openAt(p) >= 0 || !p.includes('/') || !await isHere(p))) { whole = p; isLikely = isSure; isSure = false }
-      // code that gets at such a file says no more than its name
-      const coded = by?.isCoded ? envPathsIn(text, vars).find(p => openAt(p) < 0 && p.includes('/')) : undefined
+      // code that gets at such a file says no more than its name, and so does what such a tool is given that is no shell command
+      const coded = by?.isCoded ? envPathsIn(text, vars).find(p => openAt(p) < 0 && p.includes('/')) : !by || (by.isOpen && !by.here.length && !by.maybe.length) ? s.told : undefined
       if (whole === undefined) { whole = coded; isSure = false }
       isLikely ||= coded !== undefined
       // what the command saved in a file it names counts as printed, and that file spares no line
-      const isFar = by?.isAny || [...texts, ...paths].some(isKept), saved = by && (isSaved || isFar) && since !== undefined ? await writtenSince($, text, by, bases, since) : new Map<string, string>()
+      const isFar = by?.isAny || (isElsewhere && by!.isOpen) || [...texts, ...paths].some(isKept), saved = by && (isSaved || isFar) && since !== undefined ? await writtenSince($, text, by, bases, since) : new Map<string, string>()
       if (isFar) for (const at of saved.keys()) k.far.add(at)
       // the first megabyte of an output that was too long to show, of which Claude gets the start and the file it is in
       const file = isFar || whole !== undefined ? tooLong(printed) : undefined, long = file === undefined ? '' : await $.fs.read(file, { length: 1_000_000 }).then(String, () => '')
       const from = { whole, isSure, isLikely, isAny: isFar, isRun: command !== undefined, isHere: (p: string) => there.has(p), isKept }
-      const found = [printed, long, ...saved.values()].flatMap(t => printedValues(t, from, textsIn)), others = found.some(x => x.line) ? await textsOf($, [...paths.slice(0, 40), ...filesNamed(printed)].filter(p => !isKept(p)), bases, saved) : [], own = new Map<string, (typeof found)[number]>(), values = new Set<string>()
+      // one that it saved can have the lines of another file where what it printed has none
+      const isMixedIn = (at: string) => !!by?.mixed.some(p => bases.some(b => join(b, p) === at))
+      const found = [...[printed, long].map(t => [t, from] as const), ...[...saved].map(([at, held]) => [held, isMixedIn(at) ? { ...from, isSure: false } : from] as const)].flatMap(([t, f]) => printedValues(t, f, textsIn)), others = found.some(x => x.line) ? await textsOf($, [...paths.slice(0, 40), ...filesNamed(printed)].filter(p => !isKept(p)), bases, saved) : [], own = new Map<string, (typeof found)[number]>(), values = new Set<string>()
       // a copy of a file that is here has the lines of that one
       for (const [at, held] of saved) if (held && others.includes(held)) k.far.delete(at)
       for (const x of found) {
         // Where the line can be from another file, one that a named file has is, and any other counts by the shape of its value
         // alone: `STATE_KEY=prod/terraform.tfstate` is no secret for its key.
         if ((x.line && others.some(t => t.includes(x.line!))) || (!x.isSure && !isEnvSecret('X', x.value, x.isLiteral))) continue
+        // what Claude wrote in the call itself, as in the text of an issue, it knows
+        if (s.isOther && texts.some(t => t.includes(x.value))) continue
         if (values.add(x.value).size > MOST) { told($, `redact: an output has more than ${MOST} values that look like secrets, and the rest of them are not masked`); break }
         own.set(`${x.file} ${x.key} ${x.value}`, x)
       }

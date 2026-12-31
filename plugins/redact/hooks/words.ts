@@ -95,18 +95,19 @@ const inside = (text: string, start: number, all: About, isPaired: boolean): Ins
 
 // A simple command: its words, their quotes and backslashes undone, the files it reads by `<` (`from`), which are among its words
 // too, those it writes to (`into`) and the texts it is given by `<<<` (`fed`). `isPiped`: it reads what another prints, and `next`
-// is the one that reads what it prints. `within`: the one that has what it prints in a word, as `$(…)` puts it there.
-export type Command = { words: string[]; from: string[]; into: string[]; fed: string[]; isPiped: boolean; next?: Command; within?: Command }
+// is the one that reads what it prints. `within`: the one that has what it prints in a word, as `$(…)` puts it there. `out`: the one
+// of `into` that what it prints goes to, where a `2>` has its errors.
+export type Command = { words: string[]; from: string[]; into: string[]; fed: string[]; isPiped: boolean; next?: Command; within?: Command; out?: string }
 // a redirect, with what it goes to where that is a number: `2>&1`
-const REDIRECT = /<<<|[<>]+(?:&(?:\d+-?|-)|[&|])?/y
+const REDIRECT = /<<<|&>>?|[<>]+(?:&(?:\d+-?|-)|[&|])?/y
 const fresh = (isPiped = false): Command => ({ words: [], from: [], into: [], fed: [], isPiped })
 // The simple commands of a command. One in a substitution is one too, and so is each line of a heredoc, which another shell may
 // run. A list, `a=(b c)`, is read as a loop over it, `for a in b c`. A comment is none.
 export const commandsIn = (text: string, depth = 0): Command[] => {
   const all: Command[] = [], docs: Doc[] = [], own = about(text)
   // in a text that is no command, many quotes can have something left open, and each is looked at to the end
-  let now = fresh(), to = now.words, word: string | undefined, tries = 5, endless = 5, isList = false
-  const endWord = () => { if (word !== undefined) { to.push(word); to = now.words } word = undefined }
+  let now = fresh(), to = now.words, word: string | undefined, tries = 5, endless = 5, isList = false, isError = false
+  const endWord = () => { if (word !== undefined) { to.push(word); if (to === now.into && !isError) now.out = word; to = now.words } word = undefined }
   const end = (isPipe = false) => {
     endWord()
     // the files it reads by `<` are given to it, and `$(<x)` prints one
@@ -148,9 +149,12 @@ export const commandsIn = (text: string, depth = 0): Command[] => {
     REDIRECT.lastIndex = i
     const redirect = REDIRECT.exec(text)?.[0]
     if (redirect) {
-      // the number before one is no word
-      if (/^\d+$/.test(word ?? '')) word = undefined
+      // the number before one is no word, and 2 is that of what goes wrong
+      const file = /^\d+$/.test(word ?? '') ? word : undefined
+      if (file !== undefined) word = undefined
       endWord()
+      isError = file !== undefined && file !== '1'
+      if (redirect[0] !== '<' && !isError) now.out = undefined
       if (!/[\d-]$/.test(redirect)) to = redirect === '<<<' ? now.fed : redirect[0] === '<' ? now.from : now.into
       i = REDIRECT.lastIndex
       continue

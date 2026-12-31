@@ -140,7 +140,8 @@ export async function fuzz({ plugin, seed, count }) {
     checks.push(async () => {
       const want = await run(typed(cmd, PH))
       const got = await Promise.all(Object.entries(forms).filter(([, f]) => f !== undefined).map(async ([how, f]) => ({ how, f, ...await run(f, how === 'inVariable' ? v : 'NOT HERE') })))
-      const odd = got.filter(g => g.out !== swapped(want.out, v) || g.code !== want.code)
+      // a command of the name `%1` is a job that is not there, and any other is a command that is not there
+      const odd = got.filter(g => g.out !== swapped(want.out, v) || (g.code !== want.code && !(v[0] === '%' && g.code === 1 && want.code === 127)))
       // A quote put in the middle of a command can leave a substitution without its own: bash splits what that prints at the value's
       // blanks, as it splits the plain word at its W where that is what words end at.
       if (odd.length && /[\s*?[\]]/.test(v) && (await run(`IFS=W\n${typed(cmd, PH)}`)).out !== want.out) return []

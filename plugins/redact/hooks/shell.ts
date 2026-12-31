@@ -314,7 +314,7 @@ const TILDE = /~[\w.+-]*$/
 const BEHIND_MATCH = /=~\s+(?:\\[^]|'[^']*'|"(?:[^"\\]|\\[^])*"|[^\s\\'"])*$/
 const isRegex = (near: string, v: string) => /[^\w\/:@%=-]/.test(v) && BEHIND_MATCH.test(near)
 // digits right before a `<` or `>` are the number of a file, in `echo 12>x`; `next`: what stands behind the value
-const isFileNumber = (v: string, next: string) => /^\d+[<>]/.test(v + next.slice(0, 20))
+const isFileNumber = (v: string, next: string) => /^\d+[<>]/.test(v + joined(next.slice(0, 500)))
 
 // A command with each escaped placeholder as the text it stands for, quoted so bash prints it, and each live one as `live`
 // has it: undefined where that can't be written there.
@@ -378,7 +378,7 @@ export const withVars = (cmd: string, held: (p: string) => string | undefined, n
     const ref = `\${${n}:?${labelOf(p)}}`
     // Bare, bash splits a value at its blanks and matches it against file names. In `${x/a/b}` and its kin it is a pattern, one that starts
     // with a `%` or a `#` for an end of the text alone, or is put in with what was found in place of each `&`.
-    if (s.nest === 'part' ? !INERT.test(v) || v[0] === '%' : s.how === 'sh' && (/[\s*?[\]\\]|[@+!]\(/.test(v) || isRegex(before.slice(-500), v))) return { text: `"${ref}"` }
+    if (s.nest === 'part' ? !INERT.test(v) || v[0] === '%' : s.how === 'sh' && (/[\s*?[\]\\]|[@+!]\(/.test(v) || isRegex(joined(before.slice(-500)), v))) return { text: `"${ref}"` }
     if (s.how === 'ansi') return { text: `'"${ref}"$'` }
     if (s.how !== 'sq') return { text: ref }
     // out of the single quotes, and none left empty

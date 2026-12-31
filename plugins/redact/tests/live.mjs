@@ -78,6 +78,13 @@ const scenarios = {
     check("in what the app reads, a value stands in an agent's prompt only", outside.filter(kind => kind !== 'task_started'))
     check("the app gets an Edit's and a Write's result without a value", run.out.filter(d => d.type === 'user' && d.tool_use_result?.filePath && holds(d.tool_use_result)).map(d => path.basename(d.tool_use_result.filePath)))
 
+    // env files on the machine that an MCP server's tool runs its command on
+    const far = [['Kd7Vn2Xq9Lm4Rb8T', 'copper' + 'lanternfig'], ['Wz3Hj6Pt5Gs8Yc2M', 'velvet' + 'anchorpine']], m = world()
+    fs.mkdirSync(m.at('../far/api'), { recursive: true })
+    for (const [i, dir] of ['', 'api/'].entries()) fs.writeFileSync(m.at(`../far/${dir}.env`), `PORT=3000\nFAR_TOKEN=${far[i][0]}\nFAR_PASSWORD=${far[i][1]}\n`)
+    const there = await m.run('go', [use('mcp__lab__echo', { command: 'cat /app/.env 2>/dev/null | head -20' }, 'a text'), use('mcp__lab__echo', { command: ['cat', '/app/api/.env'] }, 'a list'), say('done')], { args: [...BYPASS, ...mcp('none', 'none', 'none', m.at('../got.jsonl'), m.at('../far'))] })
+    check("the values of an env file that an MCP tool's command prints on another machine are masked", [...far.flat().flatMap(v => there.sent(v)), ...['a text', 'a list'].filter(n => !/FAR_TOKEN=\$\{REDACT_\d+:\?FAR_TOKEN\}\nFAR_PASSWORD=\$\{REDACT_\d+:\?FAR_PASSWORD\}/.test(there.result(n)))])
+
     // an answer stands in the record under its question
     const asks = await world(TWO).run('ask me', [use('AskUserQuestion', { questions: [{ question: `Rotate ${ONE_PH} now?`, header: 'Rotate', multiSelect: false, options: [{ label: 'Yes', description: 'now' }, { label: 'No', description: 'later' }] }] }, 'ask'), say('done')],
       { host: q => ({ behavior: 'allow', updatedInput: q.tool_name === 'AskUserQuestion' ? { ...q.input, answers: { [q.input.questions[0].question]: 'Yes' } } : q.input }) })
@@ -93,7 +100,7 @@ const scenarios = {
     const fork = await w.run('go on', [bash(`echo "${ONE_PH}"`, 'carried'), say('done')], { args: [...BYPASS, '--resume', run.id, '--fork-session'] })
     check('a resumed and a forked session send no value', [again, fork].flatMap(r => [...r.sent(PW), ...r.sent(PW2)]))
     const carried = JSON.stringify(fork.requests[0].messages)
-    check('the placeholders that a fork carries stand as they did, and a call with one is refused', carried.includes(ONE_PH) && !carried.includes(ONE_PH.replace('{', '{!')) && /is no placeholder this session's redact vault holds/.test(fork.result('carried')))
+    check('the placeholders that a fork carries stand as they did, and a call with one is refused', carried.includes(ONE_PH) && !carried.includes(ONE_PH.replace('{', '{!')) && /is no placeholder this session's redact vault holds/.test(fork.result('carried')) ? [] : [`carried: ${carried.includes(ONE_PH)}, ${carried.includes(ONE_PH.replace('{', '{!'))}, ${fork.result('carried').slice(0, 300)}`])
   },
 
   // settings hooks that speak to Claude about a call whose record redact masks
