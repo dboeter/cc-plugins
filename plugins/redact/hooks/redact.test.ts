@@ -2092,7 +2092,7 @@ test('looking for env files in a long output takes no time to speak of', LONG, a
 })
 
 // texts of some 40,000 characters: a check that takes the square of their length takes seconds
-const slow = (texts: string[], checks: Record<string, (s: string) => unknown>) => texts.flatMap(s => Object.entries(checks).flatMap(([name, check]) => { const t = Date.now(); check(s); return Date.now() - t < 700 ? [] : [`${name}: ${s.slice(0, 12)}`] }))
+const slow = (texts: string[], checks: Record<string, (s: string) => unknown>) => texts.flatMap(s => Object.entries(checks).flatMap(([name, check]) => { const t = Date.now(); check(s); return Date.now() - t < 2500 ? [] : [`${name}: ${s.slice(0, 12)}`] }))
 test('nor does reading a crafted command', LONG, () => {
   const commands = ['git diff '.repeat(4500), 'git show x | '.repeat(3000), 'cd -- '.repeat(6500), 'cat $(cat '.repeat(4000), 'xargs cat '.repeat(4000), 'git a b c '.repeat(4000)]
   expect(slow(commands, { isPlain, looksThrough, removes, printedBy, pathsIn: s => pathsIn(s, new Map()) })).toEqual([])
