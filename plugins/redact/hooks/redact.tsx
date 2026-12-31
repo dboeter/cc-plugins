@@ -110,11 +110,11 @@ const fromDraft = (d: Draft): Rule => {
 // pane's forget to skip; `vn` the last variant letter each number handed out (absent until one
 // is); `at` is when it last changed, for pruning. Held adds
 // the reverse index and the known-values pattern, both rebuilt from `ph`, and whether it changed
-// since it was saved. `known` is undefined until knownOf builds it, null when the vault is empty; `lengths` has the lengths
+// since it was saved. `known` is undefined until knownOf builds it, null when the vault is empty, an error when it can't; `lengths` has the lengths
 // its values have, for `hide`; `met` the values behind another session's placeholders that a plan's file held (`meet`).
 type Vault = { at: number; n: number; ph: Record<string, string>; by?: Record<string, string>; ci?: Record<string, true>; env?: Record<string, string>; vn?: Record<string, number> }
-type Known = { re: RegExp; full: RegExp; alt: Map<string, string>; multi: { re: RegExp; p: string; breaks: string[] }[]; enc: Map<string, { p: string; ci: boolean }>; bent: Map<string, { p: string; ci: boolean }>; names?: Names }
-type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: Known | null; lengths?: number[]; met?: Map<string, string>; dirty: boolean }
+type Known = { re: RegExp; full: RegExp; of: Map<string, { p: string; ci: boolean }>; multi: { re: RegExp; p: string; breaks: string[] }[]; names?: Names }
+type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: Known | null | Error; lengths?: number[]; met?: Map<string, string>; dirty: boolean }
 export const fresh = (id = ''): Held => ({ id, v: { at: 0, n: 0, ph: {} }, byValue: new Map(), dirty: false })
 
 // An email address matches in any case, as a value an ignoreCase rule masked does: both come back
@@ -199,9 +199,9 @@ const swap = (part: string, h: Held, x: Pattern) => {
 // word is not the value's line. A value that holds such `\n` itself, a private key on one line of an
 // env file, matches both ways too. Base64 is not matched (ROADMAP). `re` leaves out what only a text
 // with a backslash or a `%` in it can hold, `full` has it all. `multi` maps a match spanning lines to
-// its value's placeholder, or to a variant of its lines as they stood, the prefixes left out; `alt`
-// (another case), `enc` (encoded) and `bent` (escaped) map a match to its value's placeholder, from
-// which mask mints the match a variant, so restore gives back the text as it stood.
+// its value's placeholder, or to a variant of its lines as they stood, the prefixes left out; `of`
+// maps any other match, as one of its `undone`, to its value's placeholder, from which mask mints the
+// match a variant, so restore gives back the text as it stood.
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')
 const anyCase = (src: string) => src.replace(/[A-Za-z]/g, c => `[${c.toLowerCase()}${c.toUpperCase()}]`)
 // a character JSON or a shell may write otherwise: as it is, behind backslashes (JSON within JSON
@@ -229,11 +229,11 @@ const BENT_GAP = `${LINE_GAP}|(?:${COLOR}){0,4}\\\\{1,8}(?:r\\\\{1,8})?n(?:(?:[^
 // Each character but a letter or a digit as it is, or percent-encoded in either case, once or more
 // (a URL in a URL): how much is encoded differs (`!`, `/` and `~` by some), and a form writes a blank
 // as `+`, which another URL has as `%2B`. The encoded form first, as a `%` is the start of its own.
-const URL_PLAIN = /([^A-Za-z0-9])/u
+const URL_PLAIN = /([^A-Za-z0-9])/u, PERCENT = '%(?:25){0,4}'
 const encoded = (t: string) => anyCase(encodeURIComponent(t).replace(/^[^%]$/, c => `%${c.charCodeAt(0).toString(16)}`)).replaceAll('%', '%(?:25){0,3}')
 const percent = (s: string, src: (t: string) => string) => s.split(URL_PLAIN).map((t, i) => {
   if (i % 2 === 0) return src(t)
-  try { return `(?:${encoded(t)}|${escape(t)}${t === ' ' ? `|\\+|${encoded('+')}` : ''})` } catch { return escape(t) } // a lone surrogate throws
+  try { return t === '%' ? PERCENT : `(?:${encoded(t)}|${escape(t)}${t === ' ' ? `|\\+|${encoded('+')}` : ''})` } catch { return escape(t) } // a lone surrogate throws
 }).join('')
 // A text with all of that undone, the same for a value that holds a `%40` of its own and any way it is encoded again. What is
 // no encoded character, as a `%` at the end, stays.
@@ -242,47 +242,69 @@ const unpercent = (s: string) => {
   do { was = now; now = was.replace(/(?:%[0-9A-Fa-f]{2})+/g, x => { try { return decodeURIComponent(x) } catch { return x } }) } while (now !== was)
   return now.replace(/\+/g, ' ')
 }
+// a text as it is, decoded, and also with its escapes undone
+const undone = (s: string) => [s, unpercent(s), unpercent(unbend(s))]
+// how a text starts, where that is a symbol: encoded or as \u00xx (1), or as it is or behind backslashes (2)
+const START = /^(?:%(?:25){0,3}|\\+u00)(2[\dA-Fa-f]|3[A-Fa-f]|40|5[BD-Fbd-f]|60|7[B-Fb-f])|^\\*([^A-Za-z0-9\\])/u
 const knownOf = (h: Held) => {
+  if (h.known instanceof Error) throw h.known
   if (h.known !== undefined) return h.known
   if (!h.byValue.size) return h.known = null
-  // `src` as `re` has a form, undefined where only `full` does
-  type Form = { text: string; src?: string; full: string }
+  // `src` as `re` has a form, undefined where only `full` does; `size`: how long the value is, however it is written; `start`: its
+  // START, which is no part of `full`, and `symbol`, the one that stands for
+  type Form = { size: number; src?: string; start?: string; symbol?: string; full: string }
   const spans: Form[] = [], anywhere: Form[] = [], apart: Form[] = [], words: Form[] = []
-  const alt = new Map<string, string>(), multi: Known['multi'] = [], enc: Known['enc'] = new Map(), bent: Known['bent'] = new Map()
+  const multi: Known['multi'] = [], of: Known['of'] = new Map()
   for (const [v, p] of h.byValue) {
-    const ci = caseless(h, v, p)
-    const src = (t: string) => (ci ? anyCase(escape(t)) : escape(t)).replaceAll(' ', '[ +]')
-    const isOut = standsOut(v), isBent = BENDS.test(v), full = isBent ? bend(v, src) : src(v)
+    const ci = caseless(h, v, p), base = h.v.ph[baseOf(p)]
+    const src = (t: string) => (ci ? anyCase(escape(t)) : escape(t)).replaceAll(' ', '[ +]').replaceAll('%', PERCENT)
+    // another spelling of a value that the value's own forms find
+    if (base !== undefined && base !== v && new RegExp(`^(?:${bend(base, src)}|${percent(base, src)})$`).test(v)) continue
+    const isOut = standsOut(v), size = (t: string) => undone(t).at(-1)!.length
+    const form = (t: string, how: typeof bend): Form => {
+      const [start = '', hex, as] = START.exec(t) ?? []
+      return { size: size(t), start, symbol: hex ? String.fromCharCode(parseInt(hex, 16)) : as, full: how(t.slice(start.length), src) }
+    }
     const lines = v.split(BREAK), breaks = v.match(new RegExp(BREAK, 'g')) ?? []
     while (lines.length > 2 && !lines.at(-1)) lines.pop()
     // `\n` within a short value is more likely part of a path
     if (v.includes('\n') || (breaks.length && v.length >= 40)) {
       const has = (gap: string, one: (l: string) => string) => lines.map(one).join(gap)
-      ;(isOut ? spans : apart).push({ text: v, src: src(v), full }, { text: v, src: has(LINE_GAP, src), full: has(`(?:${BENT_GAP})`, l => bend(l, src)) })
+      ;(isOut ? spans : apart).push({ size: size(v), src: src(v), full: bend(v, src) }, { size: size(v), src: has(LINE_GAP, src), full: has(`(?:${BENT_GAP})`, l => bend(l, src)) })
       // a private key's lines on their own too, as `tail`, a diff's context or a script shows a part of it
-      if (v.includes('-----BEGIN ')) for (const l of lines) if (/^[A-Za-z0-9+/=]{16,}$/.test(l)) { anywhere.push({ text: l, src: src(l), full: bend(l, src) }); bent.set(l, { p, ci: false }) }
+      if (v.includes('-----BEGIN ')) for (const l of lines) if (/^[A-Za-z0-9+/=]{16,}$/.test(l)) { anywhere.push({ ...form(l, bend), src: src(l) }); of.set(l, { p, ci: false }) }
       // each line and what stands between two captured, so knownPh can read the match without its prefixes
       multi.push({ re: new RegExp(`^${has(`(${BENT_GAP})`, l => `(${bend(l, src)})`)}$`), p, breaks })
-    } else (isOut ? anywhere : words).push({ text: v, src: src(v), full })
-    if (ci) alt.set(v.toLowerCase(), p)
-    if (isBent) { const u = unbend(v); bent.set(ci ? u.toLowerCase() : u, { p, ci }) }
+    } else (isOut ? anywhere : words).push({ ...form(v, bend), src: src(v) })
+    for (const r of undone(v)) { const key = ci ? r.toLowerCase() : r; if (!of.has(key)) of.set(key, { p, ci }) }
     // `asRead` takes the value's own backslashes out of a text too
-    if (v.search(SLASHES) >= 0) { const b = v.replace(SLASHES, ''); (isOut ? anywhere : words).push({ text: b, src: src(b), full: bend(b, src) }) }
-    if (URL_PLAIN.test(v)) {
-      const u = unpercent(v)
-      ;(isOut ? anywhere : words).push({ text: v, full: percent(v, src) })
-      enc.set(ci ? u.toLowerCase() : u, { p, ci })
-    }
+    if (v.search(SLASHES) >= 0) { const b = v.replace(SLASHES, ''); (isOut ? anywhere : words).push({ ...form(b, bend), src: src(b) }) }
+    if (URL_PLAIN.test(v)) (isOut ? anywhere : words).push(form(v, percent))
   }
   // those spanning lines first, as a line of one can be a value of its own; then the ones matched
   // anywhere, which no shorter whole word can then split
-  const pattern = (of: (f: Form) => string | undefined) => {
-    const any = (forms: Form[]) => forms.sort((a, b) => b.text.length - a.text.length).map(of).filter(x => x !== undefined).join('|')
+  const pattern = (isFull: boolean) => {
+    // The longest first, as one value can be the start of another. In `full` those with the same start stand behind it together:
+    // thousands of them, each with all ways to write it, take seconds, and past some hundred million steps the engine finds nothing
+    // more, without a word. What starts with another way to write the same symbol can match at the same place, so of the groups for a
+    // symbol only the last one grows.
+    const any = (forms: Form[]) => {
+      const groups: { start: string; all: Set<string> }[] = [], last = new Map<string, (typeof groups)[0]>()
+      const either = (t: string) => anyCase(escape(t))
+      for (const { src, full, ...f } of forms.sort((a, b) => b.size - a.size || (a.start ?? '').length - (b.start ?? '').length)) {
+        const x = isFull ? full : src, { start = '', symbol = '' } = isFull ? f : {}
+        if (x === undefined) continue
+        let group = last.get(symbol)
+        if (group?.start !== start) { groups.push(group = { start, all: new Set() }); last.set(symbol, group) }
+        group.all.add(x)
+      }
+      return groups.map(({ start, all }) => start ? `(?:${bend(start, either)}|${percent(start, either)})(?:${[...all].join('|')})` : [...all].join('|')).join('|')
+    }
     const alone = (forms: Form[]) => { const all = any(forms); return all ? [`${BEFORE}(?:${all})${BEHIND}`] : [] }
     // tens of thousands of values are more than the engine takes in one pattern
-    try { const re = new RegExp([any(spans), ...alone(apart), any(anywhere), ...alone(words)].filter(Boolean).join('|') || '(?!)', 'g'); re.test(''); return re } catch { throw new Error(TOO_MANY) }
+    try { const re = new RegExp([any(spans), ...alone(apart), any(anywhere), ...alone(words)].filter(Boolean).join('|') || '(?!)', 'g'); re.test(''); return re } catch { throw h.known = new Error(TOO_MANY) }
   }
-  return h.known = { re: pattern(f => f.src), full: pattern(f => f.full), alt, multi, enc, bent }
+  return h.known = { re: pattern(false), full: pattern(true), of, multi }
 }
 // whether a value of the vault stands anywhere in `v`, in a shape masking finds: `dev` in
 // `developer.mozilla.org` is no value
@@ -404,10 +426,7 @@ const respelled = (h: Held, stood: string, p: string) => mint(h, stood, labelOf(
 const knownPh = (h: Held, k: Known, m: string) => {
   const p = h.byValue.get(m) ?? spanned(h, k, m)
   if (p) return p
-  const q = k.alt.get(m.toLowerCase())
-  if (q) return respelled(h, m, q)
-  const u = unbend(m), w = unpercent(m)
-  const e = (m.includes('%') ? k.enc.get(w) ?? k.enc.get(w.toLowerCase()) : undefined) ?? k.bent.get(u) ?? k.bent.get(u.toLowerCase()) ?? k.enc.get(w) ?? k.enc.get(w.toLowerCase())
+  const e = undone(m).map(r => k.of.get(r) ?? k.of.get(r.toLowerCase())).find(Boolean)
   return e && mint(h, m, labelOf(e.p), h.v.by?.[e.p] ?? 'rule unknown', e.ci, e.p)
 }
 

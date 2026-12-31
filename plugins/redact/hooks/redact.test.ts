@@ -368,6 +368,10 @@ test('a held value comes back in another case: an ignoreCase rule\'s value or an
   expect(h.v.n).toBe(1)
   expect(h.v.by?.[ph('SECRET', '1c')]).toBe('a pattern')
   expect(h.v.ci?.[ph('SECRET', '1c')]).toBe(true)
+  // and where the first one has the capitals
+  const mixed = fresh()
+  mask(MIXED, mixed, [ci])
+  expect(mask(`a ${ACME} b ${ACME.toUpperCase()}`, mixed, [])).toBe(`a ${ph('SECRET', '1b')} b ${ph('SECRET', '1c')}`)
   // a lowercase folder named by a title-case value restores as the folder is spelled
   expect(restore(`cd /srv/${ph('SECRET', '1b')}/${ph('SECRET')}`, h)).toBe(`cd /srv/${ACME.toUpperCase()}/${ACME}`)
   // a variant escaped restores to its literal text, and one the vault does not hold is refused
@@ -2127,6 +2131,71 @@ test('a long run of `_`, or of what else can stand at the edge of a word, takes 
   const is = (text: string) => mask(text.replace('§', V), h, []) !== text.replace('§', V)
   for (const run of ['_', '\\_']) for (const n of [9, 30, 3000]) expect([run, n, is(`${run.repeat(n)}§`), is(`x${run.repeat(n)}§`), is(`§${run.repeat(n)}x`), is(`x${run.repeat(n)}§${run.repeat(n)}x`)]).toEqual([run, n, true, true, true, true])
   expect([is('__§__'), is('________§'), is('x__§'), is('x________§'), is('§__x')]).toEqual([true, true, false, false, false])
+})
+
+// Each value was looked for by itself at every place of a text, in all ways to write the symbol it starts with: 13 s for 100 KB of JSON with
+// 3,000 phone numbers known. Past some hundred million steps the engine says that nothing more is found, so the end of a text went out as it was.
+test('thousands of known values that start with a symbol take no time, and one at the end of a long text is still found', LONG, () => {
+  const V = 'hunter2ab', nr = (i: number) => `316${10_000_000 + i * 7919}`, base36 = (i: number) => ((i * 7919 + 13) * 104_729).toString(36)
+  const vaults: Record<string, (i: number) => string> = {
+    'phone numbers': i => `+${nr(i)}`, 'known encoded only': i => `%2B${nr(i)}`, 'known both ways': i => `${i % 2 ? '%2B' : '+'}${nr(i)}`, 'escaped paths': i => `\\/home\\/${base36(i)}\\/key`,
+    'any symbol': i => `${'!#$&*+-_=?/~^@.%'[i % 16]}${base36(i)}!x9`,
+  }
+  const texts = { json: '{\\"id\\": 12, \\"tags\\": [\\"a\\"]}, ', encoded: 'some%20text%2C%20with%20%22words%22%20and%2B1%20', 'JSON of a URL': '{\\"url\\":\\"https:\\/\\/example.com\\/page\\"},', percents: '%', shell: 'echo "\\$HOME/$USER 100%"\n' }
+  const wrong = Object.entries(vaults).flatMap(([vault, value]) => {
+    const h = fresh(), last = value(5)
+    mask([V, ...Array.from({ length: 2000 }, (_, i) => value(i))].join('\n'), h, [pat('[^\\n]+')])
+    return Object.entries(texts).flatMap(([text, piece]) => {
+      const t = Date.now(), out = mask(`${piece.repeat(150_000 / piece.length)} ${V} ${last} `, h, []), ms = Date.now() - t
+      return out.includes(V) || out.includes(last) || ms > 3000 ? [`${vault} in ${text}: ${ms} ms${out.includes(V) || out.includes(last) ? ', and sent as it was' : ''}`] : []
+    })
+  })
+  expect(wrong).toEqual([])
+})
+
+test('a value written with two kinds of escapes keeps its number and its label', () => {
+  const h = fresh()
+  mask('!foo$bar1234 \\"foo$bar99x C:\\new%40x99y', h, [pat('\\S+', 'API_KEY')])
+  expect(['%21foo\\$bar1234', '\\u0021foo%24bar1234', '\\%22foo$bar99x', 'C%3A%5Cnew%2540x99y'].map(t => mask(t, h, []))).toEqual(['${REDACT_1b:?API_KEY}', '${REDACT_1c:?API_KEY}', '${REDACT_2b:?API_KEY}', '${REDACT_3b:?API_KEY}'])
+})
+
+// The other spelling of each was a value to look for as well, though the value's own forms find it, and that made too many for one pattern.
+test('hundreds of URLs that come by in a second spelling are not too many values', LONG, () => {
+  const h = fresh(), url = (i: number) => `https://user${i}:pw${i}@db${i}.example.com/a/b?c=d&e=f&sslmode=require&g=h&i=j&k=l`, all = Array.from({ length: 900 }, (_, i) => url(i))
+  mask(all.join('\n'), h, [pat('[^\\n]+')])
+  mask(all.map(encodeURIComponent).join('\n'), h, [])
+  expect(h.byValue.size).toBe(1800)
+  expect(mask(`${url(7)} ${encodeURIComponent(url(8))} ${encodeURIComponent(encodeURIComponent(url(9)))}`, h, [])).toBe('${REDACT_8:?SECRET} ${REDACT_9b:?SECRET} ${REDACT_10c:?SECRET}')
+})
+
+// To find that out took seconds, again for each text.
+test('a vault with too many values says so for each text, and at once', LONG, () => {
+  const h = fresh(), url = (i: number) => `https://user${i}:pw${i}@db${i}.example.com/a/b?c=d&e=f&sslmode=require&g=h&i=j&k=l`
+  const says = (text: string, rules: any[] = []) => { try { return mask(text, h, rules) } catch (e) { return (e as Error).message } }
+  expect(says(Array.from({ length: 2500 }, (_, i) => url(i)).join('\n'), [pat('[^\\n]+')])).toContain('too many values')
+  const t = Date.now()
+  expect(Array.from({ length: 50 }, (_, i) => says(`a \\ text ${i}`)).filter(m => !m.includes('too many values'))).toEqual([])
+  expect(Date.now() - t).toBeLessThan(1000)
+})
+
+// The longest value first, by its own length and not by that of the way it is written: `ann7%40example.co`, once seen, came before
+// `ann7@example.com`, of which the last letter was left.
+test('of a value that is the start of another nothing is left, however each was written before', LONG, () => {
+  const V = 'foo7bar1234', seen = (known: string[], ...texts: string[]) => { const h = fresh(); mask(known.join('\n'), h, [pat('[^\\n]+')]); return texts.map(t => mask(t, h, []).replace(/\$\{REDACT_\d+[a-z]*:\?SECRET\}/g, '<>')) }
+  expect(seen(['ann7@example.co', 'ann7@example.com'], 'ann7%40example.co', 'ann7%40example.com')).toEqual(['<>', '<>'])
+  // nor of the way its last symbol is written
+  expect(seen([`!${V}%`], `!${V}%25`, `%21${V}%2525 `)).toEqual(['<>', '<> '])
+  const wrong: string[] = []
+  for (const c of '!$+/') {
+    const hex = c.charCodeAt(0).toString(16), ways = [c, `\\${c}`, `%${hex}`, `%25${hex.toUpperCase()}`, `\\u00${hex}`]
+    // the short one and the long one, each known in one way, with others that start so
+    for (const a of ways) for (const b of ways) for (const as of ways) for (const end of ['x', '/x']) {
+      const known = [`${b}${V}${end}`, `${a}${V}`, `${c}a-much-longer-value-99`, '%zz-a-much-longer-value-99', `${c}b7`], text = `${as}${V}${end}`
+      const [[, alone], [, out]] = [seen(known.slice(0, 1), '', text), seen(known, `${as}${V}`, text)] as [string[], string[]]
+      if (alone!.endsWith('<>') && !out!.endsWith('<>')) wrong.push(`${known.slice(0, 2)} known: ${text} gives ${out}`)
+    }
+  }
+  expect(wrong).toEqual([])
 })
 
 test('the pane opens on Session, a long value cut to its ends until revealed, and forgets all at once', async ($, on) => {
