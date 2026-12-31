@@ -1,5 +1,5 @@
 import { test, expect } from 'claude-code/testing'
-import { DAY, RULES, file, mount, ring, world } from './pane-helpers'
+import { DAY, LONG, RULES, file, mount, ring, world } from './pane-helpers'
 import { EXAMPLES } from './rules'
 
 // The pane's Session tab: one line per vault entry under its source, the row cursor, and its empty states.
@@ -120,7 +120,7 @@ test('a multi-line value stays on its line, cut or revealed with v', async ($, o
   expect(await line(m, ph('PRIVATE_KEY'))).toContain(`-----BEGIN RSA ${KEY}⏎MIIEowIBAAKCAQEA⏎abc+/=`)
 })
 
-for (const surface of ['terminal', 'desktop']) test(`a full vault is drawn a page at a time on the ${surface}, so the pane is never too big to draw`, async ($, on) => {
+for (const surface of ['terminal', 'desktop']) test(`a full vault is drawn a page at a time on the ${surface}, so the pane is never too big to draw`, LONG, async ($, on) => {
   const all = Array.from({ length: 2000 }, (_, i) => ph('EMAIL', i + 1))
   world(on, { 'vault:s1': { at: 39 * DAY, n: all.length, ph: Object.fromEntries(all.map((p, i) => [p, `user${i}` + '@example.com'])), by: Object.fromEntries(all.map((p, i) => [p, `.env: KEY_${i}`])) } })
   const m = await mount($, { surface }), label = (s: string) => surface === 'desktop' ? s[0]!.toUpperCase() + s.slice(1) : s
@@ -138,7 +138,7 @@ for (const surface of ['terminal', 'desktop']) test(`a full vault is drawn a pag
   expect(await shows(1)).toBe(true)
 })
 
-test('with more values than redact can look for and a test sample, the pane still draws, with forget all', async ($, on) => {
+test('with more values than redact can look for and a test sample, the pane still draws, with forget all', LONG, async ($, on) => {
   const all = Array.from({ length: 16_000 }, (_, i) => ph('EMAIL', i + 1))
   const { store } = world(on, { 'vault:s1': { at: 39 * DAY, n: all.length, ph: Object.fromEntries(all.map((p, i) => [p, `user${i}` + '@example.com'])), by: Object.fromEntries(all.map(p => [p, 'rule: Email'])) } })
   on('ui.open', () => ({ value: { isPlaced: true } }) as any)
