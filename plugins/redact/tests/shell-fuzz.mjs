@@ -82,8 +82,9 @@ const maker = seed => {
     whole = isWhole
     const cmd = 'echo ' + Array.from({ length: 1 + upTo(4) }, () => part(p)).join('')
     if (upTo(6)) return cmd
-    const at = upTo(cmd.length)
-    return cmd.slice(0, at) + pick(['"', "'", '\\', '\n', ' ']) + cmd.slice(at)
+    // nothing that takes the quotes off a substitution in a whole one
+    const at = upTo(cmd.length), c = pick(['"', "'", '\\', '\n', ' '])
+    return isWhole && (cmd[at - 1] === '$' || /["'\\]/.test(c)) ? cmd : cmd.slice(0, at) + c + cmd.slice(at)
   }
 }
 
@@ -218,12 +219,13 @@ const python = line => {
   const m = /^\s*(?:export[ \t]+)?([^=#\s]+)[ \t]*=[ \t]*(.*)$/.exec(line), v = m?.[2] ?? '', q = /^(?:'((?:\\'|[^'])*)'|"((?:\\"|[^"])*)")[ \t]*(?:#.*)?$/.exec(v)
   return !m || v[0] === '#' || (/^['"]/.test(v) && !q) ? {} : { [m[1]]: q ? (q[1]?.replace(/\\([\\'])/g, '$1') ?? q[2].replace(/\\([\\'"])/g, '$1')) : v.replace(/\s+#.*/, '').trimEnd() }
 }
-// what bash has under each key once it ran a line, all of them in one go
+// What bash has under each key once it ran a line, all of them in one go. Each answer has the number of its line, as a crafted one can
+// have bash answer twice.
 const sourced = lines => new Promise(done => {
-  const bash = spawn('bash', ['-c', `PATH=/none; while IFS= read -r -d '' line; do ( trap 'printf "%s\\0" "\${KEY-}" "\${OTHER-}" >&3' EXIT; eval "$line" ); done`], { env: { PATH: '/usr/bin:/bin' }, cwd: NOWHERE, stdio: ['pipe', 'ignore', 'ignore', 'pipe'], timeout: 60_000 })
+  const bash = spawn('bash', ['-c', `PATH=/none; n=0; while IFS= read -r -d '' line; do ( trap 'printf "%s\\0" "$n" "\${KEY-}" "\${OTHER-}" >&3' EXIT; eval "$line" ); ((n++)); done`], { env: { PATH: '/usr/bin:/bin' }, cwd: NOWHERE, stdio: ['pipe', 'ignore', 'ignore', 'pipe'], timeout: 60_000 })
   let out = ''
   bash.stdio[3].on('data', d => { out += d })
-  bash.on('close', () => { const all = out.split('\0'); done(lines.map((_, i) => ({ KEY: all[2 * i], OTHER: all[2 * i + 1] }))) })
+  bash.on('close', () => { const all = out.split('\0'), by = lines.map(() => ({})); for (let i = 0; i + 2 < all.length; i += 3) by[all[i]] = { KEY: all[i + 1], OTHER: all[i + 2] }; done(by) })
   bash.stdin.end(lines.map(l => `${l}\0`).join(''))
 })
 export async function misread({ plugin, seed, count }) {
@@ -236,11 +238,11 @@ export async function misread({ plugin, seed, count }) {
     const bare = s => s.replaceAll('\\', '')
     const isKnown = (key, value) => known.filter(x => x.key === key && isEnvSecret('PASSWORD', x.value, x.isLiteral)).map(x => bare(x.value)).sort((a, b) => b.length - a.length).reduce((rest, x) => rest.split(x).join('\n'), bare(value)).replace(/[^A-Za-z0-9]/g, '').length < 3
     // A `$` or a backtick that no quotes keep is another text once bash ran the line, one that a backslash ends goes on on the next,
-    // and `KEY = a` runs a command.
-    const isLive = /[$`]/.test(line.includes('"') ? line : line.replace(/\\[^]|\$'(?:[^'\\]|\\.)*'|'[^']*'/g, '')) || /\\$/.test(line) || !/KEY=\S/.test(line)
-    // Two keys on a line, a `;` behind quotes and a `$'…'` are a shell's alone. A backtick that nothing closes starts a command, or a
-    // text in quotes, and redact takes it for one of them by the blanks in it, as it does what looks like a `$(…)`.
-    const others = /OTHER|\$'|['"`]\s*(?:;|&&|\|\|)|[=:]\s*["']?(?:`|\$\()/.test(line) ? {} : { node: parseEnv(line), dotenv: dotenv(line), python: python(line) }
+    // and `KEY = a` runs a command. What stands for a `>(…)` is a file that bash makes.
+    const isLive = /[<>]\(/.test(line) || /[$`]/.test(line.includes('"') ? line : line.replace(/\\[^]|\$'(?:[^'\\]|\\.)*'|'[^']*'/g, '')) || /\\$/.test(line) || !/KEY=\S/.test(line)
+    // Two keys on a line, a `;` or what looks like a key behind quotes, and a `$'…'` are a shell's alone. A backtick that nothing closes
+    // starts a command, or a text in quotes, and redact takes it for one of them by the blanks in it, as it does what looks like a `$(…)`.
+    const others = /OTHER|\$'|KEY=.*['"]\s+\w+=|['"`]\s*(?:;|&&|\|\|)|[=:]\s*["']?(?:`|\$\()/.test(line) ? {} : { node: parseEnv(line), dotenv: dotenv(line), python: python(line) }
     for (const [by, got] of Object.entries({ bash: isLive ? {} : byBash[i], ...others })) for (const key of ['KEY', 'OTHER']) {
       const value = got[key]
       // node ends a value at an escaped quote, and leaves its backslash; in a URL a `&` or a bracket ends none, as it does in bash,

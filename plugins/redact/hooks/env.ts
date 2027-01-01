@@ -40,7 +40,7 @@ export const composeEnvFiles = (text: string) => {
 // - In quotes it runs to its closing one: the first with a comment, the end or another key after it and no backslash before it,
 //   else, as dotenv reads `"a\"`, the first with one. To dotenv one behind `\\` closes nothing either, where another does. Where text
 //   stands behind the first one, as in `"a"b`, node's own reader takes what is in those quotes, dotenv the whole text with them, and a
-//   shell the word that both make.
+//   shell the word that both make. To dotenv another key behind them is such a text too, which then ends at a `#` in the quotes.
 // A value with a line break in its quotes is skipped, not half read: `isOpen` says whether a quote closes on a later line. One
 // that nothing closes was forgotten or cut off, and the value is the rest of the line. Read by hand, as one pattern for all of
 // this took a minute on a crafted line: 200 values at most, the end of each looked for at 300 quotes and not far past the first.
@@ -61,7 +61,7 @@ const lineValues = (l: string, isOpen: (quote: string) => boolean, most = 200) =
   // no key stands in a comment, and a shell knows a `#` in quotes from one
   const note = l.includes('#') ? noteAt(l) : l.length
   let last = note ?? l.length
-  const all: EnvValue[] = [], at = (re: RegExp, i: number) => { re.lastIndex = i; return re.test(l) }
+  const all: EnvValue[] = [], at = (re: RegExp, i: number) => { re.lastIndex = i; return re.test(l) }, after = (i: number) => { at(NEXT, i); return NEXT.lastIndex }
   // until a quote is left open: no shell reads the rest as it stands
   let isShell = true
   for (let i = 0; i < last && all.length < most;) {
@@ -86,7 +86,7 @@ const lineValues = (l: string, isOpen: (quote: string) => boolean, most = 200) =
     const isAssigned = isShell && /\w=$/.test(l.slice(start - 2, start)), word = isAssigned ? wordAt(l, start) : undefined
     if (isAssigned && !word) isShell = false
     // a shell ends it at a `&` or a bracket too, but where nothing else in it is a shell's, as in a URL, that is no end
-    const shells = () => { if (word && !word.isRun && !(/[&|<>()]/.test(l[word.to] ?? '') && l.startsWith(word.value, start))) put(word.value, word.isKept && REF.test(word.value)) }
+    const shells = () => { if (word && !word.isRun && !(/[&|<>()]/.test(l[word.to] ?? '') && l.slice(start, word.to) === word.value)) put(word.value, word.isKept && REF.test(word.value)) }
     if (q !== '"' && q !== "'" && !at(TICKED, from)) {
       const hash = q === '#' ? 0 : l.slice(from).search(/\s#/), rest = l.slice(from, hash < 0 ? undefined : from + hash).trimEnd()
       if (hash >= 0 && note === undefined && !(word && word.to > from + hash)) last = from + hash
@@ -94,9 +94,8 @@ const lineValues = (l: string, isOpen: (quote: string) => boolean, most = 200) =
       whole(rest.replace(/;$/, ''))
       plain(rest.slice(0, stop?.index))
       shells()
-      if (word) i = word.to
-      else if (stop) i = from + stop.index + stop[0].length
-      else break
+      if (!word && !stop) break
+      i = word ? after(word.to) : from + stop!.index + stop![0].length
       continue
     }
     // the quote that may close it, and the first with no backslash before it
@@ -118,13 +117,10 @@ const lineValues = (l: string, isOpen: (quote: string) => boolean, most = 200) =
     let far = end
     while (far > 0 && l[far - 1] === '\\' && left-- > 0) far = l.indexOf(q, far + 1)
     if (far > end && at(LAST, far + 1)) quoted(far)
-    if (!end || closing !== end) {
-      whole(l.slice(from, note).trimEnd())
-      if (closing) quoted(closing)
-    }
+    if (!end || closing !== end || (!at(LAST, end + 1) && (!isAssigned || l.slice(from, end).includes('#')))) whole(l.slice(from, note).trimEnd())
+    if (closing && closing !== end) quoted(closing)
     shells()
-    if (word) i = word.to
-    else { at(NEXT, (closing || end) + 1); i = NEXT.lastIndex }
+    i = after(word ? word.to : (closing || end) + 1)
   }
   // one that only has more backslashes before its symbols than another is found by that
   return all.filter(x => { const bare = x.value.includes('\\') ? x.value.replace(/\\(?=\W)/g, '') : x.value; return bare === x.value || !all.some(y => y.key === x.key && y.value === bare) })

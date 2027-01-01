@@ -18,13 +18,16 @@ const secretsOf = token => [0, 5, 9].map(n => token.slice(n) + token.slice(0, n)
 const envOf = ([token, word], port = 3000, [, key, password] = secretsOf(token)) => `# settings\nPORT=${port}\nLOG_LEVEL=info\nNEW_TOKEN=${token}\nDB_PASSWORD=${word}\nDSN_TOKEN=https://${key}@o1.example.com:443/1\nTOKEN_URL=https://app.user:${password}@api.example.com:8443/v1\nAPP_NAME=portal\nREGION=eu-west-1\nCACHE_TTL=300\n`
 
 // What gets at another machine, a container or another user, for tests: each runs its command in a folder under `top`, whose files it
-// calls /srv/…, and `docker exec` has the values of its .env as variables. The folder to put first on the PATH.
+// calls /srv/…, and `docker exec` has the values of its .env as variables. A shell of Windows, and `ssh win`, prints the file that its
+// command ends with, `type C:\app\.env`, and `docker logs` the file out.log. The folder to put first on the PATH.
 export const elsewhere = (top, files) => {
   const far = path.join(top, 'far'), bin = path.join(top, 'bin')
   for (const [p, s] of Object.entries(files)) { const at = path.join(far, 'srv', p); fs.mkdirSync(path.dirname(at), { recursive: true }); fs.writeFileSync(at, s) }
   fs.mkdirSync(bin, { recursive: true })
   fs.writeFileSync(path.join(bin, 'ssh'), `#!/bin/bash
 far='${far}' name=\${0##*/}
+win() { local f="$*"; f=\${f##* }; f=\${f//[\\"\\']/}; f=\${f//\\\\//}; sed 's/$/\\r/' "$far/srv\${f#C:}"; exit; }
+case "$name $*" in cmd.exe*|powershell.exe*|'ssh win type '*) win "$@";; 'docker logs '*) cat "$far/srv/app/out.log"; exit;; esac
 if [ $name = scp ]; then from=\${1#*:}; exec cp "\${from//\\/srv/$far/srv}" "$2"; fi
 [ "$name $1" = 'docker ps' ] && { echo app; exit; }
 [ $name = docker ] && shift
@@ -35,7 +38,7 @@ case $name in docker) set -a; . ./.env; set +a;; ssh) [ $# = 0 ] || set -- bash 
 [ $# = 0 ] && set -- bash
 case "$*" in bash|sh|'bash -s'|'bash -c bash'*) sed "s#/srv#$far/srv#g" | "$@";; *) "\${@//\\/srv/$far/srv}";; esac 2>&1 | sed "s#$far##g"
 `, { mode: 0o755 })
-  for (const n of ['sudo', 'docker', 'scp']) fs.symlinkSync('ssh', path.join(bin, n))
+  for (const n of ['sudo', 'docker', 'scp', 'cmd.exe', 'powershell.exe']) fs.symlinkSync('ssh', path.join(bin, n))
   return bin
 }
 const NOW = { 'apps/web/.env': 'PORT=3000\nLOG_LEVEL=info\nAPP_NAME=portal\nREGION=eu-west-1\n', 'apps/api/.env': 'PORT=4000\nLOG_LEVEL=debug\n' }
@@ -53,6 +56,10 @@ const NAMED = ['git show START:apps/old/.env', 'git cat-file -p START:apps/old/.
   // one on another machine, of another user or in a container, by what the shell there has itself, and a copy of one
   'ssh web cat /srv/app/.env', "ssh web 'while read -r l; do echo \"$l\"; done < /srv/app/.env'", "sudo bash -c 'mapfile -t a < /srv/app/.env; printf \"%s\\n\" \"${a[@]}\"'", "docker exec app sh -c '. /srv/app/.env; echo \"NEW_TOKEN=$NEW_TOKEN\"; echo \"DB_PASSWORD=$DB_PASSWORD\"'", "echo 'cat /srv/app/.env' | ssh web", 'scp web:/srv/app/.env c.yml; cat c.yml; rm c.yml',
   `ssh -o "StrictHostKeyChecking no" web 'cat /srv/app/.env'`, `docker exec -e "A=b c" app sh -c 'cat /srv/app/.env'`, 'sudo dd if=/srv/app/.env of=c.txt status=none; cat c.txt; rm c.txt',
+  // on Windows
+  'cmd.exe /c "type C:\\app\\.env"', "cmd.exe /d /c type 'C:\\app\\.env'", 'powershell.exe -NoProfile -Command "Get-Content C:\\app\\.env"', "powershell.exe -c 'gc -Raw C:\\app\\.env'", "ssh win 'type C:\\app\\.env'",
+  // by a hash that git is asked for first
+  "git cat-file -p $(git ls-tree START apps/old/.env | awk '{print $3}')", 'h=$(git rev-parse START:apps/old/.env); git show $h', 'git rev-parse START:apps/old/.env | git cat-file --batch',
   // where another command only gives a name, or lists some
   'docker exec $(docker ps -qf name=app) cat /srv/app/.env', 'C=$(docker ps -q | head -1); docker exec "$C" cat /srv/app/.env', 'docker ps; docker exec app cat /srv/app/.env', 'for h in $(head -1 <<< web); do ssh $h cat /srv/app/.env; done', 'ssh web ls -a /srv/app; ssh web cat /srv/app/.env',
   // held against another by way of a file or under a label
