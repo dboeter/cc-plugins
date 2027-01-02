@@ -16,7 +16,7 @@ registerHooks({ resolve: (name, context, next) => next(/^\.\/[\w-]+$/.test(name)
 
 const PH = '${' + 'REDACT_7:?KEY}', ESC = '${!' + 'REDACT_7:?KEY}'
 // values that mean something to bash, or run on into what stands before them
-const VALUES = ['W0rd-9x', "it's-4Secret", 'Pa$$w0rd9x', 'ab$HOME-12cd', 'ab"cd-12ef', 'ab\\\\cd-12ef', 'x$(echo RAN)9a', 'x$(kill -9 $$)9a', 'x[$(kill -9 $$)]', 'x`kill -9 $$`9a', 'x`kill -9 $$ #', '1)) ; echo RAN; ((1', 'a`echo RAN`b', `it's"$x`, 'a b  c', '*', '[a-z]*', 'x;y&z|a>b<c(d)', '#x y', '{a,b}', '~', 'E', 'a\nE\necho RAN\nb', 'X\necho RAN', 'echo RAN\nE', 'E) ; echo RAN; (true', 'X) ; echo RAN; (true', 'E \\\nX\necho RAN', 'a\\\nb', 'x\\', '-x\t1', '!!', '41', '5', 'ot', 'a.b+c', 'p(1|^x$', 'p&q', '%p[1]s?', 'x=1', 'a+=b', 'dG9rZW4x==', 'abc', '-eq', 'then']
+const VALUES = ['W0rd-9x', "it's-4Secret", 'Pa$$w0rd9x', 'ab$HOME-12cd', 'ab"cd-12ef', 'ab\\\\cd-12ef', 'x$(echo RAN)9a', 'x$(kill -9 $$)9a', 'x[$(kill -9 $$)]', 'x`kill -9 $$`9a', 'x`kill -9 $$ #', '1)) ; echo RAN; ((1', 'a`echo RAN`b', `it's"$x`, 'a b  c', '*', '[a-z]*', 'x;y&z|a>b<c(d)', '#x y', '{a,b}', '~', 'E', 'a\nE\necho RAN\nb', 'X\necho RAN', 'echo RAN\nE', 'E) ; echo RAN; (true', 'X) ; echo RAN; (true', 'E \\\nX\necho RAN', 'a\\\nb', 'x\\', '-x\t1', '!!', '41', '5', 'ot', 'a.b+c', 'p(1|^x$', 'p&q', '%p[1]s?', 'x=1', 'a+=b', 'dG9rZW4x==', 'abc', '-eq', 'then', 'export', 'let', 'readonly', `it's"\\`]
 // The word in a value's place, a dot in front so bash reads none of it as part of the `$x`, `$$` or `~` before it. Behind a
 // backslash it has a `$` in front, as the placeholder has: outside single quotes the backslash goes with it.
 const WORD = '.WORD.', BEHIND = '$.BEHIND.'
@@ -75,7 +75,7 @@ const maker = seed => {
           'echo $((x))', 'a=([$x]=1)', 'a=([ $x ]=1)', 'a+=(b [$x]=1)', 'echo "${a[$x]}"', `a=(1 2); echo "\${${pick(['HOME', 'a[0]', 'a[@]', 'a[-1]', '1', '@', '*', '#', '?', '$', '-', '_'])}${pick([':x', ':0:x', ': -x', ':$x'])}}"`, 'echo "${x@P}"', 'for ((i=x; i<1; i++)); do :; done', 'OPTIND=$x', 'PS4=$x; set -x; :; set +x', 'compgen -W "$x" z'])}; echo `
       },
       // where bash tells by the letters of a word what it is, before it puts in what a variable holds
-      () => { const at = pick(['', '', 'a', '-', p]); return pick([`; ${at}${p}${pick(['', '=1', '+=1', '[0]=1', 'b', '/x=1'])} echo hi; echo `, `; y=1 ${at}${p} echo hi; echo `, `; (${at}${p}${pick(['', ' '])}() { echo in; }; abc; aabc); echo `, `; (function ${p} { echo in; }; abc); echo `, `; for ${p} in 1 2; do echo in; done; echo `, `; [[ ${pick(['1 ', ''])}${at}${p}${pick([' 1', ''])} ]] && echo same; echo `, `; y='1 2'; export ${at}${p}=$y; echo `, `; if ${p} echo hi; then echo in; fi; echo `, `; z=(${at}${p} b); echo \${#z[@]}; echo `]) },
+      () => { const at = pick(['', '', 'a', '-', p]); return pick([`; ${at}${p}${pick(['', '=1', '+=1', '[0]=1', 'b', '/x=1'])} echo hi; echo `, `; y=1 ${at}${p} echo hi; echo `, `; (${at}${p}${pick(['', ' '])}() { echo in; }; abc; aabc); echo `, `; (function ${p} { echo in; }; abc); echo `, `; for ${p} in 1 2; do echo in; done; echo `, `; [[ ${pick(['1 ', ''])}${at}${p}${pick([' 1', ''])} ]] && echo same; echo `, `; y='1 2'; export ${at}${p}=$y; echo `, `; y='1 2'; ${at}${p} n=$y; echo "[$n]"; echo `, `; ${at}${p} n=(1 2); echo "\${n[1]}"; echo `, `; if ${p} echo hi; then echo in; fi; echo `, `; z=(${at}${p} b); echo \${#z[@]}; echo `]) },
       // a `$$` before a bracket, which bash reads on past in quotes
       () => `"${pick(['$$', '$$$$', 'a$$', '\\$$', '$$\\\n'])}${pick(['{x:-', '{1..', '(echo ', '((1+', '[1+'])}${pick(['', '"', "'"])}${p}${pick(['', '"', "'"])}${pick(['}', ')', '))', ']', ''])}"`,
       () => { const q = whole ? '"' : ''; return pick([`${q}$((echo ${part(p, 3)}) | cat)${q}`, `; ((echo ${part(p, 3)}) | cat); echo `, `${q}$((cat <<E\n${some(p, 2)}\nE\n) | cat)${q}`]) },
@@ -108,7 +108,7 @@ export const inTurn = (todo, each) => Promise.all(Array.from({ length: os.availa
 
 // whether a bare `declare` or `export` printed all variables: one has the value, and one the text of the command, which differs between the
 // ways to run it
-const isListing = ran => /^(?:BASH_EXECUTION_STRING=|declare -x PATH=)/m.test(ran?.out ?? '')
+const isListing = ran => /^BASH_EXECUTION_STRING=|declare -x PATH=/m.test(ran?.out ?? '')
 
 // the commands shell.ts reads otherwise than bash does, and how many it was sure of
 export async function fuzz({ plugin, seed, count }) {
@@ -138,8 +138,9 @@ export async function fuzz({ plugin, seed, count }) {
     for (const how of Object.keys(forms)) if (forms[how] !== undefined) sure[how]++
     if (Object.values(forms).every(f => f === undefined)) continue
     // In arithmetic, as an array's index, the plain word is worked out as another text than the value. The command as it is written
-    // tells there what a value gives, where redact runs it like that, and else only that nothing in it runs.
-    const isSum = /\bsum\b[^]*REDACT|(?:[ ;{]a\[|=\(\[|\$\[|\[\[ (?![^\]\n]*=~)|let "n=|-i n=)[^\]\n]*REDACT|\$\(\((?:1\+[^)\n]*|[(]?(?:echo|cat)[^]*)REDACT|\$\[1\+(?:\n|\$\()[^]*REDACT/.test(cmd)
+    // tells there what a value gives, where redact runs it like that, and else only that nothing in it runs. So it does of a value that is a
+    // command of bash's own, which no plain word is.
+    const isSum = /^(?:export|let|readonly)$/.test(v) || /\bsum\b[^]*REDACT|(?:[ ;{]a\[|=\(\[|\$\[|\[\[ (?![^\]\n]*=~)|let "n=|-i n=)[^\]\n]*REDACT|\$\(\(\s*(?:1\+[^)\n]*|[(]?(?:echo|cat)[^]*)REDACT|\$\[1\+(?:\n|\$\()[^]*REDACT/.test(cmd)
     if (isSum) {
       checks.push(async () => {
         const want = forms.inVariable === cmd ? await run(cmd, v) : undefined
@@ -201,8 +202,9 @@ export async function unseen({ plugin, seed, count }) {
   await inTurn(Array.from({ length: count }, make), async cmd => {
     const files = await got(cmd), seen = new Set(commandsIn(cmd).filter(c => c.words.includes('cat')).flatMap(c => c.words)), not = files.filter(f => !seen.has(f))
     ran += files.length
-    // of one with an error in it, bash runs what it still can, as if the rest had ended
-    if (not.length && await isValid(cmd)) missed.push(JSON.stringify({ cmd, not }))
+    // Of one with an error in it, bash runs what it still can, as if the rest had ended. And in a `"${x:-'$(…)'}"` it takes the `$'` of a `$'\''`
+    // for a `$` and a quote.
+    if (not.length && !/:-[^}]*'\$\([^]*\$'[^']*\\'/.test(cmd) && await isValid(cmd)) missed.push(JSON.stringify({ cmd, not }))
   })
   return { missed, ran }
 }
@@ -212,7 +214,10 @@ const liner = seed => {
   const { upTo, pick } = random(seed)
   const BITS = ['abc', 'Sup3rS3cr', 'X9y8Z7', 'hunter', '-', '/', '.', ',', '!', '=', ':', '#', ' #', ' ', '  ', ';', '; ', ' && ', '&', '|', '(', ')', '<', '>', '\\', '\\\\', '\\"', "\\'", '\\$', '\\ ', '\\`', '"', "'", '`', '$', '{', '}', '*', '\t']
   const bits = (max, but = /^$/) => Array.from({ length: 1 + upTo(max) }, () => pick(BITS)).filter(b => !but.test(b)).join('')
-  const piece = () => pick([() => bits(3), () => bits(3), () => `"${bits(4, /^"$/)}"`, () => `'${bits(4, /^\\?'$/)}'`, () => `$'${bits(3, /^(?:'|\\)$/)}'`])()
+  // a variable that has no value, each another one, with a text for it
+  let nth = 0
+  const given = () => `\${X${nth++ % 90}${pick([':-', '-', ':=', ':-', ':?'])}${bits(2, /["'`{}$\\]/)}}`
+  const piece = () => pick([() => bits(3), () => bits(3), given, () => `"${bits(1, /^"$/)}${given()}"`, () => `"${bits(4, /^"$/)}"`, () => `'${bits(4, /^\\?'$/)}'`, () => `$'${bits(3, /^(?:'|\\)$/)}'`])()
   const one = key => `${pick(['', '', 'export '])}${key}${pick(['=', '=', '=', '=', '= ', ' = ', ': '])}${Array.from({ length: 1 + upTo(3) }, piece).join('')}`
   return () => one('KEY') + (upTo(4) ? '' : pick(['; ', ' ', ' && ', ';']) + one('OTHER'))
 }
@@ -239,13 +244,14 @@ export async function misread({ plugin, seed, count }) {
   const make = liner(seed), lines = Array.from({ length: count }, make), byBash = await sourced(lines), wrong = [], read = { bash: 0, node: 0, dotenv: 0, python: 0 }
   lines.forEach((line, i) => {
     const known = envValues(line)
-    // Whether the values redact knows leave no more of one than its quotes and a letter or two. A known value is found with
-    // backslashes in it too.
-    const bare = s => s.replaceAll('\\', '')
+    // Whether the values redact knows leave no more of one than its quotes, the name of a variable and a letter or two. A known value is found
+    // with backslashes in it too.
+    const bare = s => s.replaceAll('\\', '').replace(/\$\{X\d+/g, '${')
     const isKnown = (key, value) => known.filter(x => x.key === key && isEnvSecret('PASSWORD', x.value, x.isLiteral)).map(x => bare(x.value)).sort((a, b) => b.length - a.length).reduce((rest, x) => rest.split(x).join('\n'), bare(value)).replace(/[^A-Za-z0-9]/g, '').length < 3
     // A `$` or a backtick that no quotes keep is another text once bash ran the line, one that a backslash ends goes on on the next,
-    // and `KEY = a` runs a command. What stands for a `>(…)` is a file that bash makes.
-    const isLive = /[<>]\(/.test(line) || /[$`]/.test(line.includes('"') ? line : line.replace(/\\[^]|\$'(?:[^'\\]|\\.)*'|'[^']*'/g, '')) || /\\$/.test(line) || !/KEY=\S/.test(line)
+    // and `KEY = a` runs a command. What stands for a `>(…)` is a file that bash makes. Of a `${…}` behind a backslash or in single quotes
+    // beside one that is not, redact knows no text in which the one is as it stands and the other worked out.
+    const own = line.replace(/\$\{X\d+:?[-=][^{}$`]*\}/g, 'x'), isLive = /[<>]\(|\\\$\{X|'[^']*\$\{X[^]*\$\{X|\$\{X[^]*'[^']*\$\{X/.test(line) || /[$`]/.test(own.includes('"') ? own : own.replace(/\\[^]|\$'(?:[^'\\]|\\.)*'|'[^']*'/g, '')) || /\\$/.test(line) || !/KEY=\S/.test(line)
     // Two keys on a line, a `;` or what looks like a key behind quotes, and a `$'…'` are a shell's alone. A backtick that nothing closes
     // starts a command, or a text in quotes, and redact takes it for one of them by the blanks in it, as it does what looks like a `$(…)`.
     const others = /OTHER|\$'|KEY=.*['"]\s+\w+=|['"`]\s*(?:;|&&|\|\|)|[=:]\s*["']?(?:`|\$\()/.test(line) ? {} : { node: parseEnv(line), dotenv: dotenv(line), python: python(line) }
@@ -254,7 +260,7 @@ export async function misread({ plugin, seed, count }) {
       // node ends a value at an escaped quote, and leaves its backslash; in a URL a `&` or a bracket ends none, as it does in bash,
       // which takes a bracket at the start for an array
       if ((by === 'node' && value?.endsWith('\\')) || (by === 'bash' && (/^[&|<>()]/.test(line.split(`${key}=${value}`)[1] ?? '') || line.includes(`${key}=(`)))) continue
-      if (!value || value.includes('\n') || /^\$[A-Za-z_]+$/.test(value) || !isEnvSecret('PASSWORD', value.replace(/\W/g, ''))) continue
+      if (!value || value.includes('\n') || /^\$[A-Za-z_]+$/.test(value) || !isEnvSecret('PASSWORD', value.replace(/\$\{X\d+:\?[^}]*\}|\$\{X\d+|\W/g, ''))) continue
       read[by]++
       if (!isKnown(key, value)) wrong.push(JSON.stringify({ line, by, key, value, known: known.filter(x => x.key === key).map(x => x.value) }))
     }

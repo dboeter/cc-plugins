@@ -46,7 +46,7 @@ export const composeEnvFiles = (text: string) => {
 // this took a minute on a crafted line: 200 values at most, the end of each looked for at 300 quotes and not far past the first.
 // `isLiteral`: in quotes that keep a `$` or a backtick as it is, though it reads as REF.
 export type EnvValue = { key: string; value: string; isLiteral?: boolean }
-const KEY = /\s*(?:export\s+)?([A-Za-z_][\w.-]*)(?:\s*=\s*|:\s+)/y
+const KEY = /\s*(?:export\s+)?(\d*[A-Za-z_][\w.-]*)(?:\s*=\s*|:\s+)/y
 const AFTER = /\s*(?:$|[;#]|&&|\|\||(?<=\s)(?=(?:export\s+)?[A-Za-z_][\w.-]*=))/y
 const END = /(?<!\s)\s*(?:;|&&|\|\||(?<=\s)(?=(?:export\s+)?[A-Za-z_][\w.-]*=))/
 const NEXT = /\s*(?:;|&&|\|\|)?/y
@@ -55,8 +55,14 @@ const MORE = /(?<!\s)\s*(?:(?:;|&&|\|\|)\s*|(?<=\s))(?=(?:export\s+)?[A-Za-z_][\
 const COMMENT = /\s*#/y, LAST = /\s*(?:#|$)/y
 // Dotenv's third quote. A shell runs what stands in it, so one with a blank, or with no digit, is a command.
 const TICKED = /`(?=[^`\s\d]*\d)[^`\s]*`/y
-// what a variable is where it has no value yet: `${DB_PASSWORD:-hunter2}`
-const DEFAULT = /^\$\{\w+:?[-=]([\s\S]*)\}$/
+// The text that the file gives a variable, where that has no value yet, `${DB_PASSWORD:-hunter2}`, or has one (`:+`): all of a value, or parts of
+// one, the inner ones first. Quotes around that text are none of it.
+const DEFAULT = /^\$\{\w+:?[-=+]((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*)\}$/, INNER = /\$\{\w+:?[-=+]((?:[^{}$]|\$(?!\{)|\$\{\w+\})*)\}/g
+const filled = (text: string) => {
+  if (!text.includes('${')) return text
+  for (let left = 5, was = ''; left-- && text !== was;) { was = text; text = text.replace(INNER, (_, s: string) => s.replace(/^(["'])([\s\S]*)\1$/, '$2')) }
+  return DEFAULT.exec(text)?.[1] ?? text
+}
 const lineValues = (l: string, isOpen: (quote: string) => boolean, most = 200) => {
   // no key stands in a comment, and a shell knows a `#` in quotes from one
   const note = l.includes('#') ? noteAt(l) : l.length
@@ -76,8 +82,7 @@ const lineValues = (l: string, isOpen: (quote: string) => boolean, most = 200) =
     // `$'…'` is a shell's quote too
     const start = KEY.lastIndex, from = start + (l.startsWith("$'", start) ? 1 : 0), q = l[from]!, had = all.length
     const put = (text: string, isLiteral = false) => {
-      const value = isLiteral ? text : DEFAULT.exec(text)?.[1] ?? text
-      if (!all.slice(had).some(x => x.value === value)) all.push({ key, value, ...isLiteral && { isLiteral } })
+      for (const value of text.includes('${') ? new Set([(isLiteral ? undefined : DEFAULT.exec(text)?.[1]) ?? text, filled(text)]) : [text]) if (!all.slice(had).some(x => x.value === value)) all.push({ key, value, ...isLiteral && { isLiteral } })
     }
     // as dotenv has it: up to a comment, at a ` #` or at any, and then without the quotes around all of it
     const plain = (text: string) => { const hash = text.indexOf('#', 1); for (const x of hash < 0 ? [text] : [text, text.slice(0, hash).trimEnd()]) put(x.replace(/^(["'])([\s\S]*)\1$/, '$2')) }
@@ -86,7 +91,7 @@ const lineValues = (l: string, isOpen: (quote: string) => boolean, most = 200) =
     const isAssigned = isShell && /\w=$/.test(l.slice(start - 2, start)), word = isAssigned ? wordAt(l, start) : undefined
     if (isAssigned && !word) isShell = false
     // a shell ends it at a `&` or a bracket too, but where nothing else in it is a shell's, as in a URL, that is no end
-    const shells = () => { if (word && !word.isRun && !(/[&|<>()]/.test(l[word.to] ?? '') && l.slice(start, word.to) === word.value)) put(word.value, word.isKept && REF.test(word.value)) }
+    const shells = () => { if (word && !word.isRun && !(/[&|<>()]/.test(l[word.to] ?? '') && l.slice(start, word.to) === word.value && !word.value.includes('${'))) put(word.value, word.isKept && isRef(word.value)) }
     if (q !== '"' && q !== "'" && !at(TICKED, from)) {
       const hash = q === '#' ? 0 : l.slice(from).search(/\s#/), rest = l.slice(from, hash < 0 ? undefined : from + hash).trimEnd()
       if (hash >= 0 && note === undefined && !(word && word.to > from + hash)) last = from + hash
@@ -108,7 +113,7 @@ const lineValues = (l: string, isOpen: (quote: string) => boolean, most = 200) =
       if ((!isSlashed || !end) && at(AFTER, j + 1)) { end = j; if (!isSlashed) break }
     }
     // as a shell or most dotenv readers take it: an escaped quote or backslash is itself, a `\n` stays
-    const quoted = (to: number) => { const text = l.slice(from + 1, to), value = q === '"' ? text.replace(/\\(["\\$`])/g, '$1') : text.replaceAll("\\'", "'"); put(value, (q !== '"' || text[0] === '\\') && REF.test(value)) }
+    const quoted = (to: number) => { const text = l.slice(from + 1, to), value = q === '"' ? text.replace(/\\(["\\$`])/g, '$1') : text.replaceAll("\\'", "'"); put(value, (q !== '"' || text[0] === '\\') && isRef(value)) }
     if (!end && !closing && !word) {
       if (!isOpen(q) && !l.includes('-----BEGIN ', from)) { quoted(l.length); plain(l.slice(from + 1).trimEnd()) }
       break
@@ -125,10 +130,18 @@ const lineValues = (l: string, isOpen: (quote: string) => boolean, most = 200) =
   // one that only has more backslashes before its symbols than another is found by that
   return all.filter(x => { const bare = x.value.includes('\\') ? x.value.replace(/\\(?=\W)/g, '') : x.value; return bare === x.value || !all.some(y => y.key === x.key && y.value === bare) })
 }
-// A value that only names another (`${OTHER}`, `$OTHER`) or runs a command (`$(cat key)`, an `.envrc`'s) holds no secret of its
-// own. No name has a digit but at its end, or it is in capitals, so `$uperS3cret` is a value: a dotenv reader takes it as it is.
-// So is what starts as a command, but neither ends as one nor has a word behind the first.
-const REF = /^\$(?:\{\w+\}|[A-Z_][A-Z0-9_]*|[A-Za-z_]+\d{0,2})$|^\$\((?:[\s\S]*\)|\S*\s)|^`(?:[^`]*`|\S*\s)/
+// A value that only names others (`${OTHER}`, `${OTHER:?not set}`, `${A}-${B}`, `$OTHER`) or runs a command (`$(cat key)`, an `.envrc`'s) holds
+// no secret of its own. No name has a digit but at its end, or it is in capitals, so `$uperS3cret` is a value: a dotenv reader takes it as
+// it is. So is what starts as a command, but neither ends as one nor has a word behind the first.
+const REF = /^\$(?:[A-Z_][A-Z0-9_]*|[A-Za-z_]+\d{0,2})$|^\$\((?:[\s\S]*\)|\S*\s)|^`(?:[^`]*`|\S*\s)/
+const REFS = /\$\{[!#]?\w+(?:\[[^\]{}]*\])?(?:(?:[#%\/^,@]|:?\?|:[ \d])[^{}]*)?\}/g
+const isRef = (value: string) => REF.test(value) || !ALNUM.test(filled(value).replace(REFS, ''))
+// A value with no more than it says itself: a plain word for each other that it names, and in a URL no user or password that is one.
+const itself = (value: string) => {
+  if (!value.includes('$')) return value
+  const text = filled(value).replace(REFS, '\0')
+  return (text.includes('://') ? text.replace(/\$[A-Z_][A-Z0-9_]*(?!\w)/g, '\0').replace(/(:\/\/)(?:[^\s\/?#:@]*:)?\0+@/g, '$1') : text).replaceAll('\0', 'x')
+}
 // The words of a key: DB_PASSWORD, db.password, dbPassword, and a number at a word's end apart (DB_PASSWORD2).
 const wordsOf = (key: string) => key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase().split(/[_.-]+/).flatMap(w => /^(?:BASE|B|SHA|MD|S|H|V)\d+$/.test(w) ? [w] : w.split(/(?<=[A-Z])(?=\d+$)/)).filter(Boolean)
 // What a key's last word says of its value; the words after it that say which one it is
@@ -220,8 +233,8 @@ const PLAIN_NAME = /^[a-z0-9]+(?:[._-][a-z0-9]+){0,7}$/
 // a URL that is no plain address, a password in a connection string or behind a user's name, a run
 // of characters no word or name has, or one with every kind of character in it.
 const looksSecret = (words: readonly string[], value: string): boolean => {
-  const v = value.replace(/@sha256:[0-9a-f]{64}$/, '') // a container image's digest
-  if (new RegExp(EXAMPLES[0]!.pattern).test(v) || /-----BEGIN [A-Z ]*PRIVATE KEY/.test(v)) return true
+  if (new RegExp(EXAMPLES[0]!.pattern).test(value) || /-----BEGIN [A-Z ]*PRIVATE KEY/.test(value)) return true
+  const v = itself(value).replace(/@sha256:[0-9a-f]{64}$/, '') // a container image's digest
   if (/^(?:https?|wss?|postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|amqps?):\/\//.test(v)) return v.includes(',') ? v.split(',').some(x => looksSecret(words, x.trim())) : !isBenignUrl(v)
   if (CREDENTIALS.test(v) || /(?:password|passwd|pwd|secret|token|api_?key)=[^\s;&]{4,}/i.test(v)) return true
   // user:password, where the name says so or the second part can't be an image's tag or a port
@@ -239,7 +252,7 @@ const COMMON = /^(?:development|production|postgresql|elasticsearch|administrato
 // such as `postgres` would be masked everywhere. Under any other, one that looks like a secret.
 const WEAK_MIN = 10
 export const isEnvSecret = (key: string, value: string, isLiteral = false) => {
-  if (holdsPh(value) || (!isLiteral && REF.test(value)) || !ALNUM.test(value)) return false
+  if (holdsPh(value) || (!isLiteral && isRef(value)) || !ALNUM.test(value)) return false
   const words = wordsOf(key)
   if (saysSecret(words)) return strong(value) || (value.length >= WEAK_MIN && !COMMON.test(value))
   if ((saysWhich(words) && strong(value)) || (words.some(w => SECRET_WORD.test(w) || w === 'AUTH') && isPlainlyOne(value))) return true

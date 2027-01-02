@@ -84,8 +84,15 @@ test('telling takes no time to speak of, for a long pattern too', { timeoutMs: 1
   const letters = [...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'].join('|'), keys = Array.from({ length: 300 }, (_, i) => `key${i}`).join('|')
   for (const [src, is] of [
     [LOOSE[0]![0], true], ['(?:a|b|c|d|e|f)+='.repeat(30), false], ['(?:(?:(?:\\w+,)*\\w+;)*\\w+\\s)+=', false], ['(?:[a-z]{1,9}[-_ ]?){2,40}:'.repeat(8), true],
-    ['(?:a|b|c|d|e|f)+='.repeat(1000), false], [`(?:${'(?:'.repeat(13)}\\w-${'){3}'.repeat(13)}\\s)+=`, false], ['(?:\\w{100000}-)+=', false], [`(?:${[1, 2, 3, 4, 5].map(n => `-(?:${letters})*${n}`).join('|')})+=`, false], [`(?: (?:${keys}))+=`, false],
+    ['(?:a|b|c|d|e|f)+='.repeat(1000), false], ['(?:\\w{100000}-)+=', false], [`(?:${[1, 2, 3, 4, 5].map(n => `-(?:${letters})*${n}`).join('|')})+=`, false], [`(?: (?:${keys}))+=`, false],
+    // a list of words in front of a group is none of it, and one in it is told like any other
+    [`(?:${keys})\\s(?:\\w+\\s?)+=`, true], [`(?:${keys})\\s(?:\\w+\\s){1,20}=`, false], [`\\b(?:${keys})\\b(?:\\w+\\s?)+=`, true], [`(?:(?:${keys})=\\S+\\s)+end`, false], [`(?:(?:${keys})=\\S+\\s?)+end`, true],
+    // one that is too much to look at counts as loose, and is told at once as well
+    [`(?:${'(?:'.repeat(13)}\\w-${'){3}'.repeat(13)}\\s)+=`, true], [`(?:${'[a-z]?'.repeat(740)}\\d)+=`, true], [`(?:${Array.from({ length: 24 }, (_, i) => `${letters[2 * i]}{0,60}`).join('')}\\d)+=`, false], [`(?:${Array.from({ length: 700 }, (_, i) => letters[2 * (i % 26)]! + letters[2 * (i % 50)]!).join('|')})+!`, true],
   ] as const) { const t = Date.now(); expect([src.slice(0, 20), canMiss(src), Date.now() - t < 8000]).toEqual([src.slice(0, 20), is, true]) }
+})
+test('rounds that have to be there and can be empty are as many ways', () => {
+  for (const [src, is] of [['(?:a?){30}b', true], ['^(?:a?){30}b', true], ['(?:a?b?){12,}c', true], ['(?:a?){3}b', false], ['(?:a){30}b', false], ['(?:a?b){30}c', false], ['(?:a?){0,3}b', false], ['(?:a?){5,}b', false]] as const) expect([src, canMiss(src)]).toEqual([src, is])
 })
 test("redact's own examples and the README's rules can't miss", () => {
   for (const { pattern } of EXAMPLES) expect([pattern, canMiss(pattern)]).toEqual([pattern, false])

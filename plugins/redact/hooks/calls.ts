@@ -410,21 +410,51 @@ export const printedBy = (command: string, known: Values = new Map(), kindOf: (p
   // The env files whose hash git is asked for by what a command has in a word, in a variable or piped into it, `git show $(git rev-parse
   // HEAD~1:.env)`, also where what it is piped into picks the file, as `git ls-tree -r HEAD | grep .env` does. The hash of a commit, as
   // `git log` gives it, is one of more files.
-  // what is piped into one, or stands in its `< <(…)`
-  const before = (i: number) => { const from: number[] = []; for (let j = i; j > 0 && (all[j]!.isPiped || (j === i && all[j]!.from.includes('-'))); j--) from.push(j - 1); return from }
   const picks = ({ name, args }: Run) => /^(?:[efz]?grep|rg|ag|ack)$/.test(name) ? picksBy('grep', args).others : args
   const looksUp = all.flatMap((c, i) => {
-    if (c.name !== 'git' || !c.args.some(a => /^(?:rev-parse|rev-list|ls-tree|ls-files|hash-object)$/.test(a))) return []
+    if (c.name !== 'git' || !(c.args.some(a => /^(?:rev-parse|ls-tree|ls-files|hash-object)$/.test(a)) || (c.args.includes('rev-list') && c.args.some(a => a.startsWith('--objects'))))) return []
     const words = [...c.args]
     for (let j = i + 1; all[j]?.isPiped; j++) words.push(...picks(all[j]!))
     const files = words.filter(isEnv)
     return files.length ? [{ i, files }] : []
   })
+  // What each command has in a word or is given by a `<<<`, and for each variable the commands that say it: `h=$(…)`, `for h in $(…)`, `read h`,
+  // `printf -v h`, and for a `$1` a `set --` or a call of a function.
+  const inner = new Map<unknown, number[]>(), sayers = new Map<unknown, number[]>(), isTaker = (name: string) => /^(?:read|mapfile|readarray)$/.test(name)
+  const add = (to: Map<unknown, number[]>, key: unknown, n: number) => { const had = to.get(key); if (had) had.push(n); else to.set(key, [n]) }
+  if (looksUp.length) for (const [n, c] of found.entries()) {
+    const { name, args } = all[n]!
+    add(inner, c.within ?? c.feeds, n)
+    for (const [k, w] of c.words.entries()) add(sayers, /^(\w+)\+?=/.exec(w)?.[1] ?? (/^(?:for|select|-v)$/.test(c.words[k - 1] ?? '') || isTaker(name) ? w : ''), n)
+    if (functions.has(name) || (name === 'set' && args.length)) add(sayers, '1', n)
+  }
+  // what stands in a word of a command, or is given to it by a `<<<`, a pipe or a `< <(…)`, what a loop or a group is given, and its variables
+  const givenOf = (n: number) => [...inner.get(found[n]) ?? [], ...n > 0 && (all[n]!.isPiped || all[n]!.from.includes('-')) ? [n - 1] : []], toGroups = looksUp.length ? all.flatMap((c, n) => /^(?:done|fi|esac|\}|)$/.test(c.name) ? givenOf(n) : []) : []
+  const varsIn = (words: readonly string[]) => words.flatMap(w => [...w.matchAll(/\$\{?[!#]?(\w+|[@*])/g)].map(m => m[1]!)).filter(name => !/^_(?:taken)?$/.test(name)), takesNames = (args: readonly string[]) => args.some(a => /^--(?:batch|stdin)/.test(a) || a.includes(TAKEN))
+  // What a command or a variable comes from, and whether that is a file or nothing that this command says (`isLost`), as with `read h < hash.txt`.
+  type Step = { from: readonly (number | string)[]; isLost: boolean }
+  const steps = new Map<number | string, Step>()
+  const stepFrom = (x: number | string): Step => {
+    if (typeof x === 'string') {
+      const by = sayers.get(/^(?:\d+|[@*])$/.test(x) ? '1' : x) ?? [], isRead = by.map(n => isTaker(all[n]!.name)), own = by.map(givenOf)
+      return { from: [...new Set(by.flatMap((n, k) => isRead[k] ? own[k]!.length ? own[k]! : toGroups : [...own[k]!, ...varsIn(found[n]!.words)]))], isLost: by.length ? !toGroups.length && by.some((_, k) => isRead[k] && !own[k]!.length) : (vars.get(x) ?? ['$']).some(v => /[$`]/.test(v)) }
+    }
+    // git answers what it is asked, and any other command passes on what it is given
+    const { name, args } = all[x]!, from = givenOf(x), isEcho = ECHO.test(name)
+    return { from: isEcho ? [...from, ...varsIn(args)] : from, isLost: name !== 'git' && !isEcho && !from.length }
+  }
+  // The env files whose hash a command is given: of the lookups it leads back to, or of all of them where the trail is lost.
   const askedBefore = (i: number) => {
-    // its variables, and the commands that say one: `h=$(…)`, `for h in $(…)`, and `read h` with what it or the end of its loop takes in
-    const given = new Set([...all[i]!.args.join(' ').matchAll(/\$\{?(\w+)/g)].map(m => m[1]!)), says = (c: Command) => c.words.some((w, n) => given.has(/^(\w+)\+?=/.exec(w)?.[1] ?? '') || (c.words[n - 1] === 'for' && given.has(w)))
-    const isIn = all.some(c => c.name === 'read' && c.args.some(a => given.has(a))), from = new Set(all.flatMap((c, n) => n === i || (isIn && /^(?:read|done)$/.test(c.name)) ? before(n) : []))
-    return looksUp.filter(({ i: at }) => { const c = all[at]!.within; return from.has(at) || (!!c && (c === found[i] || says(c))) }).flatMap(x => x.files)
+    const given = givenOf(i), trail = new Set<number | string>([...given, ...varsIn(all[i]!.args)])
+    let isLost = !given.length && takesNames(all[i]!.args)
+    for (const x of trail) {
+      if (isLost) break
+      const step = steps.get(x) ?? stepFrom(x)
+      steps.set(x, step)
+      isLost = step.isLost
+      for (const y of step.from) trail.add(y)
+    }
+    return [...new Set(looksUp.filter(x => isLost || trail.has(x.i)).flatMap(x => x.files))]
   }
   for (const [i, c] of all.entries()) {
     const { word, name, args, from, isRoot, isPiped } = c, next = c.next && runs(c.next), isThere = THERE.test(name)
@@ -461,7 +491,7 @@ export const printedBy = (command: string, known: Values = new Map(), kindOf: (p
       if (READS.test(name) || COPIES.test(name) || isFar) put(isFar ? away : to, args.filter(isEnv))
       isMore = FOR_EACH.test(said) && !ranBy(args).every(isLineless); isNone = !isFar && !isMore && !VARIABLES.test(said) && !COPIES.test(name) && !SAYS.test(said)
     } else if (name === 'git' && !isFar) isNone = true
-    else if (name === 'git') { const x = gitFiles(args, isFile), names = args.some(a => a.startsWith('--batch')) ? givenTo(c, all[i - 1]).flatMap(t => t.split(/\s+/)) : x.names; own += put(away, others(names)) + (looksUp.length ? put(away, askedBefore(i)) : 0); isMore = x.isSource && !isOwn(names) && (!args.includes('archive') || !!picked); isNone = x.isElse }
+    else if (name === 'git') { const x = gitFiles(args, isFile), names = args.some(a => a.startsWith('--batch')) ? givenTo(c, all[i - 1]).flatMap(t => t.split(/\s+/)) : x.names; own += put(away, others(names)) + (looksUp.length && !x.isElse ? put(away, askedBefore(i)) : 0); isMore = x.isSource && !isOwn(names) && (!args.includes('archive') || !!picked); isNone = x.isElse }
     else if (PRINTS.test(name)) {
       const files = name === 'tr' ? from : filesOf(name, args), isWalk = !isPiped && isWalking(name, args), isFilter = !files.length && !isWalk
       own += put(to, others(files))

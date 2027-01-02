@@ -312,7 +312,9 @@ const runsIn = (cmd: string, values: readonly (string | undefined)[]) => RUNS.te
 const nameBefore = (s: string) => /(?<![\\$])(?:\\[\\$]|\$(?:\$|(?=\\)))*\$([A-Za-z_]\w*)$/.exec(s)?.[1]
 // a text with each line that ends in a backslash joined with the next
 const joined = (s: string) => s.replace(/(?<!\\)((?:\\\\)*)\\\n/g, '$1')
-const word = (v: string) => !v.includes("'") ? `'${v}'` : !LIVE.test(v) ? `"${v}"` : `'${v.replaceAll("'", "'\\''")}'`
+// A value as it stands in double quotes, and as a word of its own. Not as `'it'\''s'`: bash 5.3 takes a backslash outside quotes for nothing in an
+// array within `$(…)`, and the one in `$'it\'s'` too where that is in another.
+const inDouble = (v: string) => v.replace(/[$`"\\]/g, '\\$&'), word = (v: string) => v.includes("'") ? `"${inDouble(v)}"` : `'${v}'`
 // a word that starts with a `~`, which a value could make a person's folder
 const TILDE = /~[\w.+-]*$/
 // Behind the `=~` of `[[` bash reads what has no quotes as a regex, and a password with a `$` or a `(` in it is one that does not match itself.
@@ -320,9 +322,9 @@ const TILDE = /~[\w.+-]*$/
 const BEHIND_MATCH = /=~\s+(?:\\[^]|'[^']*'|"(?:[^"\\]|\\[^])*"|[^\s\\'"])*$/
 const isRegex = (near: string, v: string) => /[^\w\/:@%=-]/.test(v) && BEHIND_MATCH.test(near)
 // What bash tells by the letters of a word, before it puts in what a variable holds: a name that gets a value (`x=1`) or a body (`x()`), the
-// name behind `for` and its kin, a keyword, a pattern (`x@(a)`), and an operator in `[[`. A placeholder as written is none of these, so
-// neither is its value.
-const KEYWORDS = /^(?:if|then|elif|else|fi|time|for|in|until|while|do|done|case|esac|coproc|select|function)$/
+// name behind `for` and its kin, a keyword, a command that can have a name with its value or a list behind it (`export a=$b`), a pattern
+// (`x@(a)`), and an operator in `[[`. A placeholder as written is none of these, so neither is its value.
+const KEYWORDS = /^(?:if|then|elif|else|fi|time|for|in|until|while|do|done|case|esac|coproc|select|function|export|declare|typeset|local|readonly|alias|eval|let)$/
 const isMore = (near: string, v: string, next: string) => {
   const own = /[^\s;&|()<>]*$/.exec(near)![0].replace(PLAIN_PH, ''), all = own + v + joined(next.slice(0, 500))
   return (/^\w*$/.test(own) && /^\w+(?:\[[^]*?\])?\+?=/.test(all)) || /^[^\s;&|()<>]+(?<!\$)(?:\(|[ \t]+\([ \t]*\))/.test(all) || KEYWORDS.test(/^[^\s;&|()<>]*/.exec(all)![0])
@@ -410,10 +412,10 @@ export const filledIn = (cmd: string, held: (p: string) => string | undefined): 
     // a tab at a line's start would be lost to `<<-`
     if (v === undefined || (s.nest === 'sum' && !INERT.test(v)) || s.docs.some(d => d.tabs && v.includes('\t'))) return undefined
     if (s.how === 'raw') return { text: v }
-    if (s.how === 'sq') return { text: v.replaceAll("'", "'\\''") }
+    if (s.how === 'sq') return { text: v.replaceAll("'", `'"'"'`) }
     // an escape before it could go on into the value, as `\x4` does, or have bash leave out all that follows, as `\0` does: the value
     // gets quotes of its own there
-    if (s.how === 'ansi') return { text: (before.slice(before.lastIndexOf("$'")).includes('\\') ? "'$'" : '') + v.replace(/[\\']/g, '\\$&') }
+    if (s.how === 'ansi') return { text: v.includes("'") ? `'${word(v)}$'` : (before.slice(before.lastIndexOf("$'")).includes('\\') ? "'$'" : '') + v.replaceAll('\\', '\\\\') }
     const near = joined(before.slice(-500)), name = nameBefore(near)
     if (name !== nameBefore(before.slice(-500))) return undefined
     const isInert = INERT.test(v) && !name && !TILDE.test(near) && !isRegex(near, v)
@@ -424,7 +426,7 @@ export const filledIn = (cmd: string, held: (p: string) => string | undefined): 
     }
     if (s.how === 'sh') return { text: isInert && !/\{\S*$/.test(near) && !isFileNumber(v, cmd.slice(s.to)) && !isMore(near, v, cmd.slice(s.to)) ? v : word(v) }
     if (!LIVE.test(v) && !name) return { text: v }
-    return { text: v.includes("'") ? `${name ? '""' : ''}${v.replace(/[$`"\\]/g, '\\$&')}` : `"'${v}'"` }
+    return { text: v.includes("'") ? `${name ? '""' : ''}${inDouble(v)}` : `"'${v}'"` }
   })
 }
 // A command redact can't read, its values typed in as they are: only where each reads as itself in any place. In a brace

@@ -30,11 +30,28 @@ const byWord = (line: string) => /\[-.*?-\]|\{\+.*?\+\}/.test(line) ? [line.repl
 // is taken for one too: `KEY=ab[-cd-]{+xy+}`, or `KEY=abcdxy` where they were told apart by colour.
 const MIXED = /(?<!^|[\s="'`+-]|-\]|\+\})(?:\[-|\{\+)|(?:-\]|\+\})(?!\[-|\{\+|[\s"'`]|$)/
 const versionsOf = (line: string, isColoured: boolean) => MIXED.test(line) ? [...byWord(line), isColoured ? line.replace(/\[-|-\]|\{\+|\+\}/g, '') : line] : byWord(line)
-const OWN = /^(?:export\s+)?[A-Za-z_][\w.-]*=/
+const OWN = /^(?:export\s+)?\d*[A-Za-z_][\w.-]*=/
+// The same as dotenv reads it too, `KEY = value` and `KEY: value`. Code and YAML have such lines, so it counts only on a line that is surely an
+// env file's. What a program says of an error looks like the second, `fatal: bad object 3f2a…`, and so does a title, `old: KEY=value`. So that
+// one has a single word behind it that is no key itself, a text in quotes, or a name that says secret.
+const LOOSE = /^\s*(?:export\s+)?(\d*[A-Za-z_][\w.-]*)(?:\s+=\s*|=\s+|(:)\s+)(?=\S)/
+const looseOf = (line: string) => { const m = LOOSE.exec(line); return m && (!m[2] || /^(?:["'`]|(?!(?:export\s+)?\d*[A-Za-z_][\w.-]*=)\S+\s*(?:\s#|$))/.test(line.slice(m[0].length)) || isEnvSecret(m[1]!, 'correcthorse')) ? m[0].length : undefined }
+// where the key of such a line starts, and its value, also behind what a filter or git puts there: marks, a label, a line's number, and the
+// commit of `git blame`, as in `> < KEY = value`, `old:12:KEY: value` and `^3f2a91b 5) KEY = value`
+const PUT = /^(?:[\s<>+|-]{1,40}|\^?[0-9a-f]{7,64} [^(=]{0,300}?(?:\([^=]{1,300}? )?\d+\) |\d+[.)\s-] ?|[^\s:=]{1,300}:\s{0,40})/
+const looseAt = (line: string) => {
+  for (let at = 0, n = 0; n < 6; n++) {
+    const rest = line.slice(at), to = looseOf(rest), before = to === undefined ? PUT.exec(rest)?.[0] : undefined
+    if (to !== undefined) return { at: at + rest.search(/\S/), to: at + to }
+    if (!before) break
+    at += before.length
+  }
+  return undefined
+}
 // A key wherever it stands on a line: `echo "it was $(git show …)"` has text before the first, `paste -sd,` puts a comma between them,
 // JSON a `\n`, and a patch has a line from above the change in `@@ -9,7 +9,7 @@ KEY=value`.
-const ANY_KEY = /(?:(?<![\w.\\])|(?<=\\[nrt]))(?:export\s+)?[A-Za-z_][\w.-]{0,200}=(?=\S)/g
-const CAPITAL = /^(?:export\s+)?[A-Z][A-Z0-9_]*=/
+const ANY_KEY = /(?:(?<![\w.\\])|(?<=\\[nrt]))(?:export\s+)?\d{0,9}[A-Za-z_][\w.-]{0,200}=(?=\S)/g
+const CAPITAL = /^(?:export\s+)?\d*[A-Z][A-Z0-9_]*=/
 // the next key in capitals behind a value, where a blank, a `,` or a `|` parts the two
 const KEY_AFTER = /[\s,|](?<!User )(?:[+-] ?)?(?:export\s+)?[A-Z][A-Z0-9_]*=/g
 // where the quotes of a value close, -1 where nothing closes them
@@ -109,7 +126,7 @@ const isEnvText = (lines: readonly string[]) => {
   const isSecret = (key: string) => { let is = secret.get(key); if (is === undefined) secret.set(key, is = isEnvSecret(key, 'correcthorse')); return is }
   let own = 0, either = 0
   for (const line of lines) {
-    const key = /^(?:export\s+)?([A-Za-z_][\w.-]*)=/.exec(line)?.[1]
+    const key = /^(?:export\s+)?(\d*[A-Za-z_][\w.-]*)=/.exec(line)?.[1]
     if (key === undefined || CAPITAL.test(line)) { if (key !== undefined || line[0] === '#') own++; continue }
     const kind = readsAs(line), times = (seen.get(key) ?? 0) + 1
     seen.set(key, times)
@@ -134,7 +151,10 @@ const cuts = (text: string): string[] => {
   return [all, ...next > 0 && next < all.length ? [all.slice(0, next)] : []].flatMap(x => [x, x.replace(/(?:[.,:;!?)\]}>|$]|-\]|\+\}){1,9}$/, '')])
 }
 const PATH_END = /^"?[:-](?:\d+[:-])?(?:export\s+)?[A-Za-z_][\w.-]*=/
-const PATH_BEFORE = /^(.{1,400}?)([:-])(?:\d+\2)?[ \t]*(?=(?:export\s+)?[A-Za-z_][\w.-]*=)/
+const PATH_BEFORE = /^(.{1,400}?)([:-])(?:\d+\2)?[ \t]*(?=(?:export\s+)?\d*[A-Za-z_][\w.-]*=)/
+// an env file's alone, before a key that is written as in LOOSE
+const ENV_BEFORE = new RegExp(`^(.{0,400}?${ENV_NAME.source}"?)([:-])(?:\\d+\\2)?[ \\t]*(?=(?:export\\s+)?\\d{0,9}[A-Za-z_][\\w.-]{0,200}(?:\\s+=|:\\s))`, 'i')
+const beforeKey = (line: string, isLoose: boolean) => { const m = PATH_BEFORE.exec(line); return (isLoose && !(m && isEnvPath(unquoted(m[1]!))) ? ENV_BEFORE.exec(line) : undefined) ?? m }
 
 // ---- Whose lines a part of a text has
 
@@ -270,13 +290,15 @@ const placesOf = (raw: readonly string[], isWordDiff: boolean, isRun: boolean, i
     if (by === 'diff') { const part = mark === '-' ? sides[0]! : mark === '+' ? sides.at(-1)! : sides.some(p => p.isNone) ? {} : eitherOf(sides); return { line, part, isSure: !!part.env || (isCounted && isWhole) } }
     line = shownLine(full)
     isTitle = false
-    isBlock &&= /^\s*#/.test(line) || OWN.test(bareLine(line, false).trimStart())
+    isBlock &&= /^\s*#/.test(line) || OWN.test(bareLine(line, false).trimStart()) || looseOf(line) !== undefined
     return { line, part: sides[0]!, isSure: isBlock && !sides[0]!.isOther }
   })
 }
 // Whether a line can have a secret in it. No value of fewer than eight characters is one, but for a path, an address, and a name with a
 // password behind it.
 const canHold = (line: string) => { const at = line.indexOf('='); return at >= 0 && (line.length - at > 8 || /[\/:@]/.test(line.slice(at))) }
+// the same for one that can have its key as in LOOSE
+const canHoldLoose = (line: string) => canHold(line) || /[\w.-](?:\s+=|:)\s*\S{4}/.test(line)
 // a line without its number, and without the mark of a diff
 const bareLine = (line: string, isDiff: boolean) => { const rest = line.replace(/^\s*\d+(?:: |[:-])/, ''); return isDiff || !OWN.test(rest.trimStart()) ? rest.replace(/^\s*[+<>-] ?/, '') : rest }
 
@@ -309,28 +331,29 @@ export const printedValues = (printed: string, from: From, stringsIn: (v: unknow
   // follows. The first key of a line is read all the same, of 40,000 lines (`firsts`). `wide`: how many values there go on behind a blank.
   let texts = [printed], left = 8_000_000, firsts = 40_000, wide = 0
   if (/^\s*[[{"]/.test(printed)) try { texts = stringsIn(JSON.parse(printed)) } catch {}
+  const isLoose = (whole !== undefined && (isSure || isLikely)) || printed.search(ENV_NAME) >= 0, holds = isLoose ? canHoldLoose : canHold
   const named = whole === undefined && isRun ? texts.map(t => namedIn(t, isHere)).find(p => p !== undefined) : undefined, rest = whole ?? named ?? (isAny ? ELSEWHERE : undefined)
   for (const s of texts) {
     // No line of an env file is longer than 20,000 characters. One of a commit in JSON is, which `head -c` can have cut off, or of a
     // file on one line: its parts then.
     const lines = s.split(/\r?\n/).flatMap(l => l.length <= 20_000 ? [l] : l.split(/\\n|\s+/).filter(canHold)).map(codesOf)
-    if (!lines.some(canHold)) continue
+    if (!lines.some(holds)) continue
     const raw = lines.map(uncoloured), shown = raw.filter(l => l.trim() && l.length <= 20_000).flatMap(l => byWord(shownLine(l)))
     const isFile = isEnvText(shown.map(l => bareLine(l, false)))
     for (const [i, at] of placesOf(raw, lines.some(l => l.includes('\x1b[')) || raw.some(l => l.length <= 20_000 && byWord(l).length > 1), isRun, isHere, isKept).entries()) {
-      if (!at || at.line.length > 20_000 || !canHold(at.line)) continue
+      if (!at || at.line.length > 20_000 || !holds(at.line)) continue
       const isIn = at.part.env !== undefined, whose = at.part.env ?? (at.part.isOther && at.isSure ? undefined : rest ?? (at.part.isUnnamed ? ELSEWHERE : undefined))
       for (const line of versionsOf(at.line, lines[i]!.includes('\x1b['))) {
-        const bare = bareLine(line, isIn), before = OWN.test(bare.trimStart()) ? null : PATH_BEFORE.exec(line), path = unquoted(before?.[1] ?? '')
+        const bare = bareLine(line, isIn), before = OWN.test(bare.trimStart()) ? null : beforeKey(line, isLoose), path = unquoted(before?.[1] ?? '')
         // the file is named before the line, or has the part it is in
         const isNamed = isEnvPath(path), own = isNamed ? line.slice(before![0].length) : bare, isOwn = OWN.test(own.trimStart()), other = isNamed ? undefined : searched(line), file = isNamed ? path : other?.isPlaced && !isKept(other.path) ? undefined : whose, part = isNamed ? { env: path } : at.part
         const isIts = isNamed || (isIn && at.isSure), isKnown = isIts || (whole !== undefined && (isSure || (!part.isOther && isLikely && isFile) || (!!part.isGiven && at.isSure)))
         if (file === undefined) continue
         const isRead = part.env !== undefined || (!part.isOther && (isKnown || (isFile && readsAs(own.trimStart()) !== 'log')))
         // the key that the line starts with, and any other
-        const first = isOwn ? own.search(/\S/) : -1, starts = [...new Set([...isOwn ? [first] : [], ...left < 0 ? [] : [...own.matchAll(ANY_KEY)].map(m => m.index)])], textsOf = starts.length > (own.length > 4000 ? 2 : 10) ? textsOn(own, starts) : undefined
+        const loose = isOwn || !isKnown ? undefined : looseAt(own), first = isOwn ? own.search(/\S/) : loose?.at ?? -1, starts = [...new Set([...first >= 0 ? [first] : [], ...left < 0 ? [] : [...own.matchAll(ANY_KEY)].map(m => m.index)])], textsOf = starts.length > (own.length > 4000 ? 2 : 10) ? textsOn(own, starts) : undefined
         for (const start of starts) {
-          const begin = own.indexOf('=', start) + 1, name = own.slice(start, begin), isCapital = CAPITAL.test(name)
+          const begin = start === first && loose ? loose.to : own.indexOf('=', start) + 1, name = own.slice(start, begin), isCapital = CAPITAL.test(name)
           if (!isRead && !isCapital) continue
           // what follows the key: no more than it takes, but never up to the middle of a value
           const more = textsOf || start === first ? -1 : own.slice(start + 4000).search(/\s/), all = textsOf ? '' : own.slice(begin, more < 0 ? undefined : start + 4000 + more)

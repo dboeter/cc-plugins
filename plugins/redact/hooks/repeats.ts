@@ -103,12 +103,21 @@ const WORDS = bits(WORD)
 
 // Whether a text can be split in more and more ways the longer it is: where two ways through a group that repeats part at one place, take
 // the same characters, and come together again, every round doubles how many there are. A group that repeats `least` times or more
-// counts as one that goes on for ever. A pattern with more than 300 places is not told like this, as that would take long.
+// counts as one that goes on for ever. Each such group is looked at by itself, with those in it, as no two ways can come together again in
+// what stands around it. One that takes more than so many places and steps to look at counts as one that can do so: better a warning too many.
+const PLACES = 4000, STEPS = 1_000_000
 const splits = (pattern: Piece[][], hasEdge: boolean, least: number): boolean => {
+  const isLoop = (p: Piece) => p.max >= (p.ways ? least : 40) && !(p.set && p.max === p.min)
+  const loops = (ways: Piece[][]): Piece[] => ways.flat().flatMap(p => p.ways && isLoop(p) ? [p] : loops(p.ways ?? p.look ?? []))
+  return loops(pattern).some(p => splitsIn(p, isLoop, hasEdge))
+}
+const splitsIn = (loop: Piece, isLoop: (p: Piece) => boolean, hasEdge: boolean): boolean => {
   // the characters of each place, and the places that can come next, once for each way there
   const sets: bigint[] = [], next: number[][] = []
+  // whether a round that has to be there can be an empty one, as in `(?:a?){30}`: any of them can be
+  let isEmpty = false, left = STEPS
   const link = (last: readonly Way[], first: readonly Way[]) => {
-    for (const [p, e] of last) for (const [q, f] of first) if (!(e | f) || (e | f) === (!(sets[p]! & WORDS) === !(sets[q]! & WORDS) ? 2 : 1)) next[p]!.push(q)
+    if ((left -= last.length * first.length) > 0) for (const [p, e] of last) for (const [q, f] of first) if (!(e | f) || (e | f) === (!(sets[p]! & WORDS) === !(sets[q]! & WORDS) ? 2 : 1)) next[p]!.push(q)
   }
   const then = (a: Part, b: Part): Part => {
     link(a.last, b.first)
@@ -118,7 +127,7 @@ const splits = (pattern: Piece[][], hasEdge: boolean, least: number): boolean =>
   const line = (way: Piece[]) => way.map(times).reduce(then, NOTHING)
   const either = (parts: Part[]): Part => ({ first: few(parts.flatMap(p => p.first)), last: few(parts.flatMap(p => p.last)), empty: few(parts.flatMap(p => p.empty)) })
   const once = (p: Piece): Part => {
-    if (sets.length > 300) return NOTHING
+    if (sets.length > PLACES) return NOTHING
     if (p.ways) return either(p.ways.map(line))
     // letters and other characters each in a place of their own, where a \b can tell them apart
     const all = bits(p.set!), ways = (hasEdge ? [all & WORDS, all & ~WORDS] : [all]).filter(Boolean).map((set): Way => { sets.push(set); next.push([]); return [sets.length - 1, 0] })
@@ -128,27 +137,37 @@ const splits = (pattern: Piece[][], hasEdge: boolean, least: number): boolean =>
     if (p.edge) return { first: [], last: [], empty: [p.edge] }
     // what a lookaround looks for is a pattern of its own
     if (p.look) { p.look.forEach(line); return NOTHING }
-    const isLoop = p.max >= (p.ways ? least : 40) && !(p.set && p.max === p.min), most = Math.min(p.max, 60), min = Math.min(p.min, p.ways && isLoop ? 1 : 60)
-    const all = Array.from({ length: isLoop ? Math.max(min, 1) : min }, () => once(p))
-    if (isLoop) { const end = all.at(-1)!; link(end.last, end.first); if (!min) all[0] = { ...end, empty: [0] } }
+    const isOpen = isLoop(p), most = Math.min(p.max, 60), min = Math.min(p.min, p.ways && isOpen ? 1 : 60)
+    const all = Array.from({ length: isOpen ? Math.max(min, 1) : min }, () => once(p))
+    if (isOpen) { const end = all.at(-1)!; link(end.last, end.first); isEmpty ||= p.min > 9 && end.empty.length > 0 && end.first.length > 0; if (!min) all[0] = { ...end, empty: [0] } }
     // a round more than it has to have is never an empty one
     let more = NOTHING
-    if (!isLoop) for (let i = min; i < most; i++) more = { ...then({ ...once(p), empty: [] }, more), empty: [0] }
+    if (!isOpen) for (let i = min; i < most; i++) more = { ...then({ ...once(p), empty: [] }, more), empty: [0] }
     return [...all, more].reduce(then, NOTHING)
   }
-  pattern.forEach(line)
-  if (sets.length > 300) return false
-  // where a place leads to in the end, and the ways from it that lead back to it
-  const ends = next.map(to => { const all = new Set(to); for (const q of all) for (const r of next[q]!) all.add(r); return all })
-  const round = next.map((to, p) => to.filter(q => ends[q]!.has(p)))
-  // from each place on, two ways side by side
-  const seen = new Set<number>(), pairs = next.map((_, p) => [p, p] as const)
-  for (const [a, b] of pairs) for (const [i, x] of round[a]!.entries()) for (const y of a === b ? round[b]!.slice(i + 1) : round[b]!) {
-    if (!(sets[x]! & sets[y]!)) continue
-    if (x === y) return true
-    const id = x * sets.length + y
-    if (!seen.has(id)) { seen.add(id); pairs.push([x, y]) }
+  times(loop)
+  if (isEmpty || sets.length > PLACES || left < 0) return true
+  // where a place leads to in the end, a bit for each, and the ways from it that lead back to it
+  const ends = next.map(to => to.reduce((all, q) => all | 1n << BigInt(q), 0n))
+  for (let isMore = true; isMore;) {
+    isMore = false
+    for (let p = next.length - 1; p >= 0; p--) { const all = next[p]!.reduce((x, q) => x | ends[q]!, ends[p]!); if (all !== ends[p]) { ends[p] = all; isMore = true } }
   }
+  const round = next.map((to, p) => to.filter(q => ends[q]! >> BigInt(p) & 1n))
+  // From each place on, two ways side by side. All that lead to the same places, as the ends of a list of words do, are of one kind and looked at
+  // once.
+  const kinds: number[][] = [], ids = new Map<string, number>(), kindOf = round.map(to => { const id = to.join(), had = ids.get(id) ?? kinds.push(to) - 1; ids.set(id, had); return had })
+  const seen = new Set<number>(), pairs: [number, number][] = []
+  const meet = (x: number, y: number) => {
+    if (--left < 0) return true
+    if (!(sets[x]! & sets[y]!)) return false
+    if (x === y) return true
+    const i = kindOf[x]!, j = kindOf[y]!, id = i * kinds.length + j
+    if (!seen.has(id)) { seen.add(id); pairs.push([i, j]) }
+    return false
+  }
+  for (const to of kinds) for (const [k, x] of to.entries()) for (const y of to.slice(k + 1)) if (meet(x, y)) return true
+  for (const [i, j] of pairs) for (const x of kinds[i]!) for (const y of kinds[j]!) if (meet(x, y)) return true
   return false
 }
 

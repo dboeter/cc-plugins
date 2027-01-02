@@ -14,9 +14,10 @@ const unansi = (s: string) => s.replace(/\\(?:x([\da-fA-F]{1,2})|u([\da-fA-F]{1,
 
 type Doc = { name: string; isRaw: boolean; to: number }
 const HEREDOC = /<<-?[ \t]*(?:(\\?)([^\s;&|()<>'"\\`]+)|'([^'\n]+)'|"([^"\n]+)")/y
-// What is worked out once for a text: where its last `esac` stands, and the last line that can end a heredoc of each name.
-type About = { esac: number; ends: ReadonlyMap<string, number> }
-const about = (text: string): About => ({ esac: text.lastIndexOf('esac'), ends: new Map(text.includes('<<') ? [...text.matchAll(/^\t*([^\n)]+)/gm)].map(m => [m[1]!, m.index]) : []) })
+// What is worked out once for a text: where its last `esac` stands, and the last line that can end a heredoc of each name. `left`: how many
+// more characters of it can be read a second time.
+type About = { esac: number; ends: ReadonlyMap<string, number>; left: number }
+const about = (text: string): About => ({ left: 400_000, esac: text.lastIndexOf('esac'), ends: new Map(text.includes('<<') ? [...text.matchAll(/^\t*([^\n)]+)/gm)].map(m => [m[1]!, m.index]) : []) })
 // The heredoc that opens at `i`, and whether a shell leaves its body as it is (`isRaw`). A shift in arithmetic, `$((1 << n))`,
 // looks like one, but has no line that ends it, or stands within its brackets.
 const docAt = (text: string, i: number, { ends }: About): Doc | undefined => {
@@ -39,16 +40,18 @@ const SPAN = /`((?:[^`\\]|\\[\s\S])*)`|\$'(?:[^'\\]|\\[\s\S])*'|'[^']*'/y
 const MARK = /[\\"'`$(){}<\n#]|\b(?:case|esac)\b/g
 // what stands before a word that a shell looks for a `case` or `esac` in
 const FIRST = /(?:^|(?<!\\)[;&|({\n]|(?<=^|[\s;&|(){}])(?:then|do|else|elif|if|while|until|time|in|!))[ \t]*$/
-// Where what opens at `start` ends, a `"…"` or a `$(…)`, and the commands in it: those of each substitution. `start` -1: the text
+// Where what opens at `start` ends, a `"…"`, a `$(…)` or a `${…}`, and the commands in it: those of each substitution. `start` -1: the text
 // as a whole, a heredoc's body, in which quotes are plain. A `$(…)` has quotes, heredocs and comments of its own, and a `case` in
 // it a `)` that closes nothing; in backticks some characters have a backslash more. Undefined where something is left open.
 type Inside = { to: number; inner: string[]; isCut?: boolean }
 const within = (text: string, start: number, all: About): Inside | undefined => {
   const paired = inside(text, start, all, true)
   if (paired && !paired.isCut) return paired
-  // bash does not pair the single quotes of a `"${x:-'…'}"` everywhere
+  // bash does not pair the single quotes of a `"${x:-'…'}"` everywhere, and may in a `$(…)` within one. So each of those is read by itself then,
+  // but only so many: a crafted text can have thousands, one in the other.
+  all.left -= (paired?.to ?? text.length) - Math.max(start, 0)
   const plain = inside(text, start, all, false)
-  return paired && plain ? { ...plain, inner: [...paired.inner, ...plain.inner] } : plain
+  return paired && plain ? { ...plain, inner: [...new Set([...paired.inner, ...plain.inner])] } : plain
 }
 const inside = (text: string, start: number, all: About, isPaired: boolean): Inside | undefined => {
   // What is open, the innermost last: '"' or '' for a text, '(' or '${ ' for commands, 'case', '{' or 'sub' for one, a group or
@@ -63,7 +66,7 @@ const inside = (text: string, start: number, all: About, isPaired: boolean): Ins
   }
   // a text as a whole ends where it ends, whatever is open there
   const cut = () => start < 0 ? { to: text.length, inner, isCut: deep > 0 } : undefined
-  for (let i = start < 0 ? push('', 0) : text[start] === '"' ? push('"', start + 1) : push('(', start + 2); ;) {
+  for (let i = start < 0 ? push('', 0) : text[start] === '"' ? push('"', start + 1) : push(text[start + 1] === '{' ? '${' : '(', start + 2); ;) {
     MARK.lastIndex = i
     const c = MARK.exec(text)?.[0]
     if (!c) return cut()
@@ -79,7 +82,9 @@ const inside = (text: string, start: number, all: About, isPaired: boolean): Ins
     } else if (c === '"') { if (top === '"') pop(at); else if (top) push('"', i) }
     else if (c === '$') {
       const kind = text[i] === '(' ? '(' : text[i] !== '{' ? '' : /[\s|]/.test(text[i + 1] ?? '') ? '${ ' : top && '${'
-      if (kind) i = push(kind, i + 1)
+      const own = kind === '(' && !isPaired && all.left > 0 ? within(text, at, all) : undefined
+      if (own && !deep) inner.push(text.slice(at + 2, own.to - 1))
+      i = own ? own.to : kind ? push(kind, i + 1) : i
     } else if (c === '}') { if (top === '${' || (/^(?:\$\{ |\{)$/.test(top) && /[\s;&)]/.test(text[at - 1]!))) pop(at) }
     else if (isText || top === '${') continue
     else if (c === '{') { if (/^(?:\$\{ |\{)$/.test(top) && /[\s;&|()]/.test(text[at - 1]!) && /[\s(<>;&|]/.test(text[i] ?? '')) push(c, i) }
@@ -95,9 +100,9 @@ const inside = (text: string, start: number, all: About, isPaired: boolean): Ins
 
 // A simple command: its words, their quotes and backslashes undone, the files it reads by `<` (`from`), which are among its words
 // too, those it writes to (`into`) and the texts it is given by `<<<` (`fed`). `isPiped`: it reads what another prints, and `next`
-// is the one that reads what it prints. `within`: the one that has what it prints in a word, as `$(…)` puts it there. `out`: the one
-// of `into` that what it prints goes to, where a `2>` has its errors.
-export type Command = { words: string[]; from: string[]; into: string[]; fed: string[]; isPiped: boolean; next?: Command; within?: Command; out?: string }
+// is the one that reads what it prints. `within`: the one that has what it prints in a word, as `$(…)` puts it there, and `feeds` the one
+// that is given it by a `<<<`. `out`: the one of `into` that what it prints goes to, where a `2>` has its errors.
+export type Command = { words: string[]; from: string[]; into: string[]; fed: string[]; isPiped: boolean; next?: Command; within?: Command; feeds?: Command; out?: string }
 // a redirect, with what it goes to where that is a number: `2>&1`
 const REDIRECT = /<<<|&>>?|[<>]+(?:&(?:\d+-?|-)|[&|])?/y
 const fresh = (isPiped = false): Command => ({ words: [], from: [], into: [], fed: [], isPiped })
@@ -116,7 +121,7 @@ export const commandsIn = (text: string, depth = 0): Command[] => {
     to = now.words
     isList = false
   }
-  const inner = (texts: readonly string[], isWord = false) => { if (depth < 3) for (const x of texts) for (const c of commandsIn(x, depth + 1)) { if (isWord && to !== now.fed) c.within ??= now; all.push(c) } }
+  const inner = (texts: readonly string[], isWord = false) => { if (depth < 3) for (const x of texts) for (const c of commandsIn(x, depth + 1)) { if (isWord && !c.within && !c.feeds) c[to === now.fed ? 'feeds' : 'within'] = now; all.push(c) } }
   for (let i = 0; i < text.length;) {
     if (text[i] === '#' && word === undefined) { const nl = text.indexOf('\n', i); i = nl < 0 ? text.length : nl; continue }
     const quoted = text[i] === '"' && tries > 0 ? within(text, i, own) : undefined
@@ -167,11 +172,11 @@ export const commandsIn = (text: string, depth = 0): Command[] => {
     else if (isList && c === '\n') endWord()
     else if (c === '\n' && docs.length) {
       // Each body up to the line that ends it, read on its own, as a quote in it may be an apostrophe. Where the shell expands it,
-      // the commands in it stand in a text, whose `#` is no comment.
+      // the commands in it stand in a text, whose `#` is no comment, and a line that ends in a backslash goes on in the next, first of all.
       end()
       for (const { name, isRaw } of docs.splice(0)) {
-        const { end: stop, to } = docEnd(text, i, name), body = text.slice(i, stop)
-        inner([body, ...isRaw ? [] : within(body, -1, about(body))?.inner ?? []])
+        const { end: stop, to } = docEnd(text, i, name), body = text.slice(i, stop), joined = body.replace(/(?<!\\)((?:\\\\)*)\\\n/g, '$1')
+        inner([body, ...isRaw ? [] : within(joined, -1, about(joined))?.inner ?? []])
         i = to
       }
     } else if (p === '\\\n' || (p === '$' && text[i] === '"')) continue
@@ -188,16 +193,28 @@ export const commandsIn = (text: string, depth = 0): Command[] => {
   return all
 }
 
-// a part of a word that is no `"…"` and no substitution
-const PART = /\\([\s\S])|\$'((?:[^'\\]|\\[\s\S])*)'|'([^']*)'|[^\s;&|<>()\\'"`$]+|\$(?!['"(])/y
-const ALONE: About = { esac: -1, ends: new Map() }
+// a part of a word that is no `"…"` and no substitution, and one of the text in a `${x:-…}`, which its bracket alone ends
+const PART = /\\([\s\S])|\$'((?:[^'\\]|\\[\s\S])*)'|'([^']*)'|[^\s;&|<>()\\'"`$]+|\$(?!['"(])/y, PART_IN = /\\([\s\S])|\$'((?:[^'\\]|\\[\s\S])*)'|'([^']*)'|[^}\\'"`$]+|\$(?!['"(])/y
+const WORD_OP = /\$\{\w+:?[-=+]/y
+const ALONE: About = { left: 0, esac: -1, ends: new Map() }
 // The word that a shell reads from `i` on in a line, and where it ends. `isKept`: it starts with a character that quotes or a
-// backslash keep as it is. `isRun`: what a command prints is part of it. Undefined where something in it is left open.
-export const wordAt = (line: string, i: number): { value: string; to: number; isKept: boolean; isRun: boolean } | undefined => {
+// backslash keep as it is. `isRun`: what a command prints is part of it. Undefined where something in it is left open. `deep`: in how many
+// `${x:-…}` it stands, each of which is read as one part, whatever is in it.
+type Word = { value: string; to: number; isKept: boolean; isRun: boolean }
+export const wordAt = (line: string, i: number, deep = 0): Word | undefined => {
   let value = '', isKept = false, isRun = false
   const add = (s: string, is: boolean) => { if (!value) isKept = is; value += s }
-  while (i < line.length && !/[\s;&|<>()]/.test(line[i]!)) {
+  while (i < line.length && (deep ? line[i] !== '}' : !/[\s;&|<>()]/.test(line[i]!))) {
     if (line.startsWith('$"', i)) i++
+    if (line.startsWith('${', i)) {
+      WORD_OP.lastIndex = i
+      const op = deep < 20 ? WORD_OP.exec(line)?.[0] : undefined, text = op && wordAt(line, i + op.length, deep + 1), x = op ? undefined : inside(line, i, ALONE, true)
+      if (text ? line[text.to] !== '}' : !x) return undefined
+      add(text ? `${op}${text.value}}` : line.slice(i, x!.to), false)
+      isRun ||= text ? text.isRun : x!.inner.length > 0
+      i = text ? text.to + 1 : x!.to
+      continue
+    }
     if (line[i] === '"' || line.startsWith('$(', i)) {
       const x = inside(line, i, ALONE, true)
       if (!x) return undefined
@@ -207,11 +224,12 @@ export const wordAt = (line: string, i: number): { value: string; to: number; is
       continue
     }
     if (line[i] === '`') { SPAN.lastIndex = i; if (!SPAN.test(line)) return undefined; isRun = true; i = SPAN.lastIndex; continue }
-    PART.lastIndex = i
-    const m = PART.exec(line)
+    const part = deep ? PART_IN : PART
+    part.lastIndex = i
+    const m = part.exec(line)
     if (!m) return undefined
     add(m[1] ?? (m[2] === undefined ? m[3] ?? m[0] : unansi(m[2])), m[0] !== '$' && /^[\\'$]/.test(m[0]))
-    i = PART.lastIndex
+    i = part.lastIndex
   }
   return { value, to: i, isKept, isRun }
 }

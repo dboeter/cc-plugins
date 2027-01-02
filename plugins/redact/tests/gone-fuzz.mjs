@@ -14,8 +14,9 @@ import { inTurn, random } from './shell-fuzz.mjs'
 // Each file's token, and a password that is a plain word. The same letters turned round are a key and a password in two addresses,
 // whose host and port can look like a file and a line in it.
 const GONE = { old: ['Zx9Qw3Lm7Kp2Vb5N', 'staplehorsecorrect'], moved: ['Yt8Rf4Jn6Hs1Wd3C', 'batteryharborlemon'], cafe: ['Pk5Vz2Gb9Tm4Xq7L', 'violetanchormeadow'], web: ['Mj7Cn3Fw8Rd6Bs2H', 'coppertinselharvest'], next: ['Hd6Lk8Sv3Bw5Qz9T', 'magnetwillowcanyon'], far: ['Uf2Xc7Pn4Gj9Rb6M', 'saddlecometpepper'] }, OTHER = 'marbleorchardlantern'
+const turned = word => word && word.slice(6) + word.slice(0, 6)
 const secretsOf = token => [0, 5, 9].map(n => token.slice(n) + token.slice(0, n))
-const envOf = ([token, word], port = 3000, [, key, password] = secretsOf(token)) => `# settings\nPORT=${port}\nLOG_LEVEL=info\nNEW_TOKEN=${token}\nDB_PASSWORD=${word}\nDSN_TOKEN=https://${key}@o1.example.com:443/1\nTOKEN_URL=https://app.user:${password}@api.example.com:8443/v1\nAPP_NAME=portal\nREGION=eu-west-1\nCACHE_TTL=300\n`
+const envOf = ([token, word], port = 3000, is = '=', [, key, password] = secretsOf(token)) => `# settings\nPORT=${port}\nLOG_LEVEL=info\nNEW_TOKEN=${token}\nDB_PASSWORD${is}${word}\n2FA_SECRET=${turned(word)}\nDSN_TOKEN=https://${key}@o1.example.com:443/1\nTOKEN_URL=https://app.user:${password}@api.example.com:8443/v1\nAPP_NAME=portal\nREGION=eu-west-1\nCACHE_TTL=300\n`
 
 // What gets at another machine, a container or another user, for tests: each runs its command in a folder under `top`, whose files it
 // calls /srv/…, and `docker exec` has the values of its .env as variables. A shell of Windows, and `ssh win`, prints the file that its
@@ -61,6 +62,8 @@ const NAMED = ['git show START:apps/old/.env', 'git cat-file -p START:apps/old/.
   // by a hash that git is asked for first
   "git ls-tree -r START | grep 'old/.env$' | awk '{print $3}' | xargs git cat-file -p", "for h in $(git ls-tree -r START | awk '/old\\/.env/ {print $3}'); do git show $h; done", 'while read -r h; do git cat-file -p $h; done < <(git rev-parse START:apps/old/.env)',
   "git cat-file -p $(git ls-tree START apps/old/.env | awk '{print $3}')", 'h=$(git rev-parse START:apps/old/.env); git show $h', 'git rev-parse START:apps/old/.env | git cat-file --batch',
+  'read -r h <<< "$(git rev-parse START:apps/old/.env)"; git show $h', 'read -r _ _ h _ <<< "$(git ls-tree START apps/old/.env)"; git cat-file -p $h', 'mapfile -t hs < <(git rev-parse START:apps/old/.env); git show "${hs[0]}"', 'while read -r _ _ h _; do git show $h; done <<< "$(git ls-tree START apps/old/.env)"', 'git cat-file --batch <<< "$(git rev-parse START:apps/old/.env)"',
+  'show() { git show "$1"; }; show $(git rev-parse START:apps/old/.env)', 'set -- $(git ls-tree START apps/old/.env); git show $3', 'git rev-parse START:apps/old/.env > c.txt; git show $(cat c.txt); rm c.txt', 'git rev-parse START:apps/old/.env > c.txt; xargs git show < c.txt; rm c.txt',
   // where another command only gives a name, or lists some
   'docker exec $(docker ps -qf name=app) cat /srv/app/.env', 'C=$(docker ps -q | head -1); docker exec "$C" cat /srv/app/.env', 'docker ps; docker exec app cat /srv/app/.env', 'for h in $(head -1 <<< web); do ssh $h cat /srv/app/.env; done', 'ssh web ls -a /srv/app; ssh web cat /srv/app/.env',
   // held against another by way of a file or under a label
@@ -89,7 +92,7 @@ export async function unlearnt({ plugin, seed, count }) {
   try {
     fs.mkdirSync(dir)
     git('init', '-q', '-b', 'main')
-    put({ 'README.md': readme(3000, 'None.'), Makefile: 'up:\n\tdocker compose up\n', 'apps/old/.env': envOf(GONE.old), 'apps/old/deploy.sh': '#!/bin/sh\nset -e\nSTAGE=prod\n./run.sh "$STAGE"\n', 'apps/moved/.env': envOf(GONE.moved), 'apps/café/.env': envOf(GONE.cafe), 'apps/next.js/.env': envOf(GONE.next), 'apps/next.js/index.js': 'export {}\n', '.gitignore': 'b.tar\n', ...NOW, 'apps/web/.env': envOf(GONE.web) })
+    put({ 'README.md': readme(3000, 'None.'), Makefile: 'up:\n\tdocker compose up\n', 'apps/old/.env': envOf(GONE.old, 3000, ' = '), 'apps/old/deploy.sh': '#!/bin/sh\nset -e\nSTAGE=prod\n./run.sh "$STAGE"\n', 'apps/moved/.env': envOf(GONE.moved, 3000, ': '), 'apps/café/.env': envOf(GONE.cafe), 'apps/next.js/.env': envOf(GONE.next), 'apps/next.js/index.js': 'export {}\n', '.gitignore': 'b.tar\n', ...NOW, 'apps/web/.env': envOf(GONE.web) })
     commit('first')
     // names that look like a file's, for a branch and a folder
     for (const name of ['1.x', 'release.md']) git('branch', name)
@@ -117,7 +120,7 @@ export async function unlearnt({ plugin, seed, count }) {
       // what stands right behind a value, such as a colour that `cat -v` wrote out, is no part of it: it can come back by itself
       const isLeft = x => left.includes(x) || (output.includes(`=${x}`) && without(x) === x)
       for (const token of Object.values(GONE).flatMap(([t]) => secretsOf(t))) if (output.includes(token)) { printed++; if (isLeft(token)) missed.push(command) }
-      if (isAlone) for (const [, word] of Object.values(GONE)) if (output.includes(word)) { words++; if (isLeft(word)) missed.push(command) }
+      if (isAlone) for (const word of Object.values(GONE).flatMap(([, w]) => [w, turned(w)])) if (output.includes(word)) { words++; if (isLeft(word)) missed.push(command) }
       if (isWhole && output.includes(OTHER)) { others++; if (!left.includes(OTHER)) hidden.push(command) }
     })
     return { missed: [...new Set(missed)], hidden, printed, words, others }
