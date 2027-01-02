@@ -1577,7 +1577,8 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
       if (isFar) for (const at of saved.keys()) k.far.add(at)
       // the first megabyte of an output that was too long to show, of which Claude gets the start and the file it is in
       const file = isFar || whole !== undefined ? tooLong(printed) : undefined, long = file === undefined ? '' : await $.fs.read(file, { length: 1_000_000 }).then(String, () => '')
-      const from = { whole, isSure, isLikely, isAny: isFar, isRun: command !== undefined, isHere: (p: string) => there.has(p), isKept }
+      let isCut = false
+      const from = { whole, isSure, isLikely, isAny: isFar, isRun: command !== undefined, isHere: (p: string) => there.has(p), isKept, onCut: () => { isCut = true } }
       // one that it saved can have the lines of another file where what it printed has none
       const isMixedIn = (at: string) => !!by?.mixed.some(p => bases.some(b => join(b, p) === at))
       const found = [...[printed, long].map(t => [t, from] as const), ...[...saved].map(([at, held]) => [held, isMixedIn(at) ? { ...from, isSure: false } : from] as const)].flatMap(([t, f]) => printedValues(t, f, textsIn)), others = found.some(x => x.line) ? await textsOf($, [...paths.slice(0, 40), ...filesNamed(printed)].filter(p => !isKept(p)), bases, saved) : [], own = new Map<string, (typeof found)[number]>(), values = new Set<string>()
@@ -1592,6 +1593,7 @@ const envGotTo = async ($: EngineInterface, k: Kept, s: Source, looks: ReturnTyp
         if (values.add(x.value).size > MOST) { told($, `redact: an output has more than ${MOST} values that look like secrets, and the rest of them are not masked`); break }
         own.set(`${x.file} ${x.key} ${x.value}`, x)
       }
+      if (isCut) told($, 'redact: an output has more keys than redact reads, and the values in the rest of it are not masked')
       const fresh = putAll(h, [...own.values()], k.envSkip)
       added += fresh.size
       for (const file of fresh.values()) files.add(file)
@@ -1780,23 +1782,26 @@ const masker = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], te
   const patterns = [...k.compiled, ...fixed]
   return { h, patterns, m: (s: string) => mask(s, h, patterns), done: async () => { await keep($, k, h); k.withheld = undefined; badge($, k, h) } }
 }
-// `f` over the text of a tool's own record. Lines in a list (an Edit's patch) are one text, so a
-// value that spans them is found; media passes as it is. A key that is a text and no field's name is
-// one too: the answer to a question stands under the question.
-const inRecord = (v: any, f: (s: string) => string): unknown => {
+// `f` over the text of a tool's own record, and `named` over its keys: the answer to a question stands under the question, and what
+// another program found may stand under a name. Lines in a list (an Edit's patch) are one text, so a value that spans them is found. What a
+// picture or another file holds passes as it is.
+const isBytes = (o: any, k: string) => k === 'base64' || k === 'blob' || (k === 'data' && /^(?:base64|image|audio)$/.test(o.type)) || (k === 'stdout' && o.isImage === true)
+const inRecord = (v: any, f: (s: string) => string, named: (key: string) => string): unknown => {
   if (typeof v === 'string') return f(v)
-  if (!v || typeof v !== 'object' || /^(?:image|audio|document)$/.test(v.type) || v.isImage === true || typeof v.base64 === 'string' || typeof v.blob === 'string') return v
+  if (!v || typeof v !== 'object') return v
   if (!Array.isArray(v)) {
-    const es = Object.entries(v), out = es.map(([k, x]) => [/^[\w.$-]{0,60}$/.test(k) ? k : f(k), inRecord(x, f)] as const)
+    const es = Object.entries(v), out = es.map(([k, x]) => [named(k), isBytes(v, k) ? x : inRecord(x, f, named)] as const)
     return out.some(([k, x], i) => k !== es[i]![0] || x !== es[i]![1]) ? Object.fromEntries(out) : v
   }
   if (v.length > 1 && v.every(x => typeof x === 'string' && !x.includes('\n'))) {
     const all = v.join('\n'), out = f(all)
     return out === all ? v : out.split('\n')
   }
-  const out = v.map(x => inRecord(x, f))
+  const out = v.map(x => inRecord(x, f, named))
   return out.some((x, i) => x !== v[i]) ? out : v
 }
+// the name of a field, as Claude Code has them in the records of its own tools, which it reads by those
+const FIELD = /^[a-z]+(?:[A-Z][a-z]+)*$/
 // What a tool answered, its own record masked. The transcript file, other apps and the settings hooks
 // get that record as the tool made it, with values its row does not show: an Edit's old and new text and
 // the file before it, a Write's text, an agent's prompt. The terminal puts the values back as it draws.
@@ -1813,8 +1818,9 @@ export const REREAD = 'This file holds a masked value, so the note that you have
 const recorded = async ($: EngineInterface, k: Kept, fixed: readonly Pattern[], e: { tool: string; tool_use_id?: string; agentId?: string }, r: ToolCallResult, isCarrying: boolean, reach: Reach): Promise<ToolCallResult> => {
   if (r.deny !== undefined || r.isError || r.result === undefined || BESIDE.test(e.tool) || (e.tool === 'Read' && !e.agentId)) return r
   try {
-    const text = textsIn(r.result).join('\n'), { h, m, done } = await masker($, k, fixed, text)
-    const result = inRecord(r.result, BY_AGENT.test(e.tool) ? m : await covering($, k, h, m, reach, true, text))
+    const text = textsIn(r.result).join('\n'), { h, m, done } = await masker($, k, fixed, text), f = BY_AGENT.test(e.tool) ? m : await covering($, k, h, m, reach, true, text)
+    const isOwn = !e.tool.startsWith('mcp__'), names = new Map<string, string>()
+    const result = inRecord(r.result, f, key => { if (isOwn && FIELD.test(key)) return key; if (!names.has(key)) names.set(key, f(key)); return names.get(key)! })
     await done()
     if (result === r.result) return r
     // the row is made from this record, so it holds this session's placeholders by now

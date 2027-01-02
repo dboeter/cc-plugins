@@ -42,6 +42,18 @@ for (const [src, before] of TIGHT) test(`one that can't is left alone, and masks
   expect(canMiss(src)).toBe(false)
   for (const line of LINES) expect([line.slice(0, 20), masks(src, `${line}${before}${V}"`)]).toEqual([line.slice(0, 20), true])
 })
+// Of every kind of bracket: it has the characters that the engine finds by it and no other, so a group of it and one of those splits a
+// text in two ways, and a group of it and all others in one.
+test('a bracket is read as the engine reads it, with an escape at either end of a range', { timeoutMs: 30_000 }, () => {
+  for (const inner of ['\\x61-\\x7a', 'a-\\x7a', '\\x61-z', '\\u0061-\\u007a', '\\0-\\x1f', '\\t-\\r', '\\]-a', '\\^-\\x60', '\\--\\/', '\\x20-\\x21\\x23-\\x7e', '+--', '--/', 'a-c-e', 'a-', '-a', '\\-a', '\\w-a', 'a-\\d', '\\s-\\w', '\\b', '\\b-\\n', '\\101-\\132', '\\1-\\7', '\\cA-\\cZ', '\\x', '\\u{61}']) {
+    const re = new RegExp(`^[${inner}]$`), list = (isIn: boolean) => Array.from({ length: 128 }, (_, i) => i).filter(i => re.test(String.fromCharCode(i)) === isIn).map(i => `\\x${i.toString(16).padStart(2, '0')}`).join('')
+    expect([inner, canMiss(`^(?:[${inner}]|[${list(false)}])+=`), canMiss(`^(?:[^${inner}]|[${list(true)}])+=`), canMiss(`^(?:[${inner}]|[${list(true)}])+=`)]).toEqual([inner, false, false, true])
+  }
+  // one character by its number, or behind a \c, outside one too
+  for (const [a, b] of [['\\x41', 'A'], ['\\u0041', 'A'], ['\\cI', '\\t'], ['\\012', '\\n'], ['\\0', '[\\0]']]) expect([a, canMiss(`^(?:${a}|${b})+=`), canMiss(`^(?:${a}|B)+=`)]).toEqual([a, true, false])
+  // so the form for a text in quotes is fine where a backslash is none of the others in it, and not where it is
+  for (const [set, is] of [['\\x20-\\x21\\x23-\\x7e', true], ['\\x20-\\x21\\x23-\\x5b\\x5d-\\x7e', false]] as const) expect([set, canMiss(`"(?<v>(?:\\\\.|[${set}])+)"`)]).toEqual([set, is])
+})
 test('a rule that ignores case is judged as one', () => {
   for (const src of ['(?:[A-Z][a-z]+)+Key=(?<v>\\S+)', '(?:[a-z]+[A-Z])+=(?<v>\\S+)']) expect([src, canMiss(src), canMiss(src, true), canMiss(src)]).toEqual([src, false, true, false])
   expect([canMiss('(?:(?-i:[a-z]+)-)+=\\S+', true), canMiss('(?:x+X)+=\\S+'), canMiss('(?:x+X)+=\\S+', true)]).toEqual([false, false, true])

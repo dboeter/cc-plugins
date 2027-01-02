@@ -28,6 +28,8 @@ const WORD_OP = /\w+(?:\[[\w@*]+\])?:?[-=+?]/y
 const SUM_OP = /[#!]?\w+(?:\[(?![\w@*]+\]:?[-=+?])|:(?![-=+?]))/y
 // $'…' of plain characters and escapes
 const ANSI = /\$'(?:[^'"`\\{}$]|\\[^'"`{}$\n])*'/y
+// a bracket, on the next line where bash joins that
+const OPENS = /(?:\\\n)*[({[]/y
 // The last opening bracket of arithmetic, `[[`, an array (`x[0]=1`, `x=(1)`) or an extended glob (`+(a|b)`). There bash
 // expands within single quotes, takes a # into a word, or reads on past an error, so no quotes around text hold.
 const ODD = /(?<=\((?:\\\n)*|[=?*+@!])\(|(?<=[\w$[])\[/y
@@ -75,7 +77,11 @@ const spots = (cmd: string): Spot[] | undefined => {
   const dollar = (i: number, end: number, how: How): number => {
     if (phAt(i)) return put(i, how)
     const c = cmd[i + 1]
-    if (c === '$') return phAt(i + 1) ? put(i + 1, how, { lone: true }) : i + 1
+    if (c === '$') {
+      // in quotes and in another expansion bash looks for the end of a bracket behind it, quotes and all, and then takes that for text
+      if ((how === 'dq' || nest) && !phAt(i + 1) && at(OPENS, i + 2)) unsure()
+      return phAt(i + 1) ? put(i + 1, how, { lone: true }) : i + 1
+    }
     if (c === '\\' && phAt(i + 2)) return put(i + 2, how, { slash: true, lone: true })
     // joined with the next line, it could open anything
     if (c === '\\' && cmd[i + 2] === '\n' && !/[ \t\n]/.test(cmd[i + 3] ?? '\n')) unsure()
@@ -313,6 +319,15 @@ const TILDE = /~[\w.+-]*$/
 // A value is text there too, as everywhere.
 const BEHIND_MATCH = /=~\s+(?:\\[^]|'[^']*'|"(?:[^"\\]|\\[^])*"|[^\s\\'"])*$/
 const isRegex = (near: string, v: string) => /[^\w\/:@%=-]/.test(v) && BEHIND_MATCH.test(near)
+// What bash tells by the letters of a word, before it puts in what a variable holds: a name that gets a value (`x=1`) or a body (`x()`), the
+// name behind `for` and its kin, a keyword, a pattern (`x@(a)`), and an operator in `[[`. A placeholder as written is none of these, so
+// neither is its value.
+const KEYWORDS = /^(?:if|then|elif|else|fi|time|for|in|until|while|do|done|case|esac|coproc|select|function)$/
+const isMore = (near: string, v: string, next: string) => {
+  const own = /[^\s;&|()<>]*$/.exec(near)![0].replace(PLAIN_PH, ''), all = own + v + joined(next.slice(0, 500))
+  return (/^\w*$/.test(own) && /^\w+(?:\[[^]*?\])?\+?=/.test(all)) || /^[^\s;&|()<>]+(?<!\$)(?:\(|[ \t]+\([ \t]*\))/.test(all) || KEYWORDS.test(/^[^\s;&|()<>]*/.exec(all)![0])
+    || /(?:^|[\s;&|(){}`])(?:function|for|select|coproc|time)\s+[^\s;&|()<>]*$/.test(near) || (all[0] === '-' && near.lastIndexOf('[[') > near.lastIndexOf(']]'))
+}
 // digits right before a `<` or `>` are the number of a file, in `echo 12>x`; `next`: what stands behind the value
 const isFileNumber = (v: string, next: string) => /^\d+[<>]/.test(v + joined(next.slice(0, 500)))
 
@@ -407,7 +422,7 @@ export const filledIn = (cmd: string, held: (p: string) => string | undefined): 
       const text = v.replace(/[$`\\]/g, '\\$&')
       return name ? { text: `{${name}}${text}`, from: before.length - name.length } : { text }
     }
-    if (s.how === 'sh') return { text: isInert && !/\{\S*$/.test(near) && !isFileNumber(v, cmd.slice(s.to)) ? v : word(v) }
+    if (s.how === 'sh') return { text: isInert && !/\{\S*$/.test(near) && !isFileNumber(v, cmd.slice(s.to)) && !isMore(near, v, cmd.slice(s.to)) ? v : word(v) }
     if (!LIVE.test(v) && !name) return { text: v }
     return { text: v.includes("'") ? `${name ? '""' : ''}${v.replace(/[$`"\\]/g, '\\$&')}` : `"'${v}'"` }
   })
@@ -422,7 +437,7 @@ export const typedIn = (cmd: string, held: (p: string) => string | undefined): s
   let isInert = true
   const out = cmd.replace(PLAIN_PH, (p, _n, _label, at: number) => {
     const v = held(p) ?? '', near = joined(cmd.slice(Math.max(0, at - 500), at))
-    isInert &&= INERT.test(v) && !/[$\\]$|\$\w+$|(?<!\$)\{\S*$|\$\{(?!\w+:?[-=+?])[^}]*$|\\(?:x\{?[\dA-Fa-f]*|[0-7]{1,3}|[uU][\dA-Fa-f]*|c)$/.test(near) && !TILDE.test(near) && !isRegex(near, v) && !isFileNumber(v, cmd.slice(at + p.length))
+    isInert &&= INERT.test(v) && !/[$\\]$|\$\w+$|(?<!\$)\{\S*$|\$\{(?!\w+:?[-=+?])[^}]*$|\\(?:x\{?[\dA-Fa-f]*|[0-7]{1,3}|[uU][\dA-Fa-f]*|c)$/.test(near) && !TILDE.test(near) && !isRegex(near, v) && !isFileNumber(v, cmd.slice(at + p.length)) && !isMore(near, v, cmd.slice(at + p.length))
     return v
   })
   const ends = [...new Set([...cmd.matchAll(DELIMITER)].map(m => m[1]!.replace(/\\(.)|['"]/g, '$1')))]

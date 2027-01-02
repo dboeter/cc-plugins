@@ -23,31 +23,28 @@ const parse = (src: string, isCaseless: boolean): Piece[][] => {
   // the cases a character counts in, by the rule or by the `(?i:` it stands in
   const cases = (x: string) => isCaseless ? [x, x.toLowerCase(), x.toUpperCase()] : [x]
   const one = (c: string) => chars(x => cases(x).includes(c), c.charCodeAt(0) > 127)
-  // what stands after a backslash: a class, or one character
-  const escaped = (): Chars => {
-    const c = src[i++] ?? '\\'
-    const known = classOf(c)
+  // what stands after a backslash: a class, or one character, also by its number in base 16 or 8
+  const escaped = (): Chars | string => {
+    const c = src[i++] ?? '\\', known = classOf(c), rest = src.slice(i, i + 4)
     if (known) return known
-    const hex = c === 'x' ? /^[0-9a-f]{2}/i.exec(src.slice(i)) : c === 'u' ? /^[0-9a-f]{4}/i.exec(src.slice(i)) : null
-    if (hex) { i += hex[0].length; return one(String.fromCharCode(parseInt(hex[0], 16))) }
-    return one(({ n: '\n', r: '\r', t: '\t', f: '\f', v: '\v', 0: '\0' } as Record<string, string>)[c] ?? c)
+    const by = (m: RegExpExecArray | null, base: number) => { if (m) i += m[0].length - (base === 8 ? 1 : 0); return m ? String.fromCharCode(parseInt(m[0], base)) : undefined }
+    return (c === 'x' ? by(/^[0-9a-f]{2}/i.exec(rest), 16) : c === 'u' ? by(/^[0-9a-f]{4}/i.exec(rest), 16) : by(/^(?:[0-3][0-7]{0,2}|[4-7][0-7]?)/.exec(c + rest), 8))
+      ?? (c === 'c' && /^[A-Za-z]/.test(rest) ? String.fromCharCode(src.charCodeAt(i++) % 32) : ({ n: '\n', r: '\r', t: '\t', f: '\f', v: '\v' } as Record<string, string>)[c] ?? c)
   }
+  const setOf = (x: Chars | string) => typeof x === 'string' ? one(x) : x
   const bracket = (): Chars => {
     const isNot = src[i] === '^'
     if (isNot) i++
-    let set = NONE, from: string | undefined
+    // a `\b` is a backspace in here
+    const next = () => src[i] !== '\\' ? src[i++]! : src[++i] === 'b' ? (i++, '\b') : escaped()
+    let set = NONE
     while (i < src.length && src[i] !== ']') {
-      const c = src[i++]!
-      if (c === '\\') { set = both(set, escaped()); from = undefined; continue }
-      if (c === '-' && from !== undefined && src[i] !== ']' && src[i] !== undefined) {
-        const a = from, b = src[i] === '\\' ? src[i += 1]! : src[i]!
-        i++
-        set = both(set, chars(x => cases(x).some(y => y >= a && y <= b), b.charCodeAt(0) > 127))
-        from = undefined
-        continue
-      }
-      set = both(set, one(c))
-      from = c
+      const a = next()
+      if (src[i] !== '-' || (src[i + 1] ?? ']') === ']') { set = both(set, setOf(a)); continue }
+      i++
+      // a `-` beside a class, as in `\w-a`, is one itself
+      const b = next()
+      set = typeof a === 'string' && typeof b === 'string' ? both(set, chars(x => cases(x).some(y => y >= a && y <= b), b.charCodeAt(0) > 127)) : [a, '-', b].map(setOf).reduce(both, set)
     }
     i++
     return isNot ? not(set) : set
@@ -75,7 +72,7 @@ const parse = (src: string, isCaseless: boolean): Piece[][] => {
         // a backreference, of any text; `\k` is one where the pattern has a group of that name, and else the letter
         const back = /^(?:[1-9]|k<([^>]*)>)/.exec(src.slice(i))
         if (back && (back[1] === undefined || src.includes(`(?<${back[1]}>`))) { i += back[0].length; piece.set = NONE; piece.min = 0 }
-        else piece.set = escaped()
+        else piece.set = setOf(escaped())
       } else if (c === '[') piece.set = bracket()
       else piece.set = c === '.' ? not(both(one('\n'), one('\r'))) : one(c)
       const times = /^(?:[*+?]|\{(\d+)(,(\d*))?\})\??/.exec(src.slice(i))

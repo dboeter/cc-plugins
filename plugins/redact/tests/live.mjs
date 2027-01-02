@@ -357,7 +357,7 @@ const scenarios = {
     const there = `WEB_SECRET=${web}\nWEB_PASSWORD=${word}\nMODE=blue\n`, says = 'echo "WEB_SECRET=$WEB_SECRET"; echo "WEB_PASSWORD=$WEB_PASSWORD"', far = [
       'ssh web cat /srv/app/.env', `ssh web 'while read -r l; do echo "$l"; done < /srv/app/.env'`, `sudo bash -c 'mapfile -t a < /srv/app/.env; printf "%s\\n" "\${a[@]}"'`, `sudo -u deploy bash -c '. /srv/app/.env; ${says}'`, `docker exec app sh -c 'set -x; . /srv/app/.env'`, `ssh web 'cp /srv/app/.env /tmp/redact-live.yml; cat /tmp/redact-live.yml; rm /tmp/redact-live.yml'`, `docker exec app sh -c 'cat "$1"' _ /srv/app/.env`, 'docker exec $(docker ps -qf name=app) cat /srv/app/.env', 'docker ps; C=$(docker ps -q); docker exec "$C" cat /srv/app/.env', "ssh web 'find /srv/app -name .env -exec cat {} +'",
       `ssh web <<'EOF'\nwhile read -r l; do echo "$l"; done < /srv/app/.env\nEOF`, "echo 'cat /srv/app/.env' | ssh web", "ssh web <<< 'cat /srv/app/.env'", 'scp web:/srv/app/.env conf.yml; cat conf.yml; rm conf.yml', 'ssh web cat /srv/app/.env > old.yml; diff -u old.yml config/prod.env; rm old.yml', `ssh web 'tar c -C /srv app' | tar xO app/.env`, `for f in /srv/app/.env; do echo "$f"; ssh web cat "$f"; done`,
-      'cmd.exe /c "type C:\\app\\.env"', 'powershell.exe -NoProfile -Command "Get-Content C:\\app\\.env"', "ssh win 'type C:\\app\\.env'",
+      'cmd.exe /c "type C:\\app\\.env"', 'powershell.exe -NoProfile -Command "Get-Content C:\\app\\.env"', 'powershell.exe -Command "& {Get-Content C:\\app\\.env}"', "ssh win 'type C:\\app\\.env'",
       // with nothing that names the file, what looks like a secret by itself
       ...[`docker exec app sh -c 'echo "WEB_SECRET=$WEB_SECRET"'`, `docker exec app sh -c 'cat /proc/self/environ | tr "\\0" "\\n"' | grep SECRET`, 'docker exec app env | grep SECRET', "ssh web 'grep -rh SECRET /srv/example.com'", 'sudo grep -rh SECRET /srv/example.com', `ssh web "cat /srv/app/run.sh; cat /srv/app/.env" | grep SECRET`],
     ]
@@ -368,11 +368,11 @@ const scenarios = {
     }))).flat())
 
     // the logs of a service, which have a key in front of each line too
-    const hex = (n, i) => Array.from({ length: n }, (_, j) => ((i * 7919 + j * j * 31 + i * j) % 16).toString(16)).join(''), lines = of => Array.from({ length: 60 }, (_, i) => of(i)).join('\n')
-    const logs = [i => `trace_id=${hex(32, i)} span_id=${hex(16, i)} INFO GET /orders/${i} 200`, i => `level=info request_id=${hex(16, i)}`, i => `time="2026-12-31T10:00:00Z" level=info msg="request done" request_id=${hex(16, i)}`]
-    check('but the log of a service there comes as it is', (await Promise.all(logs.map(async (of, i) => {
-      const w = world(), run = await w.run('go', [bash('docker logs web', 'last'), say('done')], { args: BYPASS, env: { PATH: `${elsewhere(w.at('..'), { 'app/out.log': lines(of) })}:${process.env.PATH}` } })
-      return run.result('last').includes(lines(of)) ? [] : [`format ${i}: ${run.result('last').slice(0, 120)}`]
+    const hex = (n, i) => Array.from({ length: n }, (_, j) => ((i * 7919 + j * j * 31 + i * j) % 16).toString(16)).join(''), lines = (of, n) => Array.from({ length: n }, (_, i) => of(i)).join('\n')
+    const logs = [[i => `trace_id=${hex(32, i)} span_id=${hex(16, i)} INFO GET /orders/${i} 200`, 60], [i => `level=info request_id=${hex(16, i)}`, 60], [i => `time="2026-12-31T10:00:00Z" level=info msg="request done" request_id=${hex(16, i)}`, 60], [i => `path=/orders?page=${i} status=200 request_id=${hex(32, i)}`, 3]]
+    check('but the log of a service there comes as it is', (await Promise.all(logs.map(async ([of, n], i) => {
+      const w = world(), run = await w.run('go', [bash('docker logs web', 'last'), say('done')], { args: BYPASS, env: { PATH: `${elsewhere(w.at('..'), { 'app/out.log': lines(of, n) })}:${process.env.PATH}` } })
+      return run.result('last').includes(lines(of, n)) ? [] : [`format ${i}: ${run.result('last').slice(0, 120)}`]
     }))).flat())
 
     // an output that is too long to show, as Claude reads it from the file it is told of, or finds that in its folder
@@ -957,8 +957,8 @@ const scenarios = {
   // random commands, as redact reads them and as bash does; starts so many processes that sessions beside it would wait
   async shell(check) {
     const { wrong, sure } = await fuzz({ plugin: plugin.dir, seed: Number(flags.seed), count: 3500 })
-    check(`bash agrees on ${sure.inVariable} commands with a value in a variable, ${sure.typedIn} with it typed in and ${sure.escaped} with an escaped placeholder`, wrong)
-    check('it was sure of enough commands to tell', Object.values(sure).every(n => n > 150))
+    check(`bash agrees on ${sure.inVariable} commands with a value in a variable, ${sure.typedIn + sure.plain} with it typed in and ${sure.escaped} with an escaped placeholder`, wrong)
+    check('it was sure of enough commands to tell', Object.entries(sure).every(([how, n]) => n > (how === 'plain' ? 40 : 120)))
     const { missed, ran } = await unseen({ plugin: plugin.dir, seed: Number(flags.seed), count: 2000 })
     check(`of ${ran} commands that bash runs among quotes, comments and heredocs, redact sees each`, missed)
     const { wrong: other, read } = await misread({ plugin: plugin.dir, seed: Number(flags.seed), count: 8000 })

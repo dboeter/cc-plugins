@@ -177,6 +177,10 @@ const nameHere = (name: string, args: readonly string[]) => /^(?:powershell|pwsh
   : name === 'find' && args.length > 1 && isEnvPath(args.at(-1)!) && !args.some(a => a[0] === '-') ? 'grep' : (args.some(a => /[.\\\/]/.test(a)) && ON_WINDOWS.find(([re]) => re.test(name))?.[1]) || name
 // one of these, and whether a script is for Windows, where a backslash parts folders and keeps nothing as it is
 const THEIRS = '(?:type|get-content|gc|findstr|select-string|sls|copy|copy-item|cmd|powershell|pwsh)(?:\\.exe)?', IS_THEIRS = new RegExp(`^${THEIRS}$`, 'i'), WINDOWS = new RegExp(`(?<![\\w\\\\])[a-z]:\\\\|(?<![\\w.-])${THEIRS}\\s`, 'i')
+// Such a script as a shell here would write it: a backslash stands for itself, a block in braces and what a variable gets are commands of
+// their own, and the `@` that keeps cmd from printing one is no part of it. Braces can be bash's too, `cat /srv/{a,b}/.env`, where no blank
+// stands in them.
+const asOurs = (script: string) => script.replace(/'[^']*'|\$\{[^{}]*\}|\{[^\s{}]*\}|\\(?=[\w.])|[{}]|(?<![\w$])\$[\w:]+\s*=\s*(?=[\w(&$[])|(?<![\w'"\/=])@(?=[a-z])/gi, m => m === '\\' ? '\\\\' : m === '{' || m === '}' ? ';' : m === '@' || /^\$[\w:]+\s*=/.test(m) ? '' : m)
 // `isTaking`: `xargs` runs it
 type Run = Omit<Command, 'words'> & { word: string; name: string; args: string[]; isRoot: boolean; isTaking: boolean }
 const runs = ({ words, ...more }: Command): Run => {
@@ -403,13 +407,24 @@ export const printedBy = (command: string, known: Values = new Map(), kindOf: (p
     isMixed ||= x.isMixed; isOpen ||= x.isOpen; isAny ||= x.isAny || (isAway && x.isOpen)
     into.push(...x.into); mixed.push(...x.mixed); taken.push(...x.taken)
   }
-  // The env files whose hash git is asked for by what a command has in a word, in a variable or piped into it: `git show $(git rev-parse
-  // HEAD~1:.env)`. That of a commit, as `git log` gives it, is one of more files.
-  const looksUp = all.filter(c => c.name === 'git' && c.args.some(a => /^(?:rev-parse|ls-tree|ls-files|hash-object)$/.test(a)) && c.args.some(isEnv))
+  // The env files whose hash git is asked for by what a command has in a word, in a variable or piped into it, `git show $(git rev-parse
+  // HEAD~1:.env)`, also where what it is piped into picks the file, as `git ls-tree -r HEAD | grep .env` does. The hash of a commit, as
+  // `git log` gives it, is one of more files.
+  // what is piped into one, or stands in its `< <(…)`
+  const before = (i: number) => { const from: number[] = []; for (let j = i; j > 0 && (all[j]!.isPiped || (j === i && all[j]!.from.includes('-'))); j--) from.push(j - 1); return from }
+  const picks = ({ name, args }: Run) => /^(?:[efz]?grep|rg|ag|ack)$/.test(name) ? picksBy('grep', args).others : args
+  const looksUp = all.flatMap((c, i) => {
+    if (c.name !== 'git' || !c.args.some(a => /^(?:rev-parse|rev-list|ls-tree|ls-files|hash-object)$/.test(a))) return []
+    const words = [...c.args]
+    for (let j = i + 1; all[j]?.isPiped; j++) words.push(...picks(all[j]!))
+    const files = words.filter(isEnv)
+    return files.length ? [{ i, files }] : []
+  })
   const askedBefore = (i: number) => {
-    const given = [...all[i]!.args.join(' ').matchAll(/\$\{?(\w+)/g)].map(m => m[1]!), before: Run[] = []
-    for (let j = i; j > 0 && all[j]!.isPiped; j--) before.push(all[j - 1]!)
-    return looksUp.filter(c => before.includes(c) || c.within === found[i] || c.within?.words.some(w => given.includes(/^(\w+)=/.exec(w)?.[1] ?? ''))).flatMap(c => c.args.filter(isEnv))
+    // its variables, and the commands that say one: `h=$(…)`, `for h in $(…)`, and `read h` with what it or the end of its loop takes in
+    const given = new Set([...all[i]!.args.join(' ').matchAll(/\$\{?(\w+)/g)].map(m => m[1]!)), says = (c: Command) => c.words.some((w, n) => given.has(/^(\w+)\+?=/.exec(w)?.[1] ?? '') || (c.words[n - 1] === 'for' && given.has(w)))
+    const isIn = all.some(c => c.name === 'read' && c.args.some(a => given.has(a))), from = new Set(all.flatMap((c, n) => n === i || (isIn && /^(?:read|done)$/.test(c.name)) ? before(n) : []))
+    return looksUp.filter(({ i: at }) => { const c = all[at]!.within; return from.has(at) || (!!c && (c === found[i] || says(c))) }).flatMap(x => x.files)
   }
   for (const [i, c] of all.entries()) {
     const { word, name, args, from, isRoot, isPiped } = c, next = c.next && runs(c.next), isThere = THERE.test(name)
@@ -435,7 +450,7 @@ export const printedBy = (command: string, known: Values = new Map(), kindOf: (p
     // `isMore`: it prints other files than env files, of which it prints `own` or looks for some. What a program that redact does not
     // know prints is no other file's. `isNone`: it prints no line of an env file.
     let isMore = false, isNone = false, own = [...by.own, ...by.others].filter(isEnv).length
-    const read = (script: string) => printedBy(isThere && WINDOWS.test(script) ? script.replace(/'[^']*'|\\(?=[\w.])/g, m => m === '\\' ? '\\\\' : m) : script, vars, isThere ? p => isFile(p) ? 'file' : undefined : kindOf, depth + 1, seen)
+    const read = (script: string) => printedBy(isThere && WINDOWS.test(script) ? asOurs(script) : script, vars, isThere ? p => isFile(p) ? 'file' : undefined : kindOf, depth + 1, seen)
     // One that is piped into reads the file it is given alone, but where a `-` says both. So what looks like one is none that it prints
     // beside those lines: the word of an option, as in `| bat -l env`. What `echo` gives can be an answer: `echo y | ssh web cat a.txt`.
     const isAlone = isPiped && !isRoot && !c.isTaking && !/^(?:echo|printf|yes|true|:)$/.test(all[i - 1]?.name ?? '') && !args.some(a => /^(?:-|\/dev\/(?:stdin|fd\/0))$/.test(a))

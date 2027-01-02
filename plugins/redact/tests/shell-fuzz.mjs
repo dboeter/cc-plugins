@@ -16,13 +16,13 @@ registerHooks({ resolve: (name, context, next) => next(/^\.\/[\w-]+$/.test(name)
 
 const PH = '${' + 'REDACT_7:?KEY}', ESC = '${!' + 'REDACT_7:?KEY}'
 // values that mean something to bash, or run on into what stands before them
-const VALUES = ['W0rd-9x', "it's-4Secret", 'Pa$$w0rd9x', 'ab$HOME-12cd', 'ab"cd-12ef', 'ab\\\\cd-12ef', 'x$(echo RAN)9a', 'x$(kill -9 $$)9a', 'x[$(kill -9 $$)]', 'x`kill -9 $$`9a', 'x`kill -9 $$ #', '1)) ; echo RAN; ((1', 'a`echo RAN`b', `it's"$x`, 'a b  c', '*', '[a-z]*', 'x;y&z|a>b<c(d)', '#x y', '{a,b}', '~', 'E', 'a\nE\necho RAN\nb', 'X\necho RAN', 'echo RAN\nE', 'E) ; echo RAN; (true', 'X) ; echo RAN; (true', 'E \\\nX\necho RAN', 'a\\\nb', 'x\\', '-x\t1', '!!', '41', '5', 'ot', 'a.b+c', 'p(1|^x$', 'p&q', '%p[1]s?']
+const VALUES = ['W0rd-9x', "it's-4Secret", 'Pa$$w0rd9x', 'ab$HOME-12cd', 'ab"cd-12ef', 'ab\\\\cd-12ef', 'x$(echo RAN)9a', 'x$(kill -9 $$)9a', 'x[$(kill -9 $$)]', 'x`kill -9 $$`9a', 'x`kill -9 $$ #', '1)) ; echo RAN; ((1', 'a`echo RAN`b', `it's"$x`, 'a b  c', '*', '[a-z]*', 'x;y&z|a>b<c(d)', '#x y', '{a,b}', '~', 'E', 'a\nE\necho RAN\nb', 'X\necho RAN', 'echo RAN\nE', 'E) ; echo RAN; (true', 'X) ; echo RAN; (true', 'E \\\nX\necho RAN', 'a\\\nb', 'x\\', '-x\t1', '!!', '41', '5', 'ot', 'a.b+c', 'p(1|^x$', 'p&q', '%p[1]s?', 'x=1', 'a+=b', 'dG9rZW4x==', 'abc', '-eq', 'then']
 // The word in a value's place, a dot in front so bash reads none of it as part of the `$x`, `$$` or `~` before it. Behind a
 // backslash it has a `$` in front, as the placeholder has: outside single quotes the backslash goes with it.
 const WORD = '.WORD.', BEHIND = '$.BEHIND.'
 const typed = (cmd, p) => cmd.split(p).reduce((a, b) => a + (/\\*$/.exec(a)[0].length % 2 ? BEHIND : WORD) + b)
 const swapped = (out, v) => out.replaceAll(BEHIND, () => v).replaceAll(WORD, () => v)
-const WORDS = ['a', 'b1', '-x', '=', 'k:', '#', 'a#b', '', ' ', '\\ ', '\\$', '\\\\', '\\"', "\\'", '\\\n', '$', '$$', '$x', '${x}', '${x:-"d e"}', "${x:-'d'}", '${x:-${HOME}}', '${HOME//\\//_}', "${x:-it's}", '$((1+2))', '$((1 << 4))', '\\', '{a,b}', '~', '%s', '\t', '!', 'E', 'X', '\\x4', '\\u12', '{1..', '~ro']
+const WORDS = ['a', 'b1', '-x', '=', 'k:', '#', 'a#b', '', ' ', '\\ ', '\\$', '\\\\', '\\"', "\\'", '\\\n', '$', '$$', '$x', '${x}', '${x:-"d e"}', "${x:-'d'}", '${x:-${HOME}}', '${HOME//\\//_}', "${x:-it's}", '$((1+2))', '$((1 << 4))', '\\', '{a,b}', '~', '%s', '\t', '!', 'E', 'X', '\\x4', '\\u12', '{1..', '~ro', '$${']
 
 // a linear congruential generator, so a seed gives the same commands every time
 export const random = seed => {
@@ -74,6 +74,10 @@ const maker = seed => {
         return `; : sum sum; x=${part(p, 3)}; ${pick([`unset "${n}"`, `read -r "${n}" <<< 1`, `printf -v "${n}" %s 1`, `declare "${n}=1"`, `f() { local "${n}=1"; }; f`, `[ -v "${n}" ]`, `[[ ! -v ${n} ]]`, `wait -n -p "${n}"`, `n="${n}"; echo "\${!n}"`, `n="${n}"; echo $((n))`, `declare -n r="${n}"; echo "$r"`,
           'echo $((x))', 'a=([$x]=1)', 'a=([ $x ]=1)', 'a+=(b [$x]=1)', 'echo "${a[$x]}"', `a=(1 2); echo "\${${pick(['HOME', 'a[0]', 'a[@]', 'a[-1]', '1', '@', '*', '#', '?', '$', '-', '_'])}${pick([':x', ':0:x', ': -x', ':$x'])}}"`, 'echo "${x@P}"', 'for ((i=x; i<1; i++)); do :; done', 'OPTIND=$x', 'PS4=$x; set -x; :; set +x', 'compgen -W "$x" z'])}; echo `
       },
+      // where bash tells by the letters of a word what it is, before it puts in what a variable holds
+      () => { const at = pick(['', '', 'a', '-', p]); return pick([`; ${at}${p}${pick(['', '=1', '+=1', '[0]=1', 'b', '/x=1'])} echo hi; echo `, `; y=1 ${at}${p} echo hi; echo `, `; (${at}${p}${pick(['', ' '])}() { echo in; }; abc; aabc); echo `, `; (function ${p} { echo in; }; abc); echo `, `; for ${p} in 1 2; do echo in; done; echo `, `; [[ ${pick(['1 ', ''])}${at}${p}${pick([' 1', ''])} ]] && echo same; echo `, `; y='1 2'; export ${at}${p}=$y; echo `, `; if ${p} echo hi; then echo in; fi; echo `, `; z=(${at}${p} b); echo \${#z[@]}; echo `]) },
+      // a `$$` before a bracket, which bash reads on past in quotes
+      () => `"${pick(['$$', '$$$$', 'a$$', '\\$$', '$$\\\n'])}${pick(['{x:-', '{1..', '(echo ', '((1+', '[1+'])}${pick(['', '"', "'"])}${p}${pick(['', '"', "'"])}${pick(['}', ')', '))', ']', ''])}"`,
       () => { const q = whole ? '"' : ''; return pick([`${q}$((echo ${part(p, 3)}) | cat)${q}`, `; ((echo ${part(p, 3)}) | cat); echo `, `${q}$((cat <<E\n${some(p, 2)}\nE\n) | cat)${q}`]) },
     ]
     return kinds[upTo(depth > 2 ? 6 : kinds.length)]()
@@ -102,13 +106,14 @@ const run = (cmd, value = '') => new Promise((done, fail) => {
 // all of these at once, as many as there are processors
 export const inTurn = (todo, each) => Promise.all(Array.from({ length: os.availableParallelism() }, async () => { while (todo.length) await each(todo.pop()) }))
 
-// whether a bare `declare` printed all variables, one of which is the text of the command, which differs between the ways to run it
-const isListing = ran => /^BASH_EXECUTION_STRING=/m.test(ran?.out ?? '')
+// whether a bare `declare` or `export` printed all variables: one has the value, and one the text of the command, which differs between the
+// ways to run it
+const isListing = ran => /^(?:BASH_EXECUTION_STRING=|declare -x PATH=)/m.test(ran?.out ?? '')
 
 // the commands shell.ts reads otherwise than bash does, and how many it was sure of
 export async function fuzz({ plugin, seed, count }) {
-  const { asText, expands, filledIn, withVars } = await import(pathToFileURL(path.join(plugin, 'hooks/shell.ts')))
-  const make = maker(seed), wrong = [], sure = { asWritten: 0, inVariable: 0, typedIn: 0, escaped: 0 }
+  const { asText, expands, filledIn, typedIn, withVars } = await import(pathToFileURL(path.join(plugin, 'hooks/shell.ts')))
+  const make = maker(seed), wrong = [], sure = { asWritten: 0, inVariable: 0, typedIn: 0, plain: 0, escaped: 0 }
   const checks = []
   for (let i = 0; i < count; i++) {
     const p = i % 4 === 3 ? ESC : PH, v = VALUES[i % VALUES.length], cmd = make(p, /[\s*?[\]]/.test(v))
@@ -127,13 +132,14 @@ export async function fuzz({ plugin, seed, count }) {
       continue
     }
     const held = () => v
-    const forms = { inVariable: withVars(cmd, held, () => 'REDACT_7'), typedIn: filledIn(cmd, held) }
+    // `plain`: in a command that redact can't read
+    const forms = { inVariable: withVars(cmd, held, () => 'REDACT_7'), typedIn: filledIn(cmd, held), plain: typedIn(cmd, held) }
     if (expands(cmd)) sure.asWritten++
     for (const how of Object.keys(forms)) if (forms[how] !== undefined) sure[how]++
     if (Object.values(forms).every(f => f === undefined)) continue
     // In arithmetic, as an array's index, the plain word is worked out as another text than the value. The command as it is written
     // tells there what a value gives, where redact runs it like that, and else only that nothing in it runs.
-    const isSum = /\bsum\b[^]*REDACT|(?:[ ;{]a\[|=\(\[|\$\[|\[\[ (?![^\]\n]*=~)|let "n=|-i n=)[^\]\n]*REDACT|\$\(\((?:1\+[^)\n]*|[(]?(?:echo|cat)[^]*)REDACT/.test(cmd)
+    const isSum = /\bsum\b[^]*REDACT|(?:[ ;{]a\[|=\(\[|\$\[|\[\[ (?![^\]\n]*=~)|let "n=|-i n=)[^\]\n]*REDACT|\$\(\((?:1\+[^)\n]*|[(]?(?:echo|cat)[^]*)REDACT|\$\[1\+(?:\n|\$\()[^]*REDACT/.test(cmd)
     if (isSum) {
       checks.push(async () => {
         const want = forms.inVariable === cmd ? await run(cmd, v) : undefined
