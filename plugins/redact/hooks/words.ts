@@ -101,8 +101,9 @@ const inside = (text: string, start: number, all: About, isPaired: boolean): Ins
 // A simple command: its words, their quotes and backslashes undone, the files it reads by `<` (`from`), which are among its words
 // too, those it writes to (`into`) and the texts it is given by `<<<` (`fed`). `isPiped`: it reads what another prints, and `next`
 // is the one that reads what it prints. `within`: the one that has what it prints in a word, as `$(…)` puts it there, and `feeds` the one
-// that is given it by a `<<<`. `out`: the one of `into` that what it prints goes to, where a `2>` has its errors. `docs`: its heredocs.
-export type Command = { words: string[]; from: string[]; into: string[]; fed: string[]; isPiped: boolean; next?: Command; within?: Command; feeds?: Command; out?: string; docs?: string[] }
+// that is given it by a `<<<`. `out`: the one of `into` that what it prints goes to, where a `2>` has its errors. `docs`: its heredocs, and
+// `isInDoc`: it stands in one.
+export type Command = { words: string[]; from: string[]; into: string[]; fed: string[]; isPiped: boolean; next?: Command; within?: Command; feeds?: Command; out?: string; docs?: string[]; isInDoc?: boolean }
 // a redirect, with what it goes to where that is a number: `2>&1`
 const REDIRECT = /<<<|&>>?|[<>]+(?:&(?:\d+-?|-)|[&|])?/y
 const fresh = (isPiped = false): Command => ({ words: [], from: [], into: [], fed: [], isPiped })
@@ -117,11 +118,11 @@ export const commandsIn = (text: string, depth = 0): Command[] => {
     endWord()
     // the files it reads by `<` are given to it, and `$(<x)` prints one
     if (now.from.length) now.words.push(...now.words.length ? [] : ['cat'], ...now.from)
-    if (now.words.length || now.into.length || now.fed.length) { all.push(now); const next = fresh(isPipe); if (isPipe) now.next = next; now = next } else now.isPiped ||= isPipe
+    if (now.words.length || now.into.length || now.fed.length || now.docs) { all.push(now); const next = fresh(isPipe); if (isPipe) now.next = next; now = next } else now.isPiped ||= isPipe
     to = now.words
     isList = false
   }
-  const inner = (texts: readonly string[], isWord = false) => { if (depth < 3) for (const x of texts) for (const c of commandsIn(x, depth + 1)) { if (isWord && !c.within && !c.feeds) c[to === now.fed ? 'feeds' : 'within'] = now; all.push(c) } }
+  const inner = (texts: readonly string[], isWord = false, isDoc = false) => { if (depth < 3) for (const x of texts) for (const c of commandsIn(x, depth + 1)) { if (isWord && !c.within && !c.feeds) c[to === now.fed ? 'feeds' : 'within'] = now; if (isDoc) c.isInDoc = true; all.push(c) } }
   for (let i = 0; i < text.length;) {
     if (text[i] === '#' && word === undefined) { const nl = text.indexOf('\n', i); i = nl < 0 ? text.length : nl; continue }
     const quoted = text[i] === '"' && tries > 0 ? within(text, i, own) : undefined
@@ -148,7 +149,8 @@ export const commandsIn = (text: string, depth = 0): Command[] => {
       tries--
     }
     const doc = text[i] === '<' ? docAt(text, i, own) : undefined
-    if (doc) { endWord(); docs.push({ ...doc, of: now }); i = doc.to; continue }
+    // a command of its own where it stands behind a `)`, as its `<<<` is
+    if (doc) { endWord(); now.docs ??= []; docs.push({ ...doc, of: now }); i = doc.to; continue }
     // one that nothing ends has all the rest as its body: that is read on as commands, and here for those in a text
     if (endless > 0 && text.startsWith('<<', i) && text[i + 2] !== '<') { endless--; inner(within(text.slice(i), -1, own)!.inner) }
     REDIRECT.lastIndex = i
@@ -176,8 +178,8 @@ export const commandsIn = (text: string, depth = 0): Command[] => {
       end()
       for (const { name, isRaw, of } of docs.splice(0)) {
         const { end: stop, to } = docEnd(text, i, name), body = text.slice(i, stop), joined = body.replace(/(?<!\\)((?:\\\\)*)\\\n/g, '$1')
-        ;(of.docs ??= []).push(body)
-        inner([body, ...isRaw ? [] : within(joined, -1, about(joined))?.inner ?? []])
+        of.docs!.push(body)
+        inner([body, ...isRaw ? [] : within(joined, -1, about(joined))?.inner ?? []], false, true)
         i = to
       }
     } else if (p === '\\\n' || (p === '$' && text[i] === '"')) continue

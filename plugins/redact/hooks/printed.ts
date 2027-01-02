@@ -1,5 +1,5 @@
 import { ENV_NAME, envPathsIn, isEnvPath, isOtherFile, isPatch, isSurelyEnv, openAt } from './calls'
-import { envValues, isEnvSecret, type EnvValue } from './env'
+import { envValues, isEnvSecret, isSecretName, type EnvValue } from './env'
 
 // What a tool printed of an env file: which of its lines are the file's, as far as the text itself tells, and the values in them.
 
@@ -39,31 +39,37 @@ const LEAD = '(?:\\d{1,9}[:\\t] ?)?(?:[+<>-] ?)?(?:#\\s{0,9})?', LED = `${LEAD}(
 // counts only on one that is surely an env file's. What a program says of an error has them too, `rpc error: code = NotFound desc = …`,
 // `gpg: key 3F2A…: public key` and `Trace ID: 3f2a…`, and so has a title, `old: KEY=value`. So one that is an ordinary word counts only where a
 // line can start: behind what a tool puts there, the first word, or another key, in a list. And behind a `:` stands a text in quotes, or a
-// single word that is no key itself, up to the end or the next key, but where the name alone says secret.
+// single word that is no key itself, up to the end or the next key, but where the name alone says secret. What the shell itself says of a
+// variable or a command is no value.
 const LOOSE = new RegExp(`${EDGE}(?:export\\s+)?(\\d{0,9}[A-Za-z_][\\w.-]{0,200})(?:${BLANK}+=${BLANK}*|=${GAP}+|(:)${GAP}+)(?=\\S)`, 'g')
-const [ALONE, WORD_ALONE] = ['(?:[\\s,;|&\0]|\\\\[nrt]){1,9}', '\\s{0,9}(?:[,;|&\0]|\\\\[nrt])\\s{0,9}'].map(by => new RegExp(`^(?:["'\`]|(?!${LED}${IS})\\S+?(?:\\s*$|\\s+#|${by}${LED}${IS}))`)) as [RegExp, RegExp]
-// more than one on a line with a blank between them, each with a single word behind it
-const LIST = new RegExp(`^\\s*(?:\\S+\\s+)?(?:${LED}(?:\\s*=\\s*|:\\s+)\\S+(?:\\s+|$)){2,}$`)
+const [ALONE, WORD_ALONE] = [`(?:${GAP}|[,;|&\0]|\\\\[nrt]){1,9}`, `${GAP}{0,9}(?:[,;|&\0]|\\\\[nrt])${GAP}{0,9}`].map(by => new RegExp(`^(?:["'\`]|(?!${LED}${IS})\\S+?(?:${GAP}*$|${GAP}+#|${by}${LED}${IS}))`)) as [RegExp, RegExp]
+const OF_SHELL = /^(?:unbound variable|parameter (?:not set|null or not set|not set or null)|read-?only variable|is read only|(?:command )?not found|no such file or directory|permission denied|is a directory|bad (?:substitution|variable name|array subscript)|(?:invalid|not a valid) (?:variable name|identifier|indirect expansion)|ambiguous redirect|integer expression expected)\s*$/i
+const SHELL_SAYS = /^\s*(?:-?(?:\S{0,200}\/)?(?:ba|da|z|k|mk|a)?sh:(?: line)? ?\d+|(?!\S{0,300}\.env)\S{1,300}: line \d+): /
+// more than one on a line with a blank between them, each with a single word behind it, or two in capitals where the first has that
+const IS_WORD = '(?:\\s*=\\s*|:\\s+)\\S+', LED_CAPITAL = `${LEAD}(?:export\\s+)?\\d{0,9}[A-Z_][A-Z\\d_]*`
+const LIST = new RegExp(`^\\s*(?:\\S+\\s+)?(?:(?:${LED}${IS_WORD}(?:\\s+|$)){2,}$|${LED_CAPITAL}${IS_WORD}\\s+${LED_CAPITAL}(?:\\s*=|:\\s))`)
+// What a tool puts before a line is a file's name, a number or a time, in words of their own: `awk '{print FILENAME, FNR, $0}'`, `ts`.
+const PUT_BEFORE = /^\s*(?:(?:(?![A-Za-z][\w-]{0,99}:\s)(?=\S{0,300}(?:[\d\/]|\.env))\S{1,300}|Mon|Tue|Wed|Thu|Fri|Sat|Sun|Jan|Feb|Mar|Apr|May|June?|July?|Aug|Sept?|Oct|Nov|Dec|[AP]M|UTC|GMT|[CEMP][ES]T|CEST)\s+){0,9}/
 const looseOn = (line: string) => {
-  const all = [...line.matchAll(LOOSE)], second = /^\s*(?:\S+\s+)?/.exec(line)![0].length
-  // whether a key stands before it
-  let isList = all.length > 0 && (OWN.test(line.trimStart()) || LIST.test(line))
+  const all = [...line.matchAll(LOOSE)], second = /^\s*(?:\S+\s+)?/.exec(line)![0].length, first = PUT_BEFORE.exec(line)![0].length, isOfShell = SHELL_SAYS.test(line)
+  // whether a key stands before it, and where the value of that one starts
+  let isList = all.length > 0 && (OWN.test(line.trimStart()) || LIST.test(line)), last = -1
   return all.flatMap(m => {
     const at = m.index, to = at + m[0].length, name = m[1]!, near = line.slice(Math.max(0, at - 40), at)
-    const isStart = isList || (at <= second && !(m[2] && /(?:^|\s)[A-Za-z]+\s+$/.test(near))) || /[^\s$]$|[-#<>+|*!)\]]\s+$/.test(near)
+    const isStart = isList || at <= first || (at <= second && !(m[2] && /(?:^|\s)[A-Za-z]+\s+$/.test(near))) || /[^\s$]$|(?:[-#<>+|*!)\]]\s+|\t\s*)$/.test(near)
     const isCapital = /^[A-Z\d_]+$/.test(name), isWord = /^(?:[A-Z]?[a-z]+|[A-Z]+)$/.test(name), isParted = /[A-Za-z\d][_.][A-Za-z\d]/.test(name) || (isCapital && !isWord)
-    // asked last, as it takes longest
-    const isSecret = () => isEnvSecret(name, 'correcthorse')
     const isKey = () => {
-      if (!m[2]) return isStart || isCapital || isParted || isSecret()
+      if (!m[2]) return isStart || isCapital || isParted || isSecretName(name)
+      if (isOfShell || (line.length - to < 60 && OF_SHELL.test(line.slice(to)))) return false
       if ((isStart || isParted) && (isList || isParted ? ALONE : WORD_ALONE).test(line.slice(to))) return true
       // `invalid token: …`
       if (isWord && !isCapital && !isStart) return false
       // any text can stand behind one that says secret, but where that is an ordinary word behind another, `Host key: …`
-      return isSecret() && (isParted || (isStart && !/[A-Za-z]\S*\s+$/.test(near)) || ALONE.test(line.slice(to)))
+      return isSecretName(name) && (isParted || at <= first || (isList && isCapital) || (isStart && !/[A-Za-z]\S*\s+$/.test(near)) || (last >= 0 && at - last < 300 && /^\S+\s+$/.test(line.slice(last, at))) || ALONE.test(line.slice(to)))
     }
     if (!isKey()) return []
     isList = true
+    last = to
     return [{ at, to }]
   })
 }
@@ -148,8 +154,7 @@ const readsAs = (line: string): 'log' | 'either' | undefined => {
 // Whether a text looks like an env file's as a whole: half its lines are comments or have a key in front, and one of these at least can
 // be no log's. That has the same key on line after line too, and an env file only one for a secret, as in all that git knows of it.
 const isEnvText = (lines: readonly string[]) => {
-  const seen = new Map<string, number>(), secret = new Map<string, boolean>()
-  const isSecret = (key: string) => { let is = secret.get(key); if (is === undefined) secret.set(key, is = isEnvSecret(key, 'correcthorse')); return is }
+  const seen = new Map<string, number>()
   let own = 0, either = 0
   for (const line of lines) {
     const key = /^(?:export\s+)?(\d*[A-Za-z_][\w.-]*)=/.exec(line)?.[1]
@@ -157,7 +162,7 @@ const isEnvText = (lines: readonly string[]) => {
     const kind = readsAs(line), times = (seen.get(key) ?? 0) + 1
     seen.set(key, times)
     if (kind === 'log') continue
-    if ((!kind && times <= 3) || isSecret(key)) own++
+    if ((!kind && times <= 3) || isSecretName(key)) own++
     else if (times <= 3) either++
   }
   return own > 0 && (own + either) * 2 >= lines.length
@@ -249,8 +254,12 @@ const placesOf = (raw: readonly string[], isWordDiff: boolean, isRun: boolean, i
   let sides: Part[] = [{}], by: 'diff' | 'head' | undefined, left: [number, number] | undefined, isDone = false, isBlock = false, isByWord = false, isWhole = false, isTitle = false, lead = '', from = -1, ofGit: string[] = []
   const start = (to: typeof by, all: Part[], before = '') => { by = to; sides = sidesOf(all); left = undefined; from = -1; isDone = false; isBlock = true; isTitle = to === 'head'; lead = before }
   const at = (i: number, before: string) => behind(raw[i] ?? '', before), isSide = (l: string) => l.startsWith('--- ') || l.startsWith('+++ ')
-  // the top of another file's diff, also where the one before it was cut off
-  const isTop = (i: number) => { const m = HEADING.exec(raw[i]!), to = m?.[1] ?? ''; return !!m && (m[2] === 'diff --git ' ? GIT_PATHS.test(raw[i]!.slice(m[0].length)) : m[2] === '--- ' && at(i + 1, to).startsWith('+++ ') && at(i + 2, to).startsWith('@@ -')) }
+  // The top of another file's diff, also where the one before it was cut off. One line of the top is enough where it names an env file as git does,
+  // `--- a/x/.env`: a filter can have taken the others, and some of the lines of the hunk before it.
+  const isTop = (i: number) => {
+    const m = HEADING.exec(raw[i]!), to = m?.[1] ?? '', kind = m?.[2] ?? '', text = raw[i]!.slice(m?.[0].length ?? 0)
+    return kind === 'diff --git ' ? GIT_PATHS.test(text) : (kind === '--- ' && at(i + 1, to).startsWith('+++ ') && at(i + 2, to).startsWith('@@ -')) || (/^(?:---|\+\+\+) $/.test(kind) && /^"?[ab]\//.test(text) && pathsOf(kind, text).some(p => isEnvPath(p)))
+  }
   // Whether a hunk is there to its end: its lines are as many as it says, one of them a change, and where it starts with a line of both
   // sides but ends with a change, as at the end of a file, no line of a diff follows. One that `head` cut off goes on into what the
   // next command printed.
@@ -324,8 +333,8 @@ const placesOf = (raw: readonly string[], isWordDiff: boolean, isRun: boolean, i
 // Whether a line can have a secret in it. No value of fewer than eight characters is one, but for a path, an address, and a name with a
 // password behind it.
 const canHold = (line: string) => { const at = line.indexOf('='); return at >= 0 && (line.length - at > 8 || /[\/:@]/.test(line.slice(at))) }
-// the same for one that can have a key as in LOOSE
-const canHoldLoose = (line: string) => canHold(line) || /[\w.-](?:\s+=|:)\s*\S{4}/.test(line)
+// the same for one that can have a key as in LOOSE, also behind the mark that one in red or green has
+const canHoldLoose = (line: string) => canHold(line) || /[\w.\-\]}](?:\s+=|:)\s*\S{4}/.test(line)
 // a line without its number, and without the mark of a diff
 const bareLine = (line: string, isDiff: boolean) => { const rest = line.replace(/^\s*\d+(?:: |[:-])/, ''); return isDiff || !OWN.test(rest.trimStart()) ? rest.replace(/^\s*[+<>-] ?/, '') : rest }
 

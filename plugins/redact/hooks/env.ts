@@ -165,6 +165,13 @@ const saysSecret = (words: readonly string[]) => {
   // PWD alone is the shell's folder
   return SECRET_WORD.test(last) && !(/^KEYS?$/.test(last) && OTHER_KEY.test(all.at(-2) ?? '')) && !(all.length === 1 && last === 'PWD')
 }
+// Whether a key's name alone says that it has a secret, whatever that looks like. A long text has the same names over and over.
+const judged = new Map<string, boolean>()
+export const isSecretName = (key: string) => {
+  let is = judged.get(key)
+  if (is === undefined) { if (judged.size > 5000) judged.clear(); judged.set(key, is = saysSecret(wordsOf(key))) }
+  return is
+}
 // Whether a name says it of its value with a word behind that says which one: any but one a setting has, and of a password
 // also whose it is (DB_PASSWORD_USER).
 const WHOSE = /^(?:USER|SERVICE|SERVER|SOURCE|TARGET|CLUSTER|PROJECT|DOMAIN|JOB|TASK)$/

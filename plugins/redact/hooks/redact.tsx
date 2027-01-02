@@ -444,14 +444,21 @@ const between = (s: string, f: (part: string) => string, g = (p: string) => p) =
 // vault does not hold (a doc naming the format) reads escaped, so writing it back gives the
 // literal. Masking twice is masking once. `isKept`: a text that Claude has read, where such a one
 // can be of a vault that is gone, or that a fork does not have. It stays, and a call with it is refused.
-export const mask = (text: string, h: Held, patterns: readonly Pattern[], isKept = false, more = 3): string => {
-  const s = adopt(text, h), plain = (t: string) => maskPlain(t, h, patterns, isKept)
-  let out = plain(s)
+export const mask = (text: string, h: Held, patterns: readonly Pattern[], isKept = false): string => {
+  const s = adopt(text, h), plain = (t: string) => maskPlain(t, h, patterns, isKept), isTouched = (t: string) => !!knownOf(h)?.touched.test(t)
+  let out = plain(s), was = s
   // Colour codes within a value, as `grep --color` puts them around what it found, or right before one keep it from being
   // found. Where that happened, the text goes without them.
   if (s.search(CODES) >= 0) { const bare = out.replace(CODES, ''); if (plain(bare) !== bare) out = plain(s.replace(CODES, '')) }
-  // What touched a value, a short one or what a rule finds by the edge of a word, is found now that a placeholder stands there.
-  return more > 0 && out !== s && knownOf(h)?.touched.test(out) ? mask(out, h, patterns, isKept, more - 1) : out
+  // What touched a value, a short one or what a rule finds by the edge of a word, is found now that a placeholder stands there, and then what touched
+  // that one. So a row of them takes a turn for each, where after three the values alone are looked for, in the lines that have one.
+  for (let more = 3; more && out !== was && isTouched(out); more--) { was = out; out = plain(out) }
+  return out !== was && isTouched(out) ? settled(out, t => isTouched(t) ? maskPlain(t, h, [], isKept) : t) : out
+}
+// Each line with `f` done to it until that changes nothing more, up to some twelve million characters in all.
+const settled = (text: string, f: (line: string) => string) => {
+  let left = 12_000_000
+  return text.split('\n').map(line => { for (let was = ''; line !== was && left > 0; left -= line.length) { was = line; line = f(line) } return line }).join('\n')
 }
 // What keeps a pattern from knowing a value, as JSON, a URL, markdown or a regex writes the text around it: a backslash before a symbol
 // of keys, addresses, hosts and phone numbers (`sk\_live`, `db\.internal`), an escape that ends right before a word (`\nhunter2`,

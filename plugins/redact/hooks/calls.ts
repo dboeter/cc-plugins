@@ -44,19 +44,37 @@ const braced = (word: string): string[] => {
   }).slice(0, MANY)
   return all
 }
+// What `${x#*:}`, `${x%/*}`, `${x/old/new}` and `${x:4}` make of a value, by what stands behind the name there. One whose pattern has more than a
+// single `*` in it leaves the value as it is.
+const cutBy = (value: string, by: string): string => {
+  const [, kind = '', rest = ''] = /^(##?|%%?|\/{1,2}|:)(.*)$/s.exec(by.replace(/["']/g, '')) ?? []
+  if (kind === ':') {
+    const [at = 0, count] = rest.split(':').map(Number), from = at < 0 ? value.length + at : at
+    return from < 0 ? '' : count === undefined ? value.slice(from) : Number.isNaN(count) ? value : value.slice(from, count < 0 ? count : from + count)
+  }
+  const [glob = '', ...to] = kind[0] === '/' ? rest.split('/') : [rest], [head = '', tail, ...more] = glob.split('*'), isLong = kind.length > 1
+  if (!glob || more.length || /[?[]/.test(glob)) return value
+  // without a `*` it is a text that stands there or does not
+  if (tail === undefined) return kind[0] === '#' ? value.startsWith(head) ? value.slice(head.length) : value : kind[0] === '%' ? value.endsWith(head) ? value.slice(0, -head.length) : value : isLong ? value.split(head).join(to.join('/')) : value.replace(head, () => to.join('/'))
+  if (kind[0] === '#') { const at = isLong ? value.lastIndexOf(tail) : value.indexOf(tail, head.length); return value.startsWith(head) && at >= head.length ? value.slice(at + tail.length) : value }
+  const before = value.slice(0, value.length - tail.length), at = kind === '%' ? before.lastIndexOf(head) : value.indexOf(head), end = value.lastIndexOf(tail)
+  if (kind[0] === '%') return value.endsWith(tail) && at >= 0 && at <= before.length - head.length ? value.slice(0, at) : value
+  return at >= 0 && end >= at + head.length ? value.slice(0, at) + to.join('/') + value.slice(end + tail.length) : value
+}
 // Every reading of a word: `~` and the variables that are known filled in, its braces written out.
 export const readings = (word: string, vars: Values): string[] => {
   let all = word.length > 2000 || !word.includes('{') ? [word] : braced(word)
   if (/^~(?=[\\/]|$)/.test(word)) all = all.map(w => (vars.get('HOME')?.[0] ?? '~') + w.slice(1))
   // a variable at a time, and what one holds is not read again
-  const VAR = /\$(?:(\w+|[@*])|\{(\w+|[@*])(?:\[[^\]{}]*\])?(?::?-([^{}]*))?\})/
+  const VAR = /\$(?:(\w+|[@*])|\{(\w+|[@*])(?:\[[^\]{}]*\])?(?::?[-=]([^{}]*)|([#%\/][^{}]*|: *-?\d[^{}]*))?\})/
   return all.flatMap(w => {
     let done = [['', w]]
     for (let left = 8; left && done.some(([, rest]) => VAR.test(rest!)); left--) done = done.flatMap(([head, rest]) => {
       const m = VAR.exec(rest!)
       if (!m) return [[head!, rest!]]
-      const to = rest!.slice(m.index + m[0].length), before = head! + rest!.slice(0, m.index)
-      return (vars.get(m[1] ?? m[2]!) ?? [m[3] ?? m[0]]).map(v => [before + v, to])
+      const to = rest!.slice(m.index + m[0].length), before = head! + rest!.slice(0, m.index), held = vars.get(m[1] ?? m[2]!), by = m[4]
+      // what is taken off one that is not known is no part of a name: `${f%.env}.sh`
+      return (held ? held.map(v => by ? cutBy(v, by) : v || (m[3] ?? '')) : [m[3] ?? (by && /[#%]/.test(by[0]!) ? `\${${m[2]}}` : m[0])]).map(v => [before + v, to])
     }).slice(0, MANY)
     return done.map(([head, rest]) => head! + rest!)
   }).slice(0, MANY)
@@ -70,8 +88,10 @@ export const pathsIn = (command: string, known: Values, depth = 0): { paths: str
   const set = (name: string, values: readonly string[]) => { if (values.every(v => v.length < 500)) vars.set(name, values.slice(0, MANY)) }
   for (const { words, into, fed } of commandsIn(command)) {
     [...words, ...into, ...fed].forEach((raw, i) => {
-      const all = readings(raw, vars), before = i < words.length ? words[i - 1] ?? '' : '', own = /^([A-Za-z_]\w*)=/.exec(raw)
-      if (own) set(own[1]!, readings(raw.slice(own[0].length), vars))
+      // `${x:=…}` gives it to one that has none
+      if (raw.includes('=')) for (const [, name, text] of raw.matchAll(/\$\{(\w+):?=([^{}]*)\}/g)) if (!vars.get(name!)?.[0]) set(name!, readings(text!, vars))
+      const all = readings(raw, vars), before = i < words.length ? words[i - 1] ?? '' : '', own = /^([A-Za-z_]\w*)(\+?)=/.exec(raw)
+      if (own) { const to = readings(raw.slice(own[0].length), vars); set(own[1]!, own[2] ? (vars.get(own[1]!) ?? ['']).slice(0, Math.ceil(MANY / to.length)).flatMap(v => to.map(x => v + x)) : to) }
       if (/^(?:-C|--(?:cwd|prefix|directory|dir|chdir|project-directory))$/.test(before)) moves.push(all)
       else if (/^--(?:cwd|prefix|directory|dir|chdir|project-directory)=/.test(raw)) moves.push(all.map(w => w.replace(/^[^=]*=/, '')))
       // `cd -- apps/web` too
@@ -83,8 +103,8 @@ export const pathsIn = (command: string, known: Values, depth = 0): { paths: str
         if (depth < 2 && /\s/.test(w) && (/^-\w*c$/.test(before) || words[0] === 'eval')) { const x = pathsIn(w, vars, depth + 1); for (const p of x.paths) paths.add(p); moves.push(...x.moves) }
       }
     })
-    // `then for f in …` and `{ for f in …` too
-    const loop = words.slice(words.findIndex(w => !/^(?:\{|do|then|else|!|time)$/.test(w)))
+    // `then for f in …`, `{ for f in …` and `function f { for f in …` too
+    const loop = words.slice(words.findIndex((w, i) => !/^(?:\{|do|then|else|!|time|function)$/.test(w) && words[i - 1] !== 'function'))
     if (loop[0] === 'for' && loop[2] === 'in') set(loop[1]!, loop.slice(3).flatMap(w => readings(w, vars)))
     if (words[0] === 'cd' && words.length === 1) moves.push(readings('~', vars))
   }
@@ -184,10 +204,14 @@ const asOurs = (script: string) => script.replace(/'[^']*'|\$\{[^{}]*\}|\{[^\s{}
 // `isTaking`: `xargs` runs it
 type Run = Omit<Command, 'words'> & { word: string; name: string; args: string[]; isRoot: boolean; isTaking: boolean }
 const ran = new WeakMap<Command, Run>(), runs = (c: Command): Run => { let x = ran.get(c); if (!x) ran.set(c, x = runOf(c)); return x }
-const runOf = ({ words, ...more }: Command): Run => {
+// where the program stands among its words: behind others that only run it, with their options, what those take, and a number
+const startOf = (words: readonly string[]) => {
   let i = words[0] === 'function' ? 2 : 0, by: RegExp | undefined
-  // its options, what those take, and a number
   for (; i < words.length && (BEFORE.test(words[i]!) || (i > 0 && (/^(?:-.*|\d+[smh]?|\{\})$/.test(words[i]!) || by?.test(words[i - 1]!)))); i++) if (Object.hasOwn(TAKES, words[i]!)) by = TAKES[words[i]!]
+  return i
+}
+const runOf = ({ words, ...more }: Command): Run => {
+  let i = startOf(words)
   // `env` with no command behind it prints what it has
   if (i === words.length && words[i - 1] === 'env') i--
   // what `xargs` takes in stands where its `-I` says, or behind the rest
@@ -197,6 +221,62 @@ const runOf = ({ words, ...more }: Command): Run => {
 }
 // stands for what `xargs` takes in
 const TAKEN = '${_taken}'
+// Puts a command that a variable has in its place, `c='git show x'; $c` and `c=(git show x); "${c[@]}"`, and one that a function is given which runs it,
+// `run() { "$@"; }; run git show x`, or runs it elsewhere, `at() { ssh web "$@"; }; at cat x`. Where it can be several, as in a loop, each is a command of
+// its own. What it gives: what the functions are given that run it here.
+const spellOut = (found: Command[], functions: ReadonlySet<string>, varsOf: () => Values): string[][] => {
+  const HELD = /^\$(?:(\w+)|\{(\w+)(\[[@*]\])?\})$/, ALL = /^\$(?:[@*]|\{[@*][^{}]*\})$/, GIVEN = /^\$(?:\d|[@*]|\{\d\}|\{[@*][^{}]*\})$/, firsts = found.map(c => c.words[startOf(c.words)] ?? '')
+  const given = (isOne: (first: string, next?: string) => boolean, skip: number) => found.flatMap((c, i) => { const at = startOf(c.words); return isOne(firsts[i]!, c.words[at + 1]) ? [c.words.slice(at + skip)] : [] }).filter(words => words.length)
+  const calls = functions.size ? given(w => functions.has(w), 1) : [], isRunning = calls.length > 0 && firsts.some(w => ALL.test(w)), sets = calls.length ? [] : given((w, next) => w === 'set' && next === '--', 2)
+  // what stands before it in the function, where that matters: `sudo "$@"`
+  const before = found.flatMap((c, i) => ALL.test(firsts[i]!) ? [c.words.slice(0, startOf(c.words))] : []).find(words => words.some(w => /^(?:sudo|doas|xargs)$/.test(w))) ?? []
+  let vars: Values | undefined, left = MANY
+  // Each list of words that one with a variable can stand for, and first those that name an env file. `isSplit`: whether a text is taken as the words in it.
+  const listsBy = (word: string, isSplit: boolean): readonly (readonly string[])[] => {
+    const m = HELD.exec(word), name = m?.[1] ?? m?.[2] ?? '', isAll = ALL.test(word), of = (name: string) => (vars ??= varsOf()).get(name) ?? []
+    const each = isAll ? [] : calls.length && /^\d$/.test(name) ? calls.map(words => words[+name - 1] ?? '') : m ? of(name) : readings(word, vars ??= varsOf())
+    // what is set from what the function is given, `c=("$@")`, has that
+    const grown = (words: readonly string[]) => { const i = GIVEN.test(word) ? -1 : words.findIndex(w => GIVEN.test(w)); return i < 0 ? [words] : listsOf(words[i]!).map(own => [...words.slice(0, i), ...own, ...words.slice(i + 1)]) }
+    const lists = (isAll ? calls.length ? calls : sets.length ? sets : [of('@')] : (m?.[3] ? [each] : each.slice(0, MANY).map(x => [x])).flatMap(grown)).slice(0, MANY).filter(words => words.some(w => w.trim())).map(words => isSplit && words.length === 1 ? words[0]!.trim().split(/\s+/) : words)
+    const isEnv = lists.map(words => words.some(w => w.search(ENV_NAME) >= 0))
+    return [...lists.filter((_, i) => isEnv[i]), ...lists.filter((_, i) => !isEnv[i])]
+  }
+  const read = new Map<string, readonly (readonly string[])[]>(), listsOf = (word: string, isSplit = false) => { const id = `${isSplit} ${word}`; let x = read.get(id); if (!x) read.set(id, x = listsBy(word, isSplit)); return x }
+  const inText = new Map<string, readonly Command[]>(), commandsOf = (text: string) => { let x = inText.get(text); if (!x) inText.set(text, x = commandsIn(text)); return x }
+  // puts the first list in the place of each such word, and has a command of its own for any other
+  const put = (c: Command, lists: ReadonlyMap<number, readonly (readonly string[])[]>) => {
+    if (!lists.size) return
+    const words = c.words, as = (at = -1, own: readonly string[] = []) => words.flatMap((w, n) => n === at ? own : lists.get(n)?.[0] ?? [w])
+    c.words = as()
+    for (const [at, [, ...more]] of lists) for (const own of more.slice(0, left)) { found.push({ ...c, words: as(at, own) }); left-- }
+  }
+  for (const c of found) {
+    const at = startOf(c.words), first = c.words[at] ?? ''
+    // behind what the function takes for itself: `retry 3 git show x`
+    if (isRunning && functions.has(first)) { const to = c.words.findIndex((w, n) => n > at && IS_PROGRAM(programOf(w))); c.words.splice(at, to < 0 ? 1 : to - at, ...before) }
+    else if (isRunning && ALL.test(first)) c.words.splice(at)
+    else if (first.includes('$')) {
+      const one: (readonly string[])[] = [], rest = c.words.slice(at + 1)
+      for (const words of listsOf(first)) {
+        const all = words.length > 1 ? [] : commandsOf(words[0]!)
+        if (all.length < 2) one.push(all[0]?.words ?? words)
+        // a text with several commands in it is those: `c='cd x; cat .env'; bash <<< "$c"`
+        else if (left > 0) { left--; for (const x of all) found.push({ ...c, ...x, words: [...x.words, ...rest] }) }
+      }
+      if (one.length) put(c, new Map([[at, one]]))
+    }
+    const name = programOf(c.words[at] ?? ''), isShell = SHELL.test(name), all = new Map<number, readonly (readonly string[])[]>()
+    if (isShell || /^(?:git|eval)$/.test(name) || THERE.test(name)) for (const [n, word] of c.words.entries()) {
+      const lists = n > at && word[0] === '$' ? listsOf(word, name === 'git') : []
+      // a shell takes one word for its script: `bash -c "$*"`
+      if (lists.some(words => words.length > 1 || /\s/.test(words[0]!))) all.set(n, isShell ? lists.map(words => [words.join(' ')]) : lists)
+    }
+    put(c, all)
+  }
+  return isRunning ? calls : []
+}
+// whether a name is a program's that redact knows
+const IS_PROGRAM = (name: string) => /^(?:git|sudo|doas|env|timeout|xargs)$/.test(name) || SHELL.test(name) || PRINTS.test(name) || THERE.test(name) || OPENS.test(name)
 // Commands that print nothing of a file, the words that close a group or a loop with them, and those that print what is in one.
 const CLOSES = /^(?:\}|fi|done|esac)$/, TAKES_IN = /(?:^|[\s;/])(?:xargs|read)(?:\s|$)/, SILENT = /^(?:\}|fi|done|esac|test|\[|\[\[|ls|ll|la|stat|echo|printf|touch|rm|rmdir|cp|mv|mkdir|chmod|chown|ln|install|which|type|export|set|unset|source|\.|cd|pushd|popd|wc|du|df|file|basename|dirname|realpath|readlink|sleep|read|mapfile|readarray|trap|alias|declare|local|for|case|function|return|exit|true|false|:|code|vim?|nano|open|direnv|sha\d+sum|md5sum|shasum|cmp|find|fd|fdfind|scp|sftp|rsync|mktemp|patch)$/
 // those that give the shell a file to read, as the end of a loop does with its `<`, those that make it one of another name, and those
@@ -204,7 +284,7 @@ const CLOSES = /^(?:\}|fi|done|esac)$/, TAKES_IN = /(?:^|[\s;/])(?:xargs|read)(?
 const READS = /^(?:\}|fi|done|esac|read|mapfile|readarray|source|\.)$/, COPIES = /^(?:cp|mv|ln|install)$/, SAYS = /^(?:echo|printf) [\s\S]*\$(?!_)/
 // but what prints all variables, or on Windows those that start with a word, and what runs another command for each file it finds
 const VARIABLES = /^(?:set|export|declare|typeset)(?: -\w*p\b.*)?$|^set \w+$/, FOR_EACH = /^(?:find|fd|fdfind) (?:.* )?-(?:exec|execdir|ok|okdir|x|X|-exec|-exec-batch) /
-const SHELL = /^(?:ba|da|k|z)?sh$/, ECHO = /^(?:echo|printf)$/
+const SHELL = /^(?:ba|da|k|z)?sh$/, ECHO = /^(?:echo|printf)$/, TELLS = /^(?:echo|printf|basename|realpath|readlink)$/
 const PRINTS = /^(?:cat|tac|nl|head|tail|less|more|bat|batcat|sed|g?awk|mawk|cut|sort|uniq|tr|paste|comm|join|column|fold|fmt|rev|[ezf]?grep|rg|ag|ack|strings|xxd|hexdump|od|dd|diff|colordiff|delta|jq|yq|tee)$/
 // What gets at files that redact can't read: a program that runs a command elsewhere, on another machine, in a container or as another
 // user; one that decrypts, unpacks or fetches; and git, but for what prints no line of a file. A text can have such a name anywhere,
@@ -293,8 +373,20 @@ export const isOtherFile = (path: string) => OTHER.test(path) && !isEnvPath(path
 // Options of git with which it prints no line of a file, those that have it print them all the same, and those that say which commits
 // it lists and how. Any other may print lines.
 const LINES_NOT = /^(?:-s|--(?:stat|shortstat|numstat|dirstat|summary|compact-summary|name-only|name-status|no-patch|raw|quiet)(?:=.*)?)$/
-const PATCHES = /^(?:-[pu]|-U.*|--(?:patch|unified|patch-with-stat|patch-with-raw|binary|check)(?:=.*)?)$/
+const PATCHES = /^(?:-(?:(?![BCGIMOSUXln])[A-Za-z])*[puU].*|--(?:patch|unified|patch-with-stat|patch-with-raw|binary|check)(?:=.*)?)$/
 const LOOKS = /^(?:-\d+|-[nSGiEFPqz].*|--(?:oneline|format|pretty|graph|all|branches|tags|remotes|since|after|until|before|author|committer|grep|max-count|skip|reverse|date|date-order|topo-order|author-date-order|decorate|no-decorate|abbrev|abbrev-commit|no-abbrev-commit|merges|no-merges|first-parent|follow|no-renames|find-renames|color|no-color|left-right|source|notes|no-notes|show-signature|invert-grep|all-match|regexp-ignore-case|extended-regexp|fixed-strings|diff-filter|full-history|simplify-merges|simplify-by-decoration|boundary|not|pickaxe-all)(?:=.*)?)$/
+// Whether what a log with `--raw` is piped into takes the hash of a commit from it, which stands on a line of its own before those of its files: the first
+// line, one that says `commit` or has no `:` in front as those do, or one of its first two words. What it takes in any other way is of a file.
+const FIRST_LINE = /^(?:head (?:-n ?|-|--lines[= ])1$|sed (?:-\w+ )*1(?![\d,~d])|[gm]?awk (?:.*\bF?NR ?(?:== ?1|< ?2)\b|(?:-\S+ )*\{[^{}]*\bexit\b))/, FIRST_WORD = /^(?:[gm]?awk (?!.*\$(?![12]\b)).*\$|cut (?:.* )?(?:-f ?|--fields=))[12]\b(?![-,])|^cut -[bc] ?(?:\d|1[0-5])?-/
+const takesCommit = (args: readonly string[], piped: readonly string[]) => {
+  if (!args.some(a => /^(?:log|show|whatchanged)$/.test(a)) || args.some(a => /^--(?:format|pretty)=(?:t?format:)?$/.test(a))) return false
+  for (const said of piped) {
+    const isNot = /^(?:[efz]?grep|rg) (?:.* )?-\w*v|!|\/d\b/.test(said)
+    if (FIRST_LINE.test(said) || FIRST_WORD.test(said) || (isNot ? /(?:^|[ \/])\^?:(?:[ \/\d]|$)/ : /\bcommit\b|\^\[(?:\^:|0-9|a-f|\[:)|\^\\[wh]/).test(said)) return true
+    if (!isNot && !/^(?:cat|sort|uniq|tr|tee|head) ?/.test(said)) return false
+  }
+  return false
+}
 // What git is asked for, commits too (`names`), and whether it prints lines of files (`isSource`): `show`, `diff` and the like do,
 // `log`, `diff-tree` and its kin with their patches alone, and none asked for names or numbers. `isElse`: whether no line it prints can be an env file's.
 // `isFile`: whether a path is a file's that is here, as any other name can be a folder's or a branch's too, but for `HEAD~1:a.sh`.
@@ -357,7 +449,13 @@ const withGiven = (known: Values, calls: readonly (readonly string[])[], all: re
   }
   return vars
 }
-// What `echo` or `printf` says, with its line breaks and what the format takes put in, and the words of a text.
+// What a shell gives a script that it reads from a text, as its `$1` and on: `ssh web bash -s -- a b <<E`.
+const scriptArgs = ({ word, args }: Run): string[] => {
+  if (!args.some(a => /-\w*s\b|\/dev\/stdin/.test(a))) return []
+  const all = [word, ...args].flatMap(w => w.split(/\s+/)), shell = all.findIndex(w => SHELL.test(nameOf(w))), at = shell < 0 ? -1 : all.findIndex((w, i) => i > shell && /^(?:-[a-z]*s|\/dev\/stdin)$/.test(w))
+  return at < 0 ? [] : all.slice(/^--?$/.test(all[at + 1] ?? '') ? at + 2 : at + 1)
+}
+// What `echo` or `printf` says, with its line breaks and what the format takes put in, or `basename` and the like, and the words of a text.
 const saidBy = ({ name, args }: Run): string => {
   const isFormat = name === 'printf', [first = '', ...rest] = args.filter(a => a[0] !== '-'), format = isFormat || /^-n?e/.test(args[0] ?? '') ? first.replace(/\\[nt]/g, m => m === '\\n' ? '\n' : '\t') : first
   const SLOT = /%(?![%(])[-\d.]*[A-Za-z]/g, slots = isFormat ? format.match(SLOT)?.length : undefined
@@ -381,11 +479,12 @@ const givenTo = (c: Run, before?: Run) => [...c.fed, ...(c.isPiped || c.from.inc
 // where nothing is, as far as that was looked for.
 type Printed = { away: string[]; here: string[]; maybe: string[]; isMixed: boolean; isOpen: boolean; isAny: boolean; isCoded: boolean; into: string[]; mixed: string[]; taken: string[] }
 export const printedBy = (command: string, known: Values = new Map(), kindOf: (path: string) => string | undefined = () => undefined, depth = 0, seen = new Set<string>()): Printed => {
-  const away = new Set<string>(), here = new Set<string>(), maybe = new Set<string>(), found = commandsIn(command), all = found.map(runs)
+  const away = new Set<string>(), here = new Set<string>(), maybe = new Set<string>(), found = commandsIn(command)
   const isFile = (path: string) => kindOf(path) === 'file'
   let isMixed = false, isOpen = false, isAny = false
-  // a function that the command makes itself prints what the commands in it do, with `$1` and `$@` as it is called
-  const functions = new Set([...command.matchAll(/\bfunction[ \t]+([\w-]+)|(?<![\w-])([\w-]+)[ \t]*\(\)/g)].map(m => m[1] ?? m[2]!)), calls = all.flatMap(c => functions.has(c.name) && c.args.length ? [c.args] : c.name === 'set' && c.args[0] === '--' ? [c.args.slice(1)] : [])
+  // a function that the command makes itself prints what the commands in it do, with `$1` and `$@` as it is called; one with the name of a program is that
+  const functions = new Set([...command.matchAll(/\bfunction[ \t]+([\w-]+)|(?<![\w-])([\w-]+)[ \t]*\(\)/g)].map(m => m[1] ?? m[2]!).filter(f => !IS_PROGRAM(f))), run = spellOut(found, functions, () => depth ? pathsIn(command, known).vars : known), all = found.map(runs)
+  const calls = [...run, ...all.flatMap(c => functions.has(c.name) && c.args.length ? [c.args] : c.name === 'set' && c.args[0] === '--' ? [c.args.slice(1)] : [scriptArgs(c)].filter(x => x.length))]
   // Whether what a command prints is printed, and is not only in a word of another: `docker exec $(docker ps -q) cat .env`. What a
   // variable holds is where a command says that one.
   const said = new Set(all.flatMap(c => [...c.fed, ...ECHO.test(c.name) ? c.args : []].flatMap(t => [...t.matchAll(/\$\{?(\w+)/g)].map(m => m[1]!)))), shown = new Map<Command, boolean>()
@@ -399,8 +498,9 @@ export const printedBy = (command: string, known: Values = new Map(), kindOf: (p
   // stand on one line, and not `cat > notes.txt <<EOF` beside an `ssh`.
   const isFed = /(?<!<)<<(?!<)/.test(command) && all.some(c => THERE.test(c.name) || (c.isRoot && (!c.name || SHELL.test(c.name)))), isSent = isFed && command.replace(/\\\n/g, ' ').split('\n').some(l => /(?<!<)<<(?!<)/.test(l) && getsFar(l))
   const isSwitched = all.some(c => c.name === 'patch' || (c.name === 'git' && c.args.some(a => /^(?:checkout|switch|restore|stash|reset|pull|merge|rebase|revert|apply|am|cherry-pick|bisect)$/.test(a))))
-  // each reading of a word, and the env files that it names, worked out once
-  const readOnce = new Map<string, { r: string; paths: string[] }[]>(), readsAs = (word: string) => { let x = readOnce.get(word); if (!x) readOnce.set(word, x = readings(word, vars).map(r => ({ r, paths: envPathsIn(r, vars) }))); return x }
+  // Each reading of a word, and the env files that it names, worked out once. Where there are thousands of them, a few of each other word.
+  let left = 5000
+  const readOnce = new Map<string, { r: string; paths: string[] }[]>(), readsAs = (word: string) => { let x = readOnce.get(word); if (!x) { readOnce.set(word, x = readings(word, vars).slice(0, left > 0 ? MANY : 3).map(r => ({ r, paths: envPathsIn(r, vars) }))); left -= x.length } return x }
   const bare = (word: string) => word.replace(/^-*\w[\w-]*=/, ''), paths = (words: readonly string[]) => words.flatMap(w => readings(bare(w), vars)), isEnv = (word: string) => readsAs(word).some(x => x.paths.length > 0), passesOn = isPassedOn(command)
   const saved = all.flatMap(c => [...c.into, ...c.name === 'tee' ? c.args : /^(?:sort|git)$/.test(c.name) ? c.args.flatMap((a, i) => /^--output=/.test(a) ? [bare(a)] : /^(?:-o|--output)$/.test(c.args[i - 1] ?? '') ? [a] : []) : []]), into = paths(saved), gets = (c: Run) => c.name === 'dd' || COPIES.test(c.name) || THERE.test(c.name) || OPENS.test(c.name)
   const taken = paths(all.flatMap(c => c.isPiped || gets(c) ? c.args : c.args.filter(a => a.startsWith('--output='))))
@@ -410,8 +510,9 @@ export const printedBy = (command: string, known: Values = new Map(), kindOf: (p
   const isElse = (files: readonly string[], isSo: (path: string) => boolean = isOtherFile) => files.length > 0 && files.every(w => readings(w, vars).every(isSo))
   // The texts that the command says for another to take in, where they name an env file: a heredoc that is no script, a `<<<`, and what `echo` says
   // but for a line that is only shown. With their words, and those of the command that this one is a script in.
-  const isPassed = all.some(c => CLOSES.test(c.name) && (c.next || c.into.length > 0)), isScript = (c: Run) => (SHELL.test(c.name) || THERE.test(c.name)) && !c.isTaking && !c.args.some(a => TAKES_IN.test(a))
-  const told = all.flatMap((c, n) => [...c.fed, ...isScript(c) ? [] : c.docs ?? [], ...ECHO.test(c.name) && (isPassed || c.next || c.within || c.feeds || c.into.length || c.args[0] === '-v' || all[n + 1]?.from.includes('-')) ? [saidBy(c)] : []])
+  const isHanded = (c: Run, n: number) => !!(c.next || c.within || c.feeds || c.into.length || all[n + 1]?.from.includes('-'))
+  const isPassed = all.some((c, n) => CLOSES.test(c.name) ? c.next || c.into.length > 0 : functions.has(c.name) && isHanded(c, n)), isScript = (c: Run) => (SHELL.test(c.name) || THERE.test(c.name)) && !c.isTaking && !c.args.some(a => TAKES_IN.test(a))
+  const told = all.flatMap((c, n) => [...c.fed, ...isScript(c) ? [] : c.docs ?? [], ...TELLS.test(c.name) && (isPassed || c.args[0] === '-v' || isHanded(c, n)) ? [saidBy(c)] : []])
     .filter(t => wordsIn([t]).filter(w => w.search(ENV_NAME) >= 0 || w.includes('$')).slice(0, 200).some(isEnv)), toldNames = someOf([...vars.get('_told') ?? [], ...wordsIn(told)]), withTold = new Map([...vars, ['_told', toldNames]])
   // One that can stand for an env file and for another prints both, and so does a command that is given both.
   const named = (words: readonly string[]) => {
@@ -427,16 +528,14 @@ export const printedBy = (command: string, known: Values = new Map(), kindOf: (p
     into.push(...x.into); mixed.push(...x.mixed); taken.push(...x.taken)
   }
   // The env files whose hash git is asked for by what a command has in a word, in a variable or piped into it, `git show $(git rev-parse
-  // HEAD~1:.env)`, also where what it is piped into picks the file, as `git ls-tree -r HEAD | grep .env` does. The hash of a commit, as
-  // `git log` gives it, is one of more files: with `--raw` that has the files' too, which the third or fourth word of a line is.
+  // HEAD~1:.env)`, also where what it is piped into picks the file, as `git ls-tree -r HEAD | grep .env` does.
   const picks = ({ name, args }: Run) => /^(?:[efz]?grep|rg|ag|ack)$/.test(name) ? picksBy('grep', args).others : args
   const looksUp = all.flatMap((c, i) => {
     if (c.name !== 'git' || !(c.args.some(a => /^(?:rev-parse|ls-tree|ls-files|hash-object|diff-(?:tree|index|files)|whatchanged|--raw)$/.test(a)) || (c.args.includes('rev-list') && c.args.some(a => a.startsWith('--objects'))))) return []
     const words = [...c.args], piped: string[] = []
-    for (let j = i + 1; all[j]?.isPiped; j++) { words.push(...picks(all[j]!)); piped.push(...all[j]!.args) }
+    for (let j = i + 1; all[j]?.isPiped && j < i + 30; j++) { words.push(...picks(all[j]!)); piped.push([all[j]!.name, ...all[j]!.args].join(' ')) }
     const files = words.filter(isEnv)
-    const isCommit = c.args.some(a => /%[hH]/.test(a)) || piped.some(a => /\bcommit\b/.test(a)), isWord = piped.some(a => /\$[34]\b|\^:|^(?:-f ?)?[34]$|^(?:-[bc] ?)?\d+-\d+$/.test(a))
-    return files.length && (isWord || !isCommit) ? [{ i, files }] : []
+    return files.length && !takesCommit(c.args, piped) ? [{ i, files }] : []
   })
   // What each command has in a word or is given by a `<<<`, and for each variable the commands that say it: `h=$(…)`, `for h in $(…)`, `read h`,
   // `printf -v h`, and for a `$1` a `set --` or a call of a function.
@@ -458,10 +557,10 @@ export const printedBy = (command: string, known: Values = new Map(), kindOf: (p
   const stepFrom = (x: number | string): Step => {
     if (typeof x === 'string') {
       const by = sayers.get(/^(?:\d+|[@*])$/.test(x) ? '1' : x) ?? [], isRead = by.map(n => isTaker(all[n]!.name)), own = by.map(givenOf)
-      return { from: [...new Set(by.flatMap((n, k) => isRead[k] ? own[k]!.length ? own[k]! : toGroups : [...own[k]!, ...ECHO.test(all[n]!.name) ? [n] : [], ...varsIn(found[n]!.words)]))], isLost: by.length ? !toGroups.length && by.some((_, k) => isRead[k] && !own[k]!.length) : (vars.get(x) ?? ['$']).some(v => /[$`]/.test(v)) }
+      return { from: [...new Set(by.flatMap((n, k) => isRead[k] ? own[k]!.length ? own[k]! : toGroups : [...own[k]!, ...TELLS.test(all[n]!.name) ? [n] : [], ...varsIn(found[n]!.words)]))], isLost: by.length ? !toGroups.length && by.some((_, k) => isRead[k] && !own[k]!.length) : (vars.get(x) ?? ['$']).some(v => /[$`]/.test(v)) }
     }
     // git answers what it is asked, in its words or by a text, and any other command passes on what it is given
-    const { name, args, fed, docs } = all[x]!, from = givenOf(x), isEcho = ECHO.test(name), isAsked = name === 'git' && (!takesNames(args) || fed.length > 0 || !!docs)
+    const { name, args, fed, docs } = all[x]!, from = givenOf(x), isEcho = TELLS.test(name), isAsked = name === 'git' && (!takesNames(args) || fed.length > 0 || !!docs)
     return { from: isEcho ? [...from, ...varsIn(args)] : from, isLost: !from.length && !isEcho && !isAsked }
   }
   // What the names that a command is given lead back to, and whether that trail is lost, as a very long one is.
@@ -484,7 +583,7 @@ export const printedBy = (command: string, known: Values = new Map(), kindOf: (p
   const isUnknown = (word: string) => readsAs(word).some(({ r }) => /\$(?:\{[^{}]*\}|[\w@*]*)[^\/:$]*$/.test(r)), namesIn = new Map<number, string[]>()
   const namesOf = (x: number | string) => {
     if (typeof x === 'string') return []
-    if (!namesIn.has(x)) namesIn.set(x, someOf(wordsIn([...all[x]!.fed, ...all[x]!.docs ?? [], ...ECHO.test(all[x]!.name) ? [saidBy(all[x]!)] : []])))
+    if (!namesIn.has(x)) namesIn.set(x, someOf(wordsIn([...all[x]!.fed, ...all[x]!.docs ?? [], ...TELLS.test(all[x]!.name) ? [saidBy(all[x]!)] : []])))
     return namesIn.get(x)!
   }
   const withNames = (i: number, names: readonly string[], isGiven = false) => {
@@ -533,7 +632,7 @@ export const printedBy = (command: string, known: Values = new Map(), kindOf: (p
       own += put(to, others(to === away || depth ? withNames(i, files) : files))
       // Only the shell knows the name of a file in `cat $(…)`, or of one that `xargs` takes in: an env file's where such are looked for. A
       // word that is no file here, and that no file was taken away or changed for, is none: `sort -S 10M a.txt`.
-      const isThing = (r: string) => { const kind = isRoot || isSwitched || isSent ? undefined : kindOf(bare(r)); return kind === 'dir' ? /diff$/.test(name) : kind !== 'none' }
+      const isThing = (r: string) => { const kind = isRoot || isSwitched || (isSent && c.isInDoc) ? undefined : kindOf(bare(r)); return kind === 'dir' ? /diff$/.test(name) : kind !== 'none' }
       isMore = isWalk || (!isAlone && files.some(f => !written.has(f) && readings(f, vars).some(r => r.includes('$') ? !maybe.size : isThing(r))))
       // The lines of a file that is here are known, so another program may well be given them. `jq` prints no line of one.
       isMore &&= isWalk || isRoot || isSwitched || (isFed && !files.every(isFile)) || files.some(f => /[$*?[]/.test(f)) || !(/^[jy]q$/.test(name) || isWorkedOn(c))
