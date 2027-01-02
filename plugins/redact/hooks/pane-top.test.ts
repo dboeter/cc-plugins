@@ -1,5 +1,5 @@
 import { test, expect } from 'claude-code/testing'
-import { EXAMPLES } from './redact'
+import { EXAMPLES } from './rules'
 import { DAY, RULES, file, mount, world } from './pane-helpers'
 
 // The pane's top bar: the status line, the tabs, the invalid-rules marker and the draw switch.
@@ -19,7 +19,7 @@ test('the status line, under the tabs on every tab, counts the rules on and the 
   for (const tab of ['tab-session', 'tab-rules', 'help']) {
     await m.press({ key: tab })
     const top = await statusText(m)
-    expect(top.text).toBe('● On: 2 rules and env files')
+    expect(top.text).toBe('● On: 4 rules and env files')
     expect(top.props).toMatchObject({ color: 'green', wrap: 'wrap' })
   }
 })
@@ -90,7 +90,7 @@ test('the tabs come first, on a row of their own, the status line under them', a
   const m = await mount($)
   const all = await m.findAll({})
   const at = (f: (x: any) => boolean) => all.findIndex(f)
-  const status = at(x => x.type === 'Text' && x.text === '● On: 2 rules and env files')
+  const status = at(x => x.type === 'Text' && x.text === '● On: 4 rules and env files')
   expect(at(x => (x.props?.key ?? x.key) === 'help')).toBeGreaterThan(-1)
   expect(status).toBeGreaterThan(at(x => (x.props?.key ?? x.key) === 'help'))
   expect(status).toBeLessThan(at(x => x.text === 'Transcript:'))

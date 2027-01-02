@@ -1,6 +1,6 @@
 import { test, expect } from 'claude-code/testing'
-import { DAY, RULES, file, mount, ring, world } from './pane-helpers'
-import { EXAMPLES } from './redact'
+import { DAY, LONG, RULES, file, mount, ring, world } from './pane-helpers'
+import { EXAMPLES } from './rules'
 
 // The pane's Session tab: one line per vault entry under its source, the row cursor, and its empty states.
 // Fixtures split as in redact.test.ts, so no literal is secret-shaped.
@@ -120,6 +120,39 @@ test('a multi-line value stays on its line, cut or revealed with v', async ($, o
   expect(await line(m, ph('PRIVATE_KEY'))).toContain(`-----BEGIN RSA ${KEY}⏎MIIEowIBAAKCAQEA⏎abc+/=`)
 })
 
+for (const surface of ['terminal', 'desktop']) test(`a full vault is drawn a page at a time on the ${surface}, so the pane is never too big to draw`, LONG, async ($, on) => {
+  const all = Array.from({ length: 2000 }, (_, i) => ph('EMAIL', i + 1))
+  world(on, { 'vault:s1': { at: 39 * DAY, n: all.length, ph: Object.fromEntries(all.map((p, i) => [p, `user${i}` + '@example.com'])), by: Object.fromEntries(all.map((p, i) => [p, `.env: KEY_${i}`])) } })
+  const m = await mount($, { surface }), label = (s: string) => surface === 'desktop' ? s[0]!.toUpperCase() + s.slice(1) : s
+  const shows = async (n: number) => (await m.find({ key: `forget-${ph('EMAIL', n)}` })) !== undefined
+  expect(await m.find({ text: '1 to 400 of 2000' })).toBeDefined()
+  expect([await shows(1), await shows(400), await shows(401)]).toEqual([true, true, false])
+  expect(await m.find({ key: 'page-back' })).toBeUndefined()
+  expect((await m.find({ key: 'page-on' }) as any).props.label).toBe(label('next'))
+  await m.press({ key: 'page-on' })
+  expect([await shows(400), await shows(401)]).toEqual([false, true])
+  // forgetting one stays on its page
+  await m.press({ key: `forget-${ph('EMAIL', 401)}` })
+  expect(await m.find({ text: '401 to 800 of 1999' })).toBeDefined()
+  await m.press({ key: 'page-back' })
+  expect(await shows(1)).toBe(true)
+})
+
+test('with more values than redact can look for and a test sample, the pane still draws, with forget all', LONG, async ($, on) => {
+  const all = Array.from({ length: 16_000 }, (_, i) => ph('EMAIL', i + 1))
+  const { store } = world(on, { 'vault:s1': { at: 39 * DAY, n: all.length, ph: Object.fromEntries(all.map((p, i) => [p, `user${i}` + '@example.com'])), by: Object.fromEntries(all.map(p => [p, 'rule: Email'])) } })
+  on('ui.open', () => ({ value: { isPlaced: true } }) as any)
+  const toasts: string[] = []
+  on('ui.toast', (_$: any, e: any) => { toasts.push(e.text); return { value: undefined } as any })
+  await $.command.run({ command: 'redact', args: 'test mail ann' + '@example.com' } as any)
+  expect(toasts.at(-1)).toMatch(/^redact: not done \(too many values in this session\. Press "forget all"/)
+  const m = await mount($)
+  expect(await m.find({ text: /^not tested: too many values in this session/ })).toBeDefined()
+  await m.press({ key: 'tab-session' })
+  await m.press({ key: 'forget-all' })
+  expect((store.get('vault:s1') as any).ph).toEqual({})
+})
+
 test('the Session tab carries the count; forget all shows with more than one value', async ($, on) => {
   world(on, TWO)
   const m = await mount($)
@@ -202,7 +235,7 @@ test('the terminal shows a rule\'s text as written', async ($, on) => {
   expect(await (await mount($)).find({ text: new RegExp(`^rule: ${LIT}$`) })).toBeDefined()
 })
 
-// A fresh install: the two examples off, env files on (no envFiles key), as a new user meets it.
+// A fresh install: the four examples off, env files on (no envFiles key), as a new user meets it.
 test('fresh install: the status says env files alone mask, and the tab says what to press', async ($, on) => {
   world(on, {}, { [RULES]: file(EXAMPLES) })
   const m = await mount($)

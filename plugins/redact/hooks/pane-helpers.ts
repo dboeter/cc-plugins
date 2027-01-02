@@ -3,6 +3,8 @@
 import { mock } from 'claude-code/testing'
 
 export const DAY = 24 * 3600 * 1000
+// for a test that does a lot: a machine with other work to do can take longer than the 5 s that the engine gives it
+export const LONG = { timeoutMs: 60_000 }
 export const RULES = '/h/.claude/redact-rules.json'
 // a rules file of these rules, its other keys (envFiles) beside them
 export const file = (rules: unknown[], rest: object = {}) => JSON.stringify({ rules, ...rest }, null, 2) + '\n'

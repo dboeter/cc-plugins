@@ -1,5 +1,5 @@
 import { test, expect } from 'claude-code/testing'
-import { EXAMPLES } from './redact'
+import { EXAMPLES } from './rules'
 import { RULES, file, mount, ring, world } from './pane-helpers'
 
 // The rules tab: what is on comes first, a rule shows the placeholder it writes, and the env
@@ -93,7 +93,7 @@ test('the rules file shows ~ for the home folder, indented by padding so a wrapp
 test('the pane leaves the last column free: a header ends there, and the right-aligned rows with it', async ($, on) => {
   world(on, {}, { [RULES]: file(EXAMPLES) })
   const m = await rulesTab($)
-  const header = await m.find({ type: 'Text', text: /^── Rules ─+ 0 of 2 on ──$/ })
+  const header = await m.find({ type: 'Text', text: /^── Rules ─+ 0 of 4 on ──$/ })
   expect([...header.text].length).toBe(79)
   expect((await m.findAll({ type: 'Box' }))[0]?.props.width).toBe(79)
 })
@@ -109,7 +109,7 @@ test('the cursor follows the focus ring onto a rule\'s switch or ✗; t and x on
   await ring($, 'remove-1')
   await ring($, 'help') // a stop that is no row leaves the cursor where it was
   await m.press({ key: 'rule-turn' })
-  expect(JSON.parse(files.get(RULES)!).rules.map((r: any) => r.enabled)).toEqual([false, true])
+  expect(JSON.parse(files.get(RULES)!).rules.map((r: any) => r.enabled)).toEqual([false, true, false, false])
   await m.press({ key: 'rule-remove' })
   expect(await m.find({ text: /^✗ remove\?$/ })).toBeDefined()
   expect((await m.find({ key: 'rule-remove' }))?.props.label).toBe('remove?')
@@ -118,7 +118,7 @@ test('the cursor follows the focus ring onto a rule\'s switch or ✗; t and x on
   expect(await m.find({ text: /press ✗ again/ })).toBeUndefined()
   await m.press({ key: 'remove-1' }) // a click arms that row and puts the cursor on it
   await m.press({ key: 'rule-remove' })
-  expect(JSON.parse(files.get(RULES)!).rules.map((r: any) => r.name)).toEqual([EXAMPLES[0]!.name])
+  expect(JSON.parse(files.get(RULES)!).rules.map((r: any) => r.name)).toEqual([0, 2, 3].map(i => EXAMPLES[i]!.name))
   expect(await marked()).toBe(1)
 })
 
@@ -162,7 +162,7 @@ test('the test field, its clear and the draw switch disarm a rule\'s ✗ and dro
   await m.press({ key: 'raw' })
   expect(await armed()).toBe(0)
   await m.press({ key: 'remove-0' }) // armed afresh, not removed
-  expect(JSON.parse(files.get(RULES)!).rules).toHaveLength(2)
+  expect(JSON.parse(files.get(RULES)!).rules).toHaveLength(EXAMPLES.length)
 })
 
 test('a rules file edited between the presses re-arms the ✗ instead of removing the rule now in its place', async ($, on) => {
