@@ -67,6 +67,8 @@ const maker = seed => {
       () => `; if ((1 << 2 > 3)); then echo ${part(p, depth + 1)}; fi; echo `,
       // the index of an array, and what else bash works out as arithmetic, or may
       () => { const at = pick([p, `"${p}"`, `'${p}'`, `1+${p}`, `$'${p}'`, 'x', "'k y'", `$(echo ${part(p, 3)})`]), to = pick(['1', part(p, 3), `"${p}"`]); return pick([`; a[${at}]=${to}; echo \${#a[@]} `, `; a[${at}]+=${to}; echo `, `; a=([${at}]=${to}); echo \${#a[@]} `, `; declare -A a; a[${at}]=${to}; echo `, `$[1+${at}]`, `"$[${at}]"`, `$((1+${at}))`, ` \${a[${at}]} `, `; [[ ${at} -eq 1 ]] && echo `, `; let "n=${p}"; echo `, `; declare -i n=${at}; echo $n`]) },
+      // a list, also within a substitution, where bash 5.3 takes a backslash outside quotes for nothing
+      () => { const list = `z=(${pick(['', '1 ', "'a b' "])}${pick(['', '$', '$', 'a', "'a'$"])}${pick([p, p, `"${p}"`, `'a${p}'`, `"a$${p}"`])}${pick(['', ' b'])}); printf '<%s>' "\${z[@]}"`; return pick([`; ${list}; echo `, `"$(${list})"`, `"$(y="$(${list})"; echo "$y")"`, `; cat <(${list}); echo `]) },
       // What takes the name of a variable, with an index in it, and what reads a text as a number, a name or a prompt once a variable
       // has it. The word `sum` marks it for the check, twice, as a character may be put in the middle of one.
       () => {
@@ -119,6 +121,8 @@ export async function fuzz({ plugin, seed, count }) {
     const p = i % 4 === 3 ? ESC : PH, v = VALUES[i % VALUES.length], cmd = make(p, /[\s*?[\]]/.test(v))
     // a break or a backslash put in the middle of a placeholder leaves another expansion of its variable
     if (!cmd.includes(p) || cmd.replaceAll(p, '').replaceAll('\\', '').includes('REDACT_7')) continue
+    // one in the middle of `export` leaves `ex`, an editor that waits for its user
+    if (/(?<![\w-])ex(?![\w=])/.test(cmd)) continue
     // bash 5.3 splits what a substitution prints otherwise with a bare `$` after it in the same word, as the plain word has it
     if (/[)`]\S*\$\$+\{!?REDACT/.test(cmd)) continue
     // a value is the same behind a backslash as elsewhere, which a `case` and a pattern can tell, while the plain word is not
@@ -140,7 +144,7 @@ export async function fuzz({ plugin, seed, count }) {
     // In arithmetic, as an array's index, the plain word is worked out as another text than the value. The command as it is written
     // tells there what a value gives, where redact runs it like that, and else only that nothing in it runs. So it does of a value that is a
     // command of bash's own, which no plain word is.
-    const isSum = /^(?:export|let|readonly)$/.test(v) || /\bsum\b[^]*REDACT|(?:[ ;{]a\[|=\(\[|\$\[|\[\[ (?![^\]\n]*=~)|let "n=|-i n=)[^\]\n]*REDACT|\$\(\(\s*(?:1\+[^)\n]*|[(]?(?:echo|cat)[^]*)REDACT|\$\[1\+(?:\n|\$\()[^]*REDACT/.test(cmd)
+    const isSum = /^(?:export|let|readonly)$/.test(v) || /(?:let "|declare -i )n=[^\n]*REDACT/.test(cmd.replaceAll('\\', '')) || /\bsum\b[^]*REDACT|(?:[ ;{]a\[|=\(\[|\$\[|\[\[ (?![^\]\n]*=~))[^\]\n]*REDACT|\$\(\(\s*(?:1\+[^)\n]*|[(]?(?:echo|cat)[^]*)REDACT|\$\[1\+(?:\n|\$\()[^]*REDACT/.test(cmd)
     if (isSum) {
       checks.push(async () => {
         const want = forms.inVariable === cmd ? await run(cmd, v) : undefined

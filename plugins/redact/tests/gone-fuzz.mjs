@@ -37,7 +37,7 @@ while [[ $1 == -* ]]; do [[ $1 == -[oue] ]] && shift; shift; done
 cd "$far/srv/app"
 case $name in docker) set -a; . ./.env; set +a;; ssh) [ $# = 0 ] || set -- bash -c "$*";; esac
 [ $# = 0 ] && set -- bash
-case "$*" in bash|sh|'bash -s'|'bash -c bash'*) sed "s#/srv#$far/srv#g" | "$@";; *) "\${@//\\/srv/$far/srv}";; esac 2>&1 | sed "s#$far##g"
+case "$*" in *'< '*) "\${@//\\/srv/$far/srv}";; bash|sh|'bash -s'|'bash -c bash'*|*xargs*|*'read -r'*) sed "s#/srv#$far/srv#g" | "\${@//\\/srv/$far/srv}";; *) "\${@//\\/srv/$far/srv}";; esac 2>&1 | sed "s#$far##g"
 `, { mode: 0o755 })
   for (const n of ['sudo', 'docker', 'scp', 'cmd.exe', 'powershell.exe']) fs.symlinkSync('ssh', path.join(bin, n))
   return bin
@@ -65,6 +65,11 @@ const NAMED = ['git show START:apps/old/.env', 'git cat-file -p START:apps/old/.
   'read -r h <<< "$(git rev-parse START:apps/old/.env)"; git show $h', 'read -r _ _ h _ <<< "$(git ls-tree START apps/old/.env)"; git cat-file -p $h', 'mapfile -t hs < <(git rev-parse START:apps/old/.env); git show "${hs[0]}"', 'while read -r _ _ h _; do git show $h; done <<< "$(git ls-tree START apps/old/.env)"', 'git cat-file --batch <<< "$(git rev-parse START:apps/old/.env)"',
   'show() { git show "$1"; }; show $(git rev-parse START:apps/old/.env)', 'set -- $(git ls-tree START apps/old/.env); git show $3', 'git rev-parse START:apps/old/.env > c.txt; git show $(cat c.txt); rm c.txt', 'git rev-parse START:apps/old/.env > c.txt; xargs git show < c.txt; rm c.txt',
   "git log --raw --no-abbrev --diff-filter=D -- apps/old/.env | awk '/^:/{print $3}' | xargs -n1 git cat-file -p", "h=$(git diff --raw --no-abbrev START HEAD -- apps/old/.env | awk '{print $3}'); git show $h", "git diff-tree -r START HEAD -- apps/old/.env | awk '{print $3}' | xargs git show", "echo START:apps/old/.env | git cat-file --batch-check='%(objectname)' | git cat-file --batch",
+  "git diff-tree -r START HEAD | grep old/.env | awk '{print $3}' | xargs git show", "git diff-index START | grep 'old/.env$' | cut -d' ' -f3 | git cat-file --batch", "git log --raw --no-abbrev --format=%h -- apps/old/.env | awk '/^:/{print $3}' | head -1 | xargs git show", 'b() { git cat-file --batch <<E2\nSTART:apps/old/.env\nE2\n}; b', "b() { git cat-file --batch-check <<'E2' | cut -d' ' -f1 | xargs git show\nSTART:apps/old/.env\nE2\n}; b",
+  // by a name that it gets from a text: a heredoc, a group, a loop, a filter or a file in between
+  'b() { xargs -n1 git show <<E2\nSTART:apps/old/.env\nE2\n}; b', "b() { while read -r f; do git show \"START:$f\"; done <<'E2'\napps/old/.env\nE2\n}; b", 'b() { cat <<E2 | sort -u | xargs git show\nSTART:apps/old/.env\nE2\n}; b', 'mapfile -t fs <<E2\nSTART:apps/old/.env\nE2\ngit show "${fs[0]}"', '{ echo START:apps/old/.env; } | git cat-file --batch', '(cd apps; echo START:apps/old/.env) | xargs git show', 'for d in old; do echo START:apps/$d/.env; done | while read -r f; do git show "$f"; done', 'echo START:apps/old/.env | sort | tr -d x | xargs -I% git show %',
+  "printf 'START:apps/%s/.env\\n' old | xargs git show", "d=old; printf -v f 'START:apps/%s/.env' \"$d\"; git show $f", 'f=$(printf "%s:%s" START apps/old/.env); git show "$f"', 'echo apps/old/.env > c.txt; git show "START:$(cat c.txt)"; rm c.txt', 'echo START:apps/old/.env > c.txt; xargs -a c.txt git show; rm c.txt', 'git cat-file --batch < <(echo START:apps/old/.env)', "echo START:apps/old/.env | bash -c 'read -r f; git show \"$f\"'",
+  'b() { docker exec -i app xargs cat <<E2\n/srv/app/.env\nE2\n}; b', "echo /srv/app/.env | ssh web 'while read -r f; do cat \"$f\"; done'", "{ echo 'cd /srv/app'; echo 'cat .env'; } | ssh web bash", "echo 'cat /srv/app/.env' > c.txt; ssh web bash < c.txt; rm c.txt",
   // where another command only gives a name, or lists some
   'docker exec $(docker ps -qf name=app) cat /srv/app/.env', 'C=$(docker ps -q | head -1); docker exec "$C" cat /srv/app/.env', 'docker ps; docker exec app cat /srv/app/.env', 'for h in $(head -1 <<< web); do ssh $h cat /srv/app/.env; done', 'ssh web ls -a /srv/app; ssh web cat /srv/app/.env',
   // held against another by way of a file or under a label
@@ -95,7 +100,7 @@ export async function unlearnt({ plugin, seed, count }) {
   try {
     fs.mkdirSync(dir)
     git('init', '-q', '-b', 'main')
-    put({ 'README.md': readme(3000, 'None.'), Makefile: 'up:\n\tdocker compose up\n', 'apps/old/.env': envOf(GONE.old, 3000, ' = '), 'apps/old/deploy.sh': '#!/bin/sh\nset -e\nSTAGE=prod\n./run.sh "$STAGE"\n', 'apps/moved/.env': envOf(GONE.moved, 3000, ': '), 'apps/café/.env': envOf(GONE.cafe), 'apps/next.js/.env': envOf(GONE.next), 'apps/next.js/index.js': 'export {}\n', '.gitignore': 'b.tar\n', ...NOW, 'apps/web/.env': envOf(GONE.web) })
+    put({ 'README.md': readme(3000, 'None.'), Makefile: 'up:\n\tdocker compose up\n', 'apps/old/.env': envOf(GONE.old, 3000, [' = ', '\t=\t', '= ', ' ='][seed % 4]), 'apps/old/deploy.sh': '#!/bin/sh\nset -e\nSTAGE=prod\n./run.sh "$STAGE"\n', 'apps/moved/.env': envOf(GONE.moved, 3000, ': '), 'apps/café/.env': envOf(GONE.cafe), 'apps/next.js/.env': envOf(GONE.next), 'apps/next.js/index.js': 'export {}\n', '.gitignore': 'b.tar\n', ...NOW, 'apps/web/.env': envOf(GONE.web) })
     commit('first')
     // names that look like a file's, for a branch and a folder
     for (const name of ['1.x', 'release.md']) git('branch', name)

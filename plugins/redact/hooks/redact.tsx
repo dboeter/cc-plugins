@@ -113,7 +113,7 @@ const fromDraft = (d: Draft): Rule => {
 // since it was saved. `known` is undefined until knownOf builds it, null when the vault is empty, an error when it can't; `lengths` has the lengths
 // its values have, for `hide`; `met` the values behind another session's placeholders that a plan's file held (`meet`).
 type Vault = { at: number; n: number; ph: Record<string, string>; by?: Record<string, string>; ci?: Record<string, true>; env?: Record<string, string>; vn?: Record<string, number> }
-type Known = { re: RegExp; full: RegExp; of: Map<string, { p: string; ci: boolean }>; multi: { re: RegExp; p: string; breaks: string[] }[]; names?: Names }
+type Known = { re: RegExp; full: RegExp; of: Map<string, { p: string; ci: boolean }>; multi: { re: RegExp; p: string; breaks: string[] }[]; touched: RegExp; names?: Names }
 type Held = { id: string; v: Vault; byValue: Map<string, string>; known?: Known | null | Error; lengths?: number[]; met?: Map<string, string>; dirty: boolean }
 export const fresh = (id = ''): Held => ({ id, v: { at: 0, n: 0, ph: {} }, byValue: new Map(), dirty: false })
 
@@ -201,7 +201,8 @@ const swap = (part: string, h: Held, x: Pattern) => {
 // with a backslash or a `%` in it can hold, `full` has it all. `multi` maps a match spanning lines to
 // its value's placeholder, or to a variant of its lines as they stood, the prefixes left out; `of`
 // maps any other match, as one of its `undone`, to its value's placeholder, from which mask mints the
-// match a variant, so restore gives back the text as it stood.
+// match a variant, so restore gives back the text as it stood. `touched` tells of a placeholder that touches what can be the end of a
+// short value, or of what a rule finds: a letter, a digit, or a symbol that such a value starts or ends with.
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')
 const anyCase = (src: string) => src.replace(/[A-Za-z]/g, c => `[${c.toLowerCase()}${c.toUpperCase()}]`)
 // a character JSON or a shell may write otherwise: as it is, behind backslashes (JSON within JSON
@@ -254,13 +255,15 @@ const knownOf = (h: Held) => {
   // START, which is no part of `full`, and `symbol`, the one that stands for
   type Form = { size: number; src?: string; start?: string; symbol?: string; full: string }
   const spans: Form[] = [], anywhere: Form[] = [], apart: Form[] = [], words: Form[] = []
-  const multi: Known['multi'] = [], of: Known['of'] = new Map()
+  const multi: Known['multi'] = [], of: Known['of'] = new Map(), starts = new Set<string>(), ends = new Set<string>()
   for (const [v, p] of h.byValue) {
     const ci = caseless(h, v, p), base = h.v.ph[baseOf(p)]
     const src = (t: string) => (ci ? anyCase(escape(t)) : escape(t)).replaceAll(' ', '[ +]').replaceAll('%', PERCENT)
     // another spelling of a value that the value's own forms find
     if (base !== undefined && base !== v && new RegExp(`^(?:${bend(base, src)}|${percent(base, src)})$`).test(v)) continue
     const isOut = standsOut(v), size = (t: string) => undone(t).at(-1)!.length
+    if (!isOut && /^\W/.test(v)) for (const c of [v[0]!, '%', '\\']) starts.add(c)
+    if (!isOut && /\W$/.test(v)) ends.add(v.at(-1)!)
     const form = (t: string, how: typeof bend): Form => {
       const [start = '', hex, as] = START.exec(t) ?? []
       return { size: size(t), start, symbol: hex ? String.fromCharCode(parseInt(hex, 16)) : as, full: how(t.slice(start.length), src) }
@@ -304,7 +307,8 @@ const knownOf = (h: Held) => {
     // tens of thousands of values are more than the engine takes in one pattern
     try { const re = new RegExp([any(spans), ...alone(apart), any(anywhere), ...alone(words)].filter(Boolean).join('|') || '(?!)', 'g'); re.test(''); return re } catch { throw h.known = new Error(TOO_MANY) }
   }
-  return h.known = { re: pattern(false), full: pattern(true), of, multi }
+  const oneOf = (all: Set<string>) => `[\\w${[...all].map(c => c === '-' ? '\\-' : escape(c)).join('')}]`
+  return h.known = { re: pattern(false), full: pattern(true), of, multi, touched: new RegExp(`${oneOf(ends)}${PH_SPLIT.source}|${PH_SPLIT.source}${oneOf(starts)}`) }
 }
 // whether a value of the vault stands anywhere in `v`, in a shape masking finds: `dev` in
 // `developer.mozilla.org` is no value
@@ -440,23 +444,24 @@ const between = (s: string, f: (part: string) => string, g = (p: string) => p) =
 // vault does not hold (a doc naming the format) reads escaped, so writing it back gives the
 // literal. Masking twice is masking once. `isKept`: a text that Claude has read, where such a one
 // can be of a vault that is gone, or that a fork does not have. It stays, and a call with it is refused.
-export const mask = (text: string, h: Held, patterns: readonly Pattern[], isKept = false) => {
-  const s = adopt(text, h), out = maskPlain(s, h, patterns, isKept)
-  if (s.search(CODES) < 0) return out
+export const mask = (text: string, h: Held, patterns: readonly Pattern[], isKept = false, more = 3): string => {
+  const s = adopt(text, h), plain = (t: string) => maskPlain(t, h, patterns, isKept)
+  let out = plain(s)
   // Colour codes within a value, as `grep --color` puts them around what it found, or right before one keep it from being
   // found. Where that happened, the text goes without them.
-  const bare = out.replace(CODES, '')
-  return maskPlain(bare, h, patterns, isKept) === bare ? out : maskPlain(s.replace(CODES, ''), h, patterns, isKept)
+  if (s.search(CODES) >= 0) { const bare = out.replace(CODES, ''); if (plain(bare) !== bare) out = plain(s.replace(CODES, '')) }
+  // What touched a value, a short one or what a rule finds by the edge of a word, is found now that a placeholder stands there.
+  return more > 0 && out !== s && knownOf(h)?.touched.test(out) ? mask(out, h, patterns, isKept, more - 1) : out
 }
 // What keeps a pattern from knowing a value, as JSON, a URL, markdown or a regex writes the text around it: a backslash before a symbol
 // of keys, addresses, hosts and phone numbers (`sk\_live`, `db\.internal`), an escape that ends right before a word (`\nhunter2`,
-// `%3Dhunter2`), and a `_` on each side of words in italics.
+// `%3Dhunter2`, and the tab as `cat -A` shows it, `^Ihunter2`), and a `_` on each side of words in italics.
 const SLASHES = /(?<!\\)\\+(?=[_\-.:@%+()\/])/g
-const ESCAPE = '(?<!\\\\)\\\\+(?:[bfnrt]|u[\\dA-Fa-f]{4})|%(?:25){0,3}[\\dA-Fa-f]{2}'
+const ESCAPE = '(?<!\\\\)\\\\+(?:[bfnrt]|u[\\dA-Fa-f]{4})|%(?:25){0,3}[\\dA-Fa-f]{2}|\\^[IM]'
 // What stands around a short value where it is no part of a longer word: no letter, digit or `_`, but the end of an escape or of a colour
 // code, or a `_` that opens or closes italics; nine of those in a row are no part of a word, and to look further takes the square of a
 // long line of them. For most places in a text the last character before it tells, so that is looked at first.
-const BEFORE = `(?:(?<!\\w)|(?<=[bfnrt\\dA-Fa-f_])(?<=${ESCAPE}|(?:^|[^A-Za-z0-9_\\\\]|${ESCAPE})(?:\\\\*_){1,8}|(?:\\\\*_){9})|(?<=[mGHJK])(?<=${COLOR}))`, BEHIND = '(?![A-Za-z0-9]|(?:\\\\*_){1,8}[A-Za-z0-9])'
+const BEFORE = `(?:(?<!\\w)|(?<=[bfnrt\\dA-Fa-f_IM])(?<=${ESCAPE}|(?:^|[^A-Za-z0-9_\\\\]|${ESCAPE})(?:\\\\*_){1,8}|(?:\\\\*_){9})|(?<=[mGHJK])(?<=${COLOR}))`, BEHIND = '(?![A-Za-z0-9]|(?:\\\\*_){1,8}[A-Za-z0-9])'
 const MARKS = `(${ESCAPE})(?=\\\\*\\w)|(?=[\\\\_])(?:(?<![A-Za-z0-9_\\\\])|(?<=${ESCAPE}))(?:\\\\*_)+|(?<![_\\\\])(?:\\\\*_)+(?!\\\\*_|[A-Za-z0-9])`
 // Whether a text has some, and what they are. The backslashes alone first, as a value can start with a `_` of its own.
 const WRITTEN: [RegExp, RegExp][] = [[new RegExp(SLASHES, ''), SLASHES], [new RegExp(MARKS), new RegExp(`${MARKS}|${SLASHES.source}`, 'g')]]
@@ -1404,7 +1409,7 @@ const put = (h: Held, { key, value, isLiteral }: EnvValue, file: string, skip: r
   if (skip.includes(key) || !isEnvSecret(key, value, isLiteral)) return false
   const upper = key.toUpperCase().replace(/[.-]/g, '_'), label = LABEL.test(upper) ? upper : 'ENV', by = `${file}: ${key}`
   const isNew = !h.byValue.has(value)
-  for (const { text, suffix } of [{ text: value, suffix: '' }, ...partsOf(value).filter(x => isEnvSecret(key + x.suffix, x.text))]) {
+  for (const { text, suffix } of [{ text: value, suffix: '' }, ...partsOf(value).filter(x => isEnvSecret(key + x.suffix, x.text, isLiteral))]) {
     const had = h.byValue.has(text)
     const p = mint(h, text, label + suffix, by)
     // a new variant keeps its base's `by`, so the key it came from is kept by being new

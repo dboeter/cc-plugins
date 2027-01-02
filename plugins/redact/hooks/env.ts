@@ -1,6 +1,6 @@
 import { holdsPh } from './placeholder'
 import { ALNUM, EXAMPLES, strong } from './rules'
-import { noteAt, wordAt } from './words'
+import { isKeptIn, noteAt, wordAt } from './words'
 
 // Env files: which files are, what values they hold, and which of those are secret.
 
@@ -44,7 +44,7 @@ export const composeEnvFiles = (text: string) => {
 // A value with a line break in its quotes is skipped, not half read: `isOpen` says whether a quote closes on a later line. One
 // that nothing closes was forgotten or cut off, and the value is the rest of the line. Read by hand, as one pattern for all of
 // this took a minute on a crafted line: 200 values at most, the end of each looked for at 300 quotes and not far past the first.
-// `isLiteral`: in quotes that keep a `$` or a backtick as it is, though it reads as REF.
+// `isLiteral`: quotes or a backslash keep the `$` or backtick that it starts with as it is, or each in it where it starts with neither.
 export type EnvValue = { key: string; value: string; isLiteral?: boolean }
 const KEY = /\s*(?:export\s+)?(\d*[A-Za-z_][\w.-]*)(?:\s*=\s*|:\s+)/y
 const AFTER = /\s*(?:$|[;#]|&&|\|\||(?<=\s)(?=(?:export\s+)?[A-Za-z_][\w.-]*=))/y
@@ -91,7 +91,7 @@ const lineValues = (l: string, isOpen: (quote: string) => boolean, most = 200) =
     const isAssigned = isShell && /\w=$/.test(l.slice(start - 2, start)), word = isAssigned ? wordAt(l, start) : undefined
     if (isAssigned && !word) isShell = false
     // a shell ends it at a `&` or a bracket too, but where nothing else in it is a shell's, as in a URL, that is no end
-    const shells = () => { if (word && !word.isRun && !(/[&|<>()]/.test(l[word.to] ?? '') && l.slice(start, word.to) === word.value && !word.value.includes('${'))) put(word.value, word.isKept && isRef(word.value)) }
+    const shells = () => { if (word && !word.isRun && !(/[&|<>()]/.test(l[word.to] ?? '') && l.slice(start, word.to) === word.value && !word.value.includes('${'))) put(word.value, word.isKept && /[$`]/.test(word.value)) }
     if (q !== '"' && q !== "'" && !at(TICKED, from)) {
       const hash = q === '#' ? 0 : l.slice(from).search(/\s#/), rest = l.slice(from, hash < 0 ? undefined : from + hash).trimEnd()
       if (hash >= 0 && note === undefined && !(word && word.to > from + hash)) last = from + hash
@@ -113,7 +113,7 @@ const lineValues = (l: string, isOpen: (quote: string) => boolean, most = 200) =
       if ((!isSlashed || !end) && at(AFTER, j + 1)) { end = j; if (!isSlashed) break }
     }
     // as a shell or most dotenv readers take it: an escaped quote or backslash is itself, a `\n` stays
-    const quoted = (to: number) => { const text = l.slice(from + 1, to), value = q === '"' ? text.replace(/\\(["\\$`])/g, '$1') : text.replaceAll("\\'", "'"); put(value, (q !== '"' || text[0] === '\\') && isRef(value)) }
+    const quoted = (to: number) => { const text = l.slice(from + 1, to), value = q === '"' ? text.replace(/\\(["\\$`])/g, '$1') : text.replaceAll("\\'", "'"); put(value, /[$`]/.test(value) && (q !== '"' || isKeptIn(text))) }
     if (!end && !closing && !word) {
       if (!isOpen(q) && !l.includes('-----BEGIN ', from)) { quoted(l.length); plain(l.slice(from + 1).trimEnd()) }
       break
@@ -135,13 +135,15 @@ const lineValues = (l: string, isOpen: (quote: string) => boolean, most = 200) =
 // it is. So is what starts as a command, but neither ends as one nor has a word behind the first.
 const REF = /^\$(?:[A-Z_][A-Z0-9_]*|[A-Za-z_]+\d{0,2})$|^\$\((?:[\s\S]*\)|\S*\s)|^`(?:[^`]*`|\S*\s)/
 const REFS = /\$\{[!#]?\w+(?:\[[^\]{}]*\])?(?:(?:[#%\/^,@]|:?\?|:[ \d])[^{}]*)?\}/g
-const isRef = (value: string) => REF.test(value) || !ALNUM.test(filled(value).replace(REFS, ''))
-// A value with no more than it says itself: a plain word for each other that it names, and in a URL a plain host for one, and no user, password or
-// port that is one.
-const itself = (value: string) => {
+// a value with `by` in place of each `${…}` in it, one within another first
+const without = (value: string, by: string) => { let text = filled(value); for (let left = 5, was = ''; left-- && text !== was;) { was = text; text = text.replace(REFS, by) } return text }
+const isRef = (value: string) => REF.test(value) || !ALNUM.test(without(value, '').replace(/^[a-z][a-z\d+.-]*:\/\//i, ''))
+// A value with no more than it says itself: a plain word for each other that it names, and in a URL a plain host for one, and no user, password,
+// port or part of the path that is one. There `$db_user` is one too, and `$ecret` is none, and neither is one that is kept as it is (`isLiteral`).
+const itself = (value: string, isLiteral: boolean) => {
   if (!value.includes('$')) return value
-  const text = filled(value).replace(REFS, '\0'), host = (s: string) => s.replace(/:\0+(?=,|$)/g, '').replace(/\0+/g, 'example.com')
-  return text.includes('://') ? text.replace(/\$[A-Z_][A-Z0-9_]*(?!\w)/g, '\0').replace(/(:\/\/)(?:[^\s\/?#:@]*:)?\0+@/g, '$1').replace(/:\/\/[^\s\/?#]*/g, host).replace(/\0+/g, 'ab') : text.replaceAll('\0', 'x')
+  const text = without(value, '\0'), host = (s: string) => s.replace(/:\0+(?=,|$)/g, '').replace(/\0+/g, 'example.com')
+  return text.includes('://') ? (isLiteral ? text : text.replace(/\$(?:[A-Z_][A-Z0-9_]*|[a-z]+(?:_[a-z]+)+\d{0,2})(?!\w)/g, '\0')).replace(/(:\/\/)(?:[^\s\/?#:@]*:)?\0+@/g, '$1').replace(/:\/\/[^\s\/?#]*/g, host).replace(/\/[\0._~-]+(?:\.[a-z]{2,5})?(?=[\/?#,\s]|$)/g, part => part.includes('\0') ? '' : part).replace(/\0+/g, 'ab') : text.replaceAll('\0', 'x')
 }
 // The words of a key: DB_PASSWORD, db.password, dbPassword, and a number at a word's end apart (DB_PASSWORD2).
 const wordsOf = (key: string) => key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase().split(/[_.-]+/).flatMap(w => /^(?:BASE|B|SHA|MD|S|H|V)\d+$/.test(w) ? [w] : w.split(/(?<=[A-Z])(?=\d+$)/)).filter(Boolean)
@@ -233,10 +235,10 @@ const PLAIN_NAME = /^[a-z0-9]+(?:[._-][a-z0-9]+){0,7}$/
 // Whether a value has the shape of a real secret, whatever its key: a vendor's token, a private key,
 // a URL that is no plain address, a password in a connection string or behind a user's name, a run
 // of characters no word or name has, or one with every kind of character in it.
-const looksSecret = (words: readonly string[], value: string): boolean => {
+const looksSecret = (words: readonly string[], value: string, isLiteral = false): boolean => {
   if (new RegExp(EXAMPLES[0]!.pattern).test(value) || /-----BEGIN [A-Z ]*PRIVATE KEY/.test(value)) return true
-  const v = itself(value).replace(/@sha256:[0-9a-f]{64}$/, '') // a container image's digest
-  if (/^(?:https?|wss?|postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|amqps?):\/\//.test(v)) return v.includes(',') ? v.split(',').some(x => looksSecret(words, x.trim())) : !isBenignUrl(v)
+  const v = itself(value, isLiteral).replace(/(?:^|@)sha256:[0-9a-f]{64}$/, '') // a container image's digest
+  if (/^(?:https?|wss?|postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|amqps?):\/\//.test(v)) return v.includes(',') ? v.split(',').some(x => looksSecret(words, x.trim(), isLiteral)) : !isBenignUrl(v)
   if (CREDENTIALS.test(v) || /(?:password|passwd|pwd|secret|token|api_?key)=[^\s;&]{4,}/i.test(v)) return true
   // user:password, where the name says so or the second part can't be an image's tag or a port
   if (/^(?:AUTH|LOGIN|USERPASS|USERPWD|HTPASSWD)$/.test(whatOf(words).at(-1) ?? '') ? USER_PASSWORD.test(v) : /^[\w.-]{2,}:(?=\S*\d)(?=\S*[A-Za-z])[A-Za-z][^\s:\/.-]{5,}$/.test(v)) return true
@@ -259,7 +261,7 @@ export const isEnvSecret = (key: string, value: string, isLiteral = false) => {
   if ((saysWhich(words) && strong(value)) || (words.some(w => SECRET_WORD.test(w) || w === 'AUTH') && isPlainlyOne(value))) return true
   if (whatOf(words).at(-1) === 'AUTH' && strong(value) && /[0-9]/.test(value) && !/[:\/]/.test(value) && !AUTH_METHOD.test(value)) return true
   if (saysSecretPlace(words) && /^(?:[a-z][\w+.-]*:\/)?\/|^[\w.~-]+\/\S/i.test(value)) return true
-  return looksSecret(words, value)
+  return looksSecret(words, value, isLiteral)
 }
 export const envValues = (text: string, most?: number) => {
   const last = { '"': text.lastIndexOf('"'), "'": text.lastIndexOf("'"), '`': text.lastIndexOf('`') } as Record<string, number>

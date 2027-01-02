@@ -313,7 +313,7 @@ const nameBefore = (s: string) => /(?<![\\$])(?:\\[\\$]|\$(?:\$|(?=\\)))*\$([A-Z
 // a text with each line that ends in a backslash joined with the next
 const joined = (s: string) => s.replace(/(?<!\\)((?:\\\\)*)\\\n/g, '$1')
 // A value as it stands in double quotes, and as a word of its own. Not as `'it'\''s'`: bash 5.3 takes a backslash outside quotes for nothing in an
-// array within `$(…)`, and the one in `$'it\'s'` too where that is in another.
+// array within `$(…)`, and the one in `$'it\'s'` too where that is in another. So a `$` that stands before a value has quotes too.
 const inDouble = (v: string) => v.replace(/[$`"\\]/g, '\\$&'), word = (v: string) => v.includes("'") ? `"${inDouble(v)}"` : `'${v}'`
 // a word that starts with a `~`, which a value could make a person's folder
 const TILDE = /~[\w.+-]*$/
@@ -364,7 +364,7 @@ const render = (cmd: string, all: Spot[], live: Live): string | undefined => {
       if (!got) return undefined
       put = (s.slash && s.how === 'ansi' ? '\\\\' : '') + got.text; from = got.from ?? from; to = got.to ?? to
     }
-    if (s.lone && !(s.esc && s.slash)) { from--; put = `\\$${put}` }
+    if (s.lone && !(s.esc && s.slash)) { from--; put = (s.how === 'sh' ? "'$'" : '\\$') + put }
     if (s.tick && put !== p && /[\\`]/.test(put)) return undefined
     edits.push({ from, to, text: put })
   }
