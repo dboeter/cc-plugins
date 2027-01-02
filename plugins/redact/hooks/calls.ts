@@ -412,8 +412,9 @@ export const printedBy = (command: string, known: Values = new Map(), kindOf: (p
   // `git log` gives it, is one of more files.
   const picks = ({ name, args }: Run) => /^(?:[efz]?grep|rg|ag|ack)$/.test(name) ? picksBy('grep', args).others : args
   const looksUp = all.flatMap((c, i) => {
-    if (c.name !== 'git' || !(c.args.some(a => /^(?:rev-parse|ls-tree|ls-files|hash-object)$/.test(a)) || (c.args.includes('rev-list') && c.args.some(a => a.startsWith('--objects'))))) return []
-    const words = [...c.args]
+    const isCheck = c.args.some(a => /^--batch-check(?:=|$)/.test(a))
+    if (c.name !== 'git' || !(isCheck || c.args.some(a => /^(?:rev-parse|ls-tree|ls-files|hash-object|diff-(?:tree|index|files)|whatchanged|--raw)$/.test(a)) || (c.args.includes('rev-list') && c.args.some(a => a.startsWith('--objects'))))) return []
+    const words = [...c.args, ...isCheck ? givenTo(c, all[i - 1]).flatMap(t => t.split(/\s+/)) : []]
     for (let j = i + 1; all[j]?.isPiped; j++) words.push(...picks(all[j]!))
     const files = words.filter(isEnv)
     return files.length ? [{ i, files }] : []

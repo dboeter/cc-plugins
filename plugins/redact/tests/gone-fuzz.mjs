@@ -14,9 +14,9 @@ import { inTurn, random } from './shell-fuzz.mjs'
 // Each file's token, and a password that is a plain word. The same letters turned round are a key and a password in two addresses,
 // whose host and port can look like a file and a line in it.
 const GONE = { old: ['Zx9Qw3Lm7Kp2Vb5N', 'staplehorsecorrect'], moved: ['Yt8Rf4Jn6Hs1Wd3C', 'batteryharborlemon'], cafe: ['Pk5Vz2Gb9Tm4Xq7L', 'violetanchormeadow'], web: ['Mj7Cn3Fw8Rd6Bs2H', 'coppertinselharvest'], next: ['Hd6Lk8Sv3Bw5Qz9T', 'magnetwillowcanyon'], far: ['Uf2Xc7Pn4Gj9Rb6M', 'saddlecometpepper'] }, OTHER = 'marbleorchardlantern'
-const turned = word => word && word.slice(6) + word.slice(0, 6)
+const turned = word => [0, 6, 3].map(n => word.slice(n) + word.slice(0, n))
 const secretsOf = token => [0, 5, 9].map(n => token.slice(n) + token.slice(0, n))
-const envOf = ([token, word], port = 3000, is = '=', [, key, password] = secretsOf(token)) => `# settings\nPORT=${port}\nLOG_LEVEL=info\nNEW_TOKEN=${token}\nDB_PASSWORD${is}${word}\n2FA_SECRET=${turned(word)}\nDSN_TOKEN=https://${key}@o1.example.com:443/1\nTOKEN_URL=https://app.user:${password}@api.example.com:8443/v1\nAPP_NAME=portal\nREGION=eu-west-1\nCACHE_TTL=300\n`
+const envOf = ([token, word], port = 3000, is = '=', [, key, password] = secretsOf(token), [first, second, old] = turned(word)) => `# settings\nPORT=${port}\nLOG_LEVEL=info\nNEW_TOKEN=${token}\nDB_PASSWORD${is}${first}\n2FA_SECRET=${second}\n# OLD_PASSWORD${is}${old}\nDSN_TOKEN=https://${key}@o1.example.com:443/1\nTOKEN_URL=https://app.user:${password}@api.example.com:8443/v1\nAPP_NAME=portal\nREGION=eu-west-1\nCACHE_TTL=300\n`
 
 // What gets at another machine, a container or another user, for tests: each runs its command in a folder under `top`, whose files it
 // calls /srv/…, and `docker exec` has the values of its .env as variables. A shell of Windows, and `ssh win`, prints the file that its
@@ -52,7 +52,7 @@ const BESIDE = ['', '', '', 'hostname; ', 'npm --version; ', 'umask 077; shopt -
   'docker exec app grep -q set /srv/app/run.sh; ', 'ssh web grep -c set /srv/app/run.sh; ', "cat Makefile | ssh web 'cat > /dev/null'; ", 'cat Makefile | python3 -c "import sys; print(len(sys.stdin.read()))"; ', 'od -An -tx1 -N8 /dev/urandom; ', 'jq -n 1 2>/dev/null; ']
 const each = (title, then = '') => `for f in $(git ls-tree -r --name-only START apps/old); do ${title}; git show "START:$f"${then}; done`
 // those that name one file, and print that alone
-const NAMED = ['git show START:apps/old/.env', 'git cat-file -p START:apps/old/.env', 'git show HEAD~1 -- apps/old/.env', 'git log -p -- apps/old/.env', 'git diff START HEAD -- apps/old/.env', 'git diff START HEAD -- apps/old/.env | tail -n +6', 'git blame START -- apps/old/.env', 'git blame -s START -- apps/old/.env', 'git archive START apps/old/.env | tar -xO', 'F=apps/old/.env; git show "START:$F"', 'show() { git show "START:$1"; }; show apps/old/.env', 'while read -r f; do git show "START:$f"; done <<< apps/old/.env',
+const NAMED = ['git show START:apps/old/.env', 'git cat-file -p START:apps/old/.env', 'git show HEAD~1 -- apps/old/.env', 'git log -p -- apps/old/.env', 'git diff START HEAD -- apps/old/.env', 'git diff START HEAD -- apps/old/.env | tail -n +6', 'git blame START -- apps/old/.env', 'git blame -s START -- apps/old/.env', 'git blame -c START -- apps/old/.env', 'diff -c <(git show START:apps/old/.env) apps/web/.env', 'git archive START apps/old/.env | tar -xO', 'F=apps/old/.env; git show "START:$F"', 'show() { git show "START:$1"; }; show apps/old/.env', 'while read -r f; do git show "START:$f"; done <<< apps/old/.env',
   'echo apps/old/.env; git show START:apps/old/.env', 'git show 1.x:apps/old/.env', 'git archive START | tar -xO apps/old/.env', 'tar -xOf b.tar apps/old/.env',
   // one on another machine, of another user or in a container, by what the shell there has itself, and a copy of one
   'ssh web cat /srv/app/.env', "ssh web 'while read -r l; do echo \"$l\"; done < /srv/app/.env'", "sudo bash -c 'mapfile -t a < /srv/app/.env; printf \"%s\\n\" \"${a[@]}\"'", "docker exec app sh -c '. /srv/app/.env; echo \"NEW_TOKEN=$NEW_TOKEN\"; echo \"DB_PASSWORD=$DB_PASSWORD\"'", "echo 'cat /srv/app/.env' | ssh web", 'scp web:/srv/app/.env c.yml; cat c.yml; rm c.yml',
@@ -64,6 +64,7 @@ const NAMED = ['git show START:apps/old/.env', 'git cat-file -p START:apps/old/.
   "git cat-file -p $(git ls-tree START apps/old/.env | awk '{print $3}')", 'h=$(git rev-parse START:apps/old/.env); git show $h', 'git rev-parse START:apps/old/.env | git cat-file --batch',
   'read -r h <<< "$(git rev-parse START:apps/old/.env)"; git show $h', 'read -r _ _ h _ <<< "$(git ls-tree START apps/old/.env)"; git cat-file -p $h', 'mapfile -t hs < <(git rev-parse START:apps/old/.env); git show "${hs[0]}"', 'while read -r _ _ h _; do git show $h; done <<< "$(git ls-tree START apps/old/.env)"', 'git cat-file --batch <<< "$(git rev-parse START:apps/old/.env)"',
   'show() { git show "$1"; }; show $(git rev-parse START:apps/old/.env)', 'set -- $(git ls-tree START apps/old/.env); git show $3', 'git rev-parse START:apps/old/.env > c.txt; git show $(cat c.txt); rm c.txt', 'git rev-parse START:apps/old/.env > c.txt; xargs git show < c.txt; rm c.txt',
+  "git log --raw --no-abbrev --diff-filter=D -- apps/old/.env | awk '/^:/{print $3}' | xargs -n1 git cat-file -p", "h=$(git diff --raw --no-abbrev START HEAD -- apps/old/.env | awk '{print $3}'); git show $h", "git diff-tree -r START HEAD -- apps/old/.env | awk '{print $3}' | xargs git show", "echo START:apps/old/.env | git cat-file --batch-check='%(objectname)' | git cat-file --batch",
   // where another command only gives a name, or lists some
   'docker exec $(docker ps -qf name=app) cat /srv/app/.env', 'C=$(docker ps -q | head -1); docker exec "$C" cat /srv/app/.env', 'docker ps; docker exec app cat /srv/app/.env', 'for h in $(head -1 <<< web); do ssh $h cat /srv/app/.env; done', 'ssh web ls -a /srv/app; ssh web cat /srv/app/.env',
   // held against another by way of a file or under a label
@@ -78,9 +79,11 @@ const SHOW = [...NAMED, 'git diff --no-prefix START HEAD', 'git -c diff.mnemonic
 // How what `s` prints gets to the filter `t` behind it, by way of a file `o` in some.
 const ON = [(s, t) => s + t, (s, t) => s + t, (s, t) => s + t, (s, t) => `{ ${s}; } 2>&1${t}`, (s, t) => `(${s})${t}`, (s, t) => `f() { ${s}; }; f${t}`, (s, t) => `function f { ${s}; }; f${t}`, (s, t) => `x=$(${s}); echo "$x"${t}`, (s, t) => `x="$(${s} 2>&1)"\nprintf '%s\\n' "$x"${t}`, (s, t) => `cat <(${s})${t}`, (s, t) => `cat <<< "$(${s})"${t}`, (s, t) => `bash <<'E'${t}\n${s}\nE`,
   (s, t, o) => `{ ${s}; } > ${o}; cat ${o}${t}; rm ${o}`, (s, t, o) => `{ ${s}; } &> ${o} && cat ${o}${t} && rm ${o}`, (s, t, o) => `{ ${s}; } | tee ${o}${t}; rm ${o}`, (s, t) => `mapfile -t L < <(${s}); printf '%s\\n' "\${L[@]}"${t}`, (s, t) => `{ ${s}; } \\\n ${t}`]
+// Joined by a `,`, a value is masked with what blame, `diff -c` or a search has put before the next line, and not known by itself.
+const LISTED = ' | paste -sd,', isLabelled = show => /git blame|diff -c |git grep/.test(show)
 const THEN = ['', '', '', ' | cat -v', " | sed -n 'l 0'", " | tr -cd '[:print:]\\n'", " | sed 's/^/  /'", " | sed 's/^/> /'", ' | cat -n', " | grep -n ''", " | grep -E 'TOKEN|PASS'", " | grep -nE 'TOKEN|PASS|\\.env'", " | grep -B3 -E 'TOKEN|PASS'", " | grep --color=always TOKEN", " | grep '^[-+]'", ' | tac', ' | sort -u', ' | head -400', ' | head -n 400', ' | tail -n +1', ' | cut -d = -f 1-', ' | sort -k 1', ' | cut -c1-90', ' | cut -c2-', " | paste -sd' '", " | tr '\\n' ';'", " | awk '{print NR\": \"$0}'", " | sed 's/^ *//'", ' | cat -A', " | awk '/TOKEN/'",
   // with an option that takes a word, and all on one line
-  ' | sort -T /tmp -S 10M', ' | less -p PASS', " | nl -w 3 -s ': '", ' | strings -e s', " | awk '{print}' OFS=x", " | grep --label old -H ''", ' | cut -d x -f 1-', " | tr '\\n' '\\0'"]
+  ' | sort -T /tmp -S 10M', ' | less -p PASS', " | nl -w 3 -s ': '", ' | strings -e s', " | awk '{print}' OFS=x", " | grep --label old -H ''", " | grep -Hn ''", ' | jq -R .', LISTED, " | tr '\\n' ' '", ' | cut -d x -f 1-', " | tr '\\n' '\\0'"]
 
 export async function unlearnt({ plugin, seed, count }) {
   const load = f => import(pathToFileURL(path.join(plugin, 'hooks', f))), { isEnvPath, mayLose, pathsIn, printedBy } = await load('calls.ts'), { filesNamed, printedValues } = await load('printed.ts'), { isEnvSecret } = await load('env.ts')
@@ -107,7 +110,7 @@ export async function unlearnt({ plugin, seed, count }) {
     let printed = 0, words = 0, others = 0
     await inTurn(Array.from({ length: count }, (_, i) => {
       // a third names its file, and prints nothing else
-      const isAlone = !upTo(3), first = pick(isAlone ? BESIDE : FIRST), show = pick(isAlone ? NAMED : SHOW), then = pick(THEN), isAll = first && upTo(2), all = isAll ? first + show : show
+      const isAlone = !upTo(3), first = pick(isAlone ? BESIDE : FIRST), show = pick(isAlone ? NAMED : SHOW), by = pick(THEN), then = by === LISTED && isLabelled(show) ? '' : by, isAll = first && upTo(2), all = isAll ? first + show : show
       const command = (isAll ? '' : first) + pick(ON)(all, then, `o.${i}`)
       return { command: command.replaceAll('START', start.slice(0, 9)).replaceAll('HASH', hash).replace(/\bc\.(?=(?:yml|txt|tar)\b)/g, `c${i}.`), isWhole: !then, isAlone }
     }), async ({ command, isWhole, isAlone }) => {
@@ -120,7 +123,7 @@ export async function unlearnt({ plugin, seed, count }) {
       // what stands right behind a value, such as a colour that `cat -v` wrote out, is no part of it: it can come back by itself
       const isLeft = x => left.includes(x) || (output.includes(`=${x}`) && without(x) === x)
       for (const token of Object.values(GONE).flatMap(([t]) => secretsOf(t))) if (output.includes(token)) { printed++; if (isLeft(token)) missed.push(command) }
-      if (isAlone) for (const word of Object.values(GONE).flatMap(([, w]) => [w, turned(w)])) if (output.includes(word)) { words++; if (isLeft(word)) missed.push(command) }
+      if (isAlone) for (const word of Object.values(GONE).flatMap(([, w]) => turned(w))) if (output.includes(word)) { words++; if (isLeft(word)) missed.push(command) }
       if (isWhole && output.includes(OTHER)) { others++; if (!left.includes(OTHER)) hidden.push(command) }
     })
     return { missed: [...new Set(missed)], hidden, printed, words, others }

@@ -136,11 +136,12 @@ const lineValues = (l: string, isOpen: (quote: string) => boolean, most = 200) =
 const REF = /^\$(?:[A-Z_][A-Z0-9_]*|[A-Za-z_]+\d{0,2})$|^\$\((?:[\s\S]*\)|\S*\s)|^`(?:[^`]*`|\S*\s)/
 const REFS = /\$\{[!#]?\w+(?:\[[^\]{}]*\])?(?:(?:[#%\/^,@]|:?\?|:[ \d])[^{}]*)?\}/g
 const isRef = (value: string) => REF.test(value) || !ALNUM.test(filled(value).replace(REFS, ''))
-// A value with no more than it says itself: a plain word for each other that it names, and in a URL no user or password that is one.
+// A value with no more than it says itself: a plain word for each other that it names, and in a URL a plain host for one, and no user, password or
+// port that is one.
 const itself = (value: string) => {
   if (!value.includes('$')) return value
-  const text = filled(value).replace(REFS, '\0')
-  return (text.includes('://') ? text.replace(/\$[A-Z_][A-Z0-9_]*(?!\w)/g, '\0').replace(/(:\/\/)(?:[^\s\/?#:@]*:)?\0+@/g, '$1') : text).replaceAll('\0', 'x')
+  const text = filled(value).replace(REFS, '\0'), host = (s: string) => s.replace(/:\0+(?=,|$)/g, '').replace(/\0+/g, 'example.com')
+  return text.includes('://') ? text.replace(/\$[A-Z_][A-Z0-9_]*(?!\w)/g, '\0').replace(/(:\/\/)(?:[^\s\/?#:@]*:)?\0+@/g, '$1').replace(/:\/\/[^\s\/?#]*/g, host).replace(/\0+/g, 'ab') : text.replaceAll('\0', 'x')
 }
 // The words of a key: DB_PASSWORD, db.password, dbPassword, and a number at a word's end apart (DB_PASSWORD2).
 const wordsOf = (key: string) => key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase().split(/[_.-]+/).flatMap(w => /^(?:BASE|B|SHA|MD|S|H|V)\d+$/.test(w) ? [w] : w.split(/(?<=[A-Z])(?=\d+$)/)).filter(Boolean)
